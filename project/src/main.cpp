@@ -500,7 +500,7 @@ public:
 
         // Game data: the command-line argument if given, otherwise a "game"
         // folder next to the exe, falling back to "extracted" two or one
-        // levels above the exe.
+        // levels above the exe, or the extracted files in dist/game.
         std::filesystem::path game_dir;
         if (auto arg = GetArgument("game_directory")) {
             game_dir = *arg;
@@ -508,10 +508,15 @@ public:
             auto next_to_exe = exe_dir / "game";
             auto two_up = exe_dir / ".." / ".." / "extracted";
             auto one_up = exe_dir / ".." / "extracted";
+            auto dist_game = exe_dir / ".." / ".." / "dist" / "game";
             if (std::filesystem::exists(next_to_exe)) {
                 game_dir = next_to_exe;
+            } else if (std::filesystem::exists(two_up)) {
+                game_dir = two_up;
+            } else if (std::filesystem::exists(one_up)) {
+                game_dir = one_up;
             } else {
-                game_dir = std::filesystem::exists(two_up) ? two_up : one_up;
+                game_dir = dist_game;
             }
         }
 
