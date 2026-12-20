@@ -414,6 +414,11 @@ if [ ! -f "$MS_RUNTIME_MARK" ]; then
   run "$GPTK_BIN/wine64" "$BUILD/downloads/vc_redist.x64.exe" /install /quiet /norestart
   rm -f "$BUILD/downloads/vc_redist.x64.exe"
 fi
+# Wine's Mac driver keeps Option for typing special characters unless told
+# otherwise, so the game never saw Alt and Option+Return did nothing.
+for v in LeftOptionIsAlt RightOptionIsAlt; do
+  run "$GPTK_BIN/wine64" reg add 'HKCU\Software\Wine\Mac Driver' /v "$v" /t REG_SZ /d Y /f
+done
 "$GPTK_BIN/wineserver" -k >/dev/null 2>&1 || true
 [ -f "$MS_RUNTIME_MARK" ] || die "the Visual C++ runtime was not installed into the Wine prefix."
 
