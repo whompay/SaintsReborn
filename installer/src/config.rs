@@ -6,8 +6,8 @@ pub const REPO_PAGE: &str = "https://github.com/whompay/SaintsReborn";
 pub const BRANCH: &str = "main";
 
 pub const SDK_REPO: &str = "https://github.com/rexglue/rexglue-sdk.git";
-/// Used when the downloaded source does not name an SDK commit itself.
-pub const SDK_COMMIT_FALLBACK: &str = "c94f5ebdcb3c9d1a460ca48e04f9758448f8d518";
+/// Used when the downloaded source does not name an SDK commit itself (v0.15.0).
+pub const SDK_COMMIT_FALLBACK: &str = "0a5135fadf3befbf7782a7417cef68c730c5b443";
 
 /// SHA-1 of the disc version the hooks are made for: Saints Row (World).
 pub const KNOWN_XEX_SHA1: &str = "C2646093FF3926141FCF4FD630E876873D1CAECE";
@@ -17,10 +17,11 @@ pub const ONLINE_PACK_URL: &str =
 
 /// Changes whenever the compiler or the Microsoft libraries change, so old
 /// build folders (made with another toolchain) are rebuilt from scratch.
-pub const TOOLCHAIN_ID: &str = "llvm-19.1.5+msvc-14.44.17.14+sdk-10.0.26100+r2";
+pub const TOOLCHAIN_ID: &str = "llvm-22.1.8+msvc-14.44.17.14+sdk-10.0.26100+r1";
 
-/// Needs to match the clang that recorded the profiles in pgo\.
-pub const LLVM_VERSION: &str = "19.1.5";
+/// ReXGlue v0.15 needs clang 22 or newer for Windows programs. The profiles in
+/// pgo\ are used only when pgo\llvm_version.txt names this version.
+pub const LLVM_VERSION: &str = "22.1.8";
 pub const XWIN_CRT_VERSION: &str = "14.44.17.14";
 pub const XWIN_SDK_VERSION: &str = "10.0.26100";
 
@@ -53,12 +54,12 @@ pub struct Download {
 #[cfg(windows)]
 pub const TOOLS: &[Download] = &[
     Download {
-        name: "LLVM (clang) 19.1.5",
-        url: "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.5/clang+llvm-19.1.5-x86_64-pc-windows-msvc.tar.xz",
-        sha256: "467d1a73ca938f47734af3baac2e78c5e730285469096ee088bb5c9590cabd70",
-        size: 845_193_092,
+        name: "LLVM (clang) 22.1.8",
+        url: "https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/clang+llvm-22.1.8-x86_64-pc-windows-msvc.tar.xz",
+        sha256: "d96c2cc1736f4eb7fa43cb9bbdf56d93551a9ae0a9aadb9c99c3c3b2b712a234",
+        size: 862_053_924,
         archive: Archive::Tar { strip: true },
-        dir: "llvm-19.1.5",
+        dir: "llvm-22.1.8",
         trim: true,
     },
     Download {
@@ -107,12 +108,12 @@ pub const VC_REDIST_URL: &str = "https://aka.ms/vs/17/release/vc_redist.x64.exe"
 #[cfg(not(windows))]
 pub const TOOLS: &[Download] = &[
     Download {
-        name: "LLVM (clang) 19.1.5",
-        url: "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.5/LLVM-19.1.5-Linux-X64.tar.xz",
-        sha256: "13e9975b026d431c945927960e5f8c0a47a155a2f600f57e85f4d1482620c65f",
-        size: 1_652_713_376,
+        name: "LLVM (clang) 22.1.8",
+        url: "https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/LLVM-22.1.8-Linux-X64.tar.xz",
+        sha256: "df0e1ecf16caf3489a272a5eea4eec9b0d82878f6477fa309504f918a0006384",
+        size: 1_938_859_476,
         archive: Archive::Tar { strip: true },
-        dir: "llvm-19.1.5",
+        dir: "llvm-22.1.8",
         trim: true,
     },
     Download {

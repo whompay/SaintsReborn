@@ -1,5 +1,5 @@
 //! Online play over Epic comes as a separate "online pack" (the Epic-enabled
-//! runtime, co-op DLL, Epic DLL and eos.ini) from the GitHub release
+//! SDK modules, co-op DLL, Epic DLL and eos.ini) from the GitHub release
 //! "online-pack". It is installed only when it was built from exactly the
 //! source that was just built; the stamp is the same one
 //! scripts/online_stamp.ps1 computes.
@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// PowerShell's Sort-Object order for the lower-case paths used here:
 /// '-' is ignored, then '.' < '\' < '_' < other symbols < digits < letters.
@@ -33,12 +33,27 @@ fn ps_order(a: &str, b: &str) -> Ordering {
     weights(a).cmp(&weights(b)).then_with(|| a.cmp(b))
 }
 
+/// Every .patch file under `dir` (the SDK patch series), at any depth.
+fn add_patches(dir: &Path, rel: &str, files: &mut Vec<(String, PathBuf)>) -> Result<()> {
+    for e in fs::read_dir(dir).with_context(|| format!("could not read {}", dir.display()))? {
+        let e = e?;
+        let name = e.file_name().to_string_lossy().to_lowercase();
+        if e.file_type()?.is_dir() {
+            add_patches(&e.path(), &format!("{rel}{name}\\"), files)?;
+        } else if name.ends_with(".patch") {
+            files.push((format!("{rel}{name}"), e.path()));
+        }
+    }
+    Ok(())
+}
+
 pub fn stamp(root: &Path, sdk_commit: &str) -> Result<String> {
-    let mut files: Vec<(String, std::path::PathBuf)> = Vec::new();
-    files.push((
-        "\\patches\\rexglue-sdk.patch".into(),
-        root.join("patches").join("rexglue-sdk.patch"),
-    ));
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    add_patches(
+        &root.join("tools").join("sdk015").join("sdk-patches"),
+        "\\tools\\sdk015\\sdk-patches\\",
+        &mut files,
+    )?;
     for (dir, rel, exts) in [
         (
             root.join("core").join("WhompaysCoop"),
