@@ -1,7 +1,8 @@
 // Co-op in the game's own menus (coop_menu.cpp): Options > Host / Join / End
 // Co-op in the story pause menu and Join Co-op on the main menu. The rows only
 // appear when the Whompays Co-op mod is loaded; they call its exported
-// WhompaysCoop* functions.
+// WhompaysCoop* functions. The main menu's Quit Game row is here too (it is
+// always there).
 #pragma once
 #include <cstdint>
 
@@ -21,6 +22,10 @@ void CoopMainMenuPost(PPCContext& ctx, uint8_t* base);
 // True while the Join Co-op code box (the game's message dialog) has the
 // keyboard: kbm.cpp sends the game no keys then.
 bool CoopDialogOpen();
+
+// The controller's buttons while CoopDialogOpen() (kbm.cpp gives the game
+// none then): the main menu's Quit Game box answers to A / B.
+void CoopDialogPad(uint16_t buttons);
 
 // True for a moment after HOST / JOIN CO-OP in the pause menu: kbm.cpp sends
 // a Start press then, which closes the pause menu.

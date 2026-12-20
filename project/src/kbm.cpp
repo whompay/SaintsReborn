@@ -559,7 +559,9 @@ PPC_FUNC_IMPL(__imp__XamInputGetState) {
   }
   if (sr::CoopDialogOpen() || sr::ChatTyping()) {
     // The Join Co-op code box (coop_menu.cpp) reads the keyboard itself; the
-    // menus behind it get nothing.
+    // menus behind it get nothing. (The Quit Game box also answers to the
+    // controller's A / B, so it is handed the buttons first.)
+    sr::CoopDialogPad(uint16_t(state->gamepad.buttons));
     state->gamepad = {};
     return;
   }

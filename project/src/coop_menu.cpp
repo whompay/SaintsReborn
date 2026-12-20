@@ -14,12 +14,18 @@
 // state 0x8370DDB0 = 44, see kbm.cpp); once the picked save has loaded, the
 // co-op mod joins.
 //
+// "Quit Game" is the main menu's last row (with or without the co-op mod): the
+// Xbox game has none. It asks "Do you really want to quit?" (the game's own
+// QUIT_GAME_TEXT_SHORT, unused on the Xbox) in the same message dialog as the
+// code box, then closes the window the normal way (sr::RequestQuit).
+//
 // Both lists are finished with sub_8228CAD8; our rows are added right before
 // that (recognised by the return address), with the generic row adder
 // sub_8228BAB0 like the PC rows in options_menu.cpp.
 
 #include "coop_menu.h"
 #include "online_players.h"
+#include "options_menu.h"
 #include "photo_mode.h"
 
 #include <sr_reserved_names.h>
@@ -57,10 +63,12 @@ constexpr uint32_t kActiveScreen = 0x839E0DF8u;
 
 enum Action { kHost, kJoin, kStop, kName, kZombies };
 // 0-3: rows of the pause menu's CO-OP tab (mixed case like the game's own
-// rows), 4: the tab's name, 5: the main menu row (upper case like its rows).
-const char* const kLabels[] = {"Host Co-op", "Join Co-op", "End Co-op", "Leave Co-op", "CO-OP", "JOIN CO-OP", "Photo Mode"};
-constexpr int kLabelCount = 7;
-constexpr int kTabLabel = 4, kMainLabel = 5, kPhotoLabel = 6;
+// rows), 4: the tab's name, 5: the main menu row (upper case like its rows),
+// 7: the main menu's quit row.
+const char* const kLabels[] = {"Host Co-op", "Join Co-op", "End Co-op", "Leave Co-op", "CO-OP", "JOIN CO-OP", "Photo Mode",
+                               "QUIT GAME"};
+constexpr int kLabelCount = 8;
+constexpr int kTabLabel = 4, kMainLabel = 5, kPhotoLabel = 6, kQuitLabel = 7;
 // Story pause menu > OPTIONS: "Photo Mode" after Quit Game (photo_mode.cpp). Its list row, -1 = none.
 int g_photo_row = -1;
 
@@ -115,6 +123,12 @@ std::vector<Action> g_pause_actions;
 constexpr uint32_t kMainMenuObject = 0x82816CC0u;  // the main menu screen
 constexpr int kMainJoinRow = 2;
 int g_main_row = -1;            // our row in the main menu list
+// QUIT GAME: always the last row, after the game's 7 rows (and JOIN CO-OP), so
+// the rows above keep their numbers. Its game row number is 7, one past the
+// game's own rows: the A handler's jump table only takes 0-6 (cmplwi 6, bgt in
+// sub_822861F0), so the game ignores A on it, and ListRow / GameRow below map
+// it like any row after ours.
+int g_quit_row = -1;
 uint32_t g_main_object = 0;
 uint16_t g_main_cursor_before = 0;
 
@@ -142,7 +156,12 @@ std::string g_typed;
 bool g_typed_changed = false;
 bool g_name_changed = false;  // rebuild the CO-OP tab (new name row text)
 bool g_key_was_down[256] = {};
-enum class DialogFor { kNone, kPause, kMainMenu, kName, kFriend } g_dialog_for = DialogFor::kNone;
+enum class DialogFor { kNone, kPause, kMainMenu, kName, kFriend, kQuit } g_dialog_for = DialogFor::kNone;
+// Controller buttons while the dialog is open (kbm.cpp, sr::CoopDialogPad) and
+// at the last poll; the Quit Game box takes A / B from them.
+constexpr uint16_t kPadA = 0x1000, kPadB = 0x2000;
+std::atomic<uint16_t> g_dialog_pad{0};
+uint16_t g_dialog_pad_was = 0;
 
 // From the pause menu, hosting / joining starts once the game runs again
 // (hosting online right away with the pause menu up crashed): the pause
@@ -470,6 +489,79 @@ int PollTyping() {
   return 0;
 }
 
+// The Quit Game box: 1 for Enter / Y / the controller's A, -1 for Esc /
+// Backspace / N / B, 0 otherwise. Only new presses count (the A that picked
+// the row must be let go first).
+int PollConfirm() {
+  const uint16_t pad = g_dialog_pad.load();
+  const uint16_t pad_pressed = uint16_t(pad & ~g_dialog_pad_was);
+  g_dialog_pad_was = pad;
+  int r = (pad_pressed & kPadA) ? 1 : (pad_pressed & kPadB) ? -1 : 0;
+  if (!WindowFocused()) {
+    for (int vk = 0; vk < 256; ++vk) g_key_was_down[vk] = KeyDown(vk);
+    return r;
+  }
+  // Every key is polled each time, so all of them track their presses.
+  const bool enter = Pressed(VK_RETURN), y = Pressed('Y');
+  const bool esc = Pressed(VK_ESCAPE), back = Pressed(VK_BACK), n = Pressed('N');
+  if (enter || y) r = 1;
+  else if (esc || back || n) r = -1;
+  return r;
+}
+
+// The game's text for a string table key (UTF-16BE), or 0. The game looks
+// texts up with sub_8251F318(table 0x83E87D30, hash of the key), usually
+// through sub_8251EBC8(key): an open-addressed table (+8 entries of 8 bytes:
+// hash, text; +12 entry count), only once the strings are loaded (byte
+// 0x837100B3). The hash (sub_82637B58) is a CRC over the key's bytes with the
+// table the game builds at 0x82AB5060.
+uint32_t GameText(uint8_t* base, const char* key) {
+  constexpr uint32_t kStringTable = 0x83E87D30u, kHashTable = 0x82AB5060u;
+  if (!Host(base, 0x837100B3u)[0] || !R32(base, kHashTable + 4)) return 0;
+  uint32_t hash = 0;
+  for (const char* c = key; *c; ++c) hash = R32(base, kHashTable + ((uint8_t(*c) ^ hash) & 0xFF) * 4) ^ (hash >> 8);
+  const uint32_t entries = R32(base, kStringTable + 8), count = R32(base, kStringTable + 12);
+  if (!entries || !count) return 0;
+  uint32_t i = hash % count;
+  for (uint32_t n = 0; n < count; ++n, i = (i + 1) % count) {
+    const uint32_t e = entries + i * 8;
+    if (R32(base, e) == hash) return R32(base, e + 4);
+    if (!R32(base, e + 4)) return 0;
+  }
+  return 0;
+}
+
+// The Quit Game box's text in the game's own words where it has them
+// (QUIT_GAME_TEXT_SHORT, CONTROL_YES / CONTROL_NO), with the A / B button
+// characters like the code box.
+void WriteQuitBody(uint8_t* base) {
+  std::vector<uint16_t> body;
+  const auto add_ascii = [&](const char* s) {
+    for (; *s; ++s) body.push_back(uint16_t(uint8_t(*s)));
+  };
+  const auto add_game = [&](const char* key, const char* fallback) {
+    const uint32_t t = GameText(base, key);
+    if (!t || !R16(base, t)) {
+      add_ascii(fallback);
+      return;
+    }
+    for (uint32_t i = 0; i < 160; ++i) {
+      const uint16_t c = R16(base, t + i * 2);
+      if (!c) break;
+      body.push_back(c);
+    }
+  };
+  add_game("QUIT_GAME_TEXT_SHORT", "Do you really want to quit?");
+  add_ascii("\n\n\x7F ");
+  add_game("CONTROL_YES", "YES");
+  add_ascii("     \x81 ");
+  add_game("CONTROL_NO", "NO");
+  const uint32_t room = kTextSize / 2 - 1;
+  if (body.size() > room) body.resize(room);
+  for (size_t i = 0; i < body.size(); ++i) W16(base, g_dialog_text + uint32_t(i) * 2, body[i]);
+  W16(base, g_dialog_text + uint32_t(body.size()) * 2, 0);
+}
+
 void ShowDialog(PPCContext& ctx, uint8_t* base, DialogFor why);
 
 }  // namespace
@@ -498,7 +590,7 @@ void ShowDialog(PPCContext& ctx, uint8_t* base, DialogFor why) {
   g_dialog_for = why;
   if (why == DialogFor::kName) {
     g_typed = PlayerName().substr(0, 15);
-  } else if (why == DialogFor::kFriend) {
+  } else if (why == DialogFor::kFriend || why == DialogFor::kQuit) {
     g_typed.clear();
   } else {
     g_typed = CoopLastJoin();
@@ -507,9 +599,18 @@ void ShowDialog(PPCContext& ctx, uint8_t* base, DialogFor why) {
   }
   g_typed_changed = false;
   WriteText(base, g_dialog_title,
-            why == DialogFor::kName ? "PLAYER NAME" : why == DialogFor::kFriend ? "ADD FRIEND" : "JOIN CO-OP", kTitleSize);
-  WriteText(base, g_dialog_text, DialogBody(), kTextSize);
+            why == DialogFor::kName     ? "PLAYER NAME"
+            : why == DialogFor::kFriend ? "ADD FRIEND"
+            : why == DialogFor::kQuit   ? "QUIT GAME"
+                                        : "JOIN CO-OP",
+            kTitleSize);
+  if (why == DialogFor::kQuit) WriteQuitBody(base);
+  else WriteText(base, g_dialog_text, DialogBody(), kTextSize);
   for (int vk = 0; vk < 256; ++vk) g_key_was_down[vk] = KeyDown(vk);
+  // Controller buttons held now don't count (all count as held until
+  // kbm.cpp reports them again).
+  g_dialog_pad.store(0xFFFF);
+  g_dialog_pad_was = 0xFFFF;
   g_dialog_for = why;
   g_dialog_state = DialogState::kOpen;
   g_dialog_open.store(true);
@@ -653,20 +754,29 @@ PPC_FUNC(sub_8228CAD8) {
     g_mp_reselect_minp = false;
     return;
   }
-  if (lr == kMainMenuDone && CoopLoaded()) {
+  if (lr == kMainMenuDone) {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     const uint32_t menu = R32(base, kMenuPointer);
+    g_quit_row = -1;
     if (menu && EnsureTexts(base)) {
-      const int first = int(R16(base, menu + 58));
-      AddRow(ctx, base, g_text[kMainLabel]);
-      if (MoveLastRow(base, menu, first, kMainJoinRow)) g_main_row = kMainJoinRow;
-      else g_main_row = first;
+      if (CoopLoaded()) {
+        const int first = int(R16(base, menu + 58));
+        AddRow(ctx, base, g_text[kMainLabel]);
+        if (MoveLastRow(base, menu, first, kMainJoinRow)) g_main_row = kMainJoinRow;
+        else g_main_row = first;
+      }
+      // QUIT GAME, last.
+      const int row = int(R16(base, menu + 58));
+      AddRow(ctx, base, g_text[kQuitLabel]);
+      if (int(R16(base, menu + 58)) == row + 1) g_quit_row = row;
     }
   }
   __imp__sub_8228CAD8(ctx, base);
-  if (lr == kMainMenuDone && g_main_row >= 0) {
+  if (lr == kMainMenuDone && (g_main_row >= 0 || g_quit_row >= 0)) {
     // The builder put the cursor on the game's remembered row before ours
-    // was there: put it on the same row in the new order.
+    // were there (sub_8228BE98 ignores a row past the end, so a cursor left
+    // on QUIT GAME went back to the top): put it on the same row in the new
+    // order.
     const uint32_t object = g_main_object ? g_main_object : kMainMenuObject;
     Select(ctx, base, ListRow(R16(base, object + 8)));
   }
@@ -1413,8 +1523,16 @@ bool sr::CoopMainMenuPre(PPCContext& ctx, uint8_t* base) {
     return true;
   }
   const uint32_t menu = R32(base, kMenuPointer);
-  if (g_main_row < 0 || !g_main_object || !menu || g_main_row >= int(R16(base, menu + 58))) return false;
+  if (!g_main_object || !menu) return false;
+  const int rows = int(R16(base, menu + 58));
   const uint16_t cursor = R16(base, menu + 62);
+  // QUIT GAME: the game ignores A on it (its row number is past its own).
+  if (g_quit_row >= 0 && g_quit_row < rows && cursor == uint16_t(g_quit_row) && !g_dialog_open.load() &&
+      MainConfirmPressed(ctx, base)) {
+    REXLOG_INFO("Main menu: Quit Game");
+    ShowDialog(ctx, base, DialogFor::kQuit);
+  }
+  if (g_main_row < 0 || g_main_row >= rows) return false;
   // The game's A handler reads its own row number (it skips 0xFFFF, ours).
   W16(base, g_main_object + 8, GameRow(cursor));
   g_main_cursor_before = cursor;
@@ -1645,6 +1763,12 @@ bool sr::CoopDialogOpen() { return g_dialog_open.load(); }
 
 namespace {
 void DialogDone(bool ok) {
+  if (g_dialog_for == DialogFor::kQuit) {
+    REXLOG_INFO("Main menu: quit {}", ok ? "confirmed, closing the window" : "cancelled");
+    g_dialog_for = DialogFor::kNone;
+    if (ok) sr::RequestQuit();
+    return;
+  }
   std::string code;
   for (char c : g_typed)
     if (c != ' ') code += c;
@@ -1695,7 +1819,7 @@ PPC_FUNC(sub_8229F288) {
     return;
   }
   if (g_dialog_state == DialogState::kOpen) {
-    const int r = PollTyping();
+    const int r = g_dialog_for == DialogFor::kQuit ? PollConfirm() : PollTyping();
     if (g_typed_changed) {
       g_typed_changed = false;
       // Wrap the new text again, keeping the box shown as it is.
@@ -1722,10 +1846,14 @@ PPC_FUNC(sub_8229F288) {
 
 void DialogReleasePoll() {
   std::lock_guard<std::recursive_mutex> lock(g_mutex);
-  // Menus get the keyboard back once Enter / Esc are let go (or they would
-  // take the same press).
-  if (g_dialog_state == DialogState::kWaitRelease && !KeyDown(VK_RETURN) && !KeyDown(VK_ESCAPE)) {
+  // Menus get the keyboard back once Enter / Esc (and Backspace, the
+  // controller's A / B: the Quit Game box takes those) are let go (or they
+  // would take the same press).
+  if (g_dialog_state == DialogState::kWaitRelease && !KeyDown(VK_RETURN) && !KeyDown(VK_ESCAPE) &&
+      !KeyDown(VK_BACK) && (g_dialog_pad.load() & (kPadA | kPadB)) == 0) {
     g_dialog_state = DialogState::kClosed;
     g_dialog_open.store(false);
   }
 }
+
+void sr::CoopDialogPad(uint16_t buttons) { g_dialog_pad.store(buttons); }

@@ -904,6 +904,13 @@ public:
                     fps_shown_ = fps_overlay_.IsVisible();
                 });
             };
+            // Main menu QUIT GAME (sr::RequestQuit): the same path as the
+            // window's X button (OnClosing below).
+            host.close_window = [this]() {
+                app_context().CallInUIThread([this]() {
+                    if (window_) window_->RequestClose();
+                });
+            };
             sr::SetOptionsHost(std::move(host));
             // FPS counter from the options menu: a file named "show_fps".
             if (FILE* ff = std::fopen("show_fps", "rb")) {
