@@ -453,7 +453,8 @@ int InstallHook(uint32_t guest_address, HostFunction hook, HostFunction* origina
   if (status == MH_OK) status = g_hook_batch ? MH_QueueEnableHook(head) : MH_EnableHook(head);
   if (status != MH_OK) {
     char text[128];
-    std::snprintf(text, sizeof(text), "Hook failed at %08X (%s)", guest_address, MH_StatusToString(status));
+    std::snprintf(text, sizeof(text), "Hook failed at %08X (%s)", guest_address,
+                  MH_StatusToString(status));
     Log("WML", text);
     return -4;
   }

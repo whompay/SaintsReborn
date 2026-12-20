@@ -65,7 +65,7 @@ and a global `wml` table:
 | `wml.set_look({sharpen, bloom, bloom_threshold, exposure, contrast, saturation, vibrance, filmic, temperature, tint, vignette, black_level, fxaa, anisotropic_filtering})` | Changes the finished picture (see the Modern Look mod for what each value does). `wml.set_look()` restores the original picture. Native mods: `set_look` in `wml.h`. |
 | `wml.mouse_look()` | Returns how far the mouse (or the controller's right stick) would have turned the camera since the last call, as `yaw, pitch` in radians (positive = right / up). For mods that steer a view themselves. |
 | `wml.on_frame(function)` | Calls the function once every frame. |
-| `wml.hook(addr, function(ctx) ... end)` | Replaces the game function at `addr`. |
+| `wml.hook(addr, function(ctx) ... end)` | Replaces the game function at `addr`. Raises an error if it can't be hooked (`wml.log` says why); call it with `pcall` to keep the rest of the script running then. |
 | `wml.setting(name, default)` | A value from the mod's `[settings]` (see Settings below). |
 | `wml.mod_name`, `wml.mod_folder` | This mod's name and folder. |
 

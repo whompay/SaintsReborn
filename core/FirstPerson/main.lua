@@ -410,11 +410,23 @@ local function limit_vehicle_look(active)
   wml.limit_camera(yaw, pitch, math.rad(vehicle_look_limit), math.rad(vehicle_look_up), math.rad(vehicle_look_down))
 end
 
-wml.hook(FOLLOW_CAMERA, function(ctx)
+-- A hook can fail (wml.log has MinHook's reason, e.g. a build whose code
+-- there can't be patched). Then first person can't place the camera, but the
+-- rest of the script, the V key included, keeps running.
+local hooks_ok = true
+local function hook(address, fn)
+  local ok, err = pcall(wml.hook, address, fn)
+  if not ok then
+    hooks_ok = false
+    wml.log("First person can't move the camera: " .. tostring(err))
+  end
+end
+
+hook(FOLLOW_CAMERA, function(ctx)
   ctx:call_original()
   check_store(ctx)
   follow_camera_frame = game_frame
-  if not enabled or not first_person_allowed() then return end
+  if not enabled or not hooks_ok or not first_person_allowed() then return end
   -- Only the body is turned here; the camera itself is placed after the
   -- camera manager (below). Writing the follow camera's own position (+56)
   -- made the vehicle cameras, which aim from it, spin.
@@ -557,7 +569,7 @@ wml.on_frame(function()
   end
 end)
 local active_switches = 0
-wml.hook(CAMERA_UPDATE, function(ctx)
+hook(CAMERA_UPDATE, function(ctx)
   local raw = enabled and follow_camera_recent() and first_person_allowed()
   -- Tumbling (bailing out of a moving car, knocked down, ragdoll): the eyes
   -- can't be followed well, so the normal camera shows it until the player
@@ -641,7 +653,8 @@ local last_mode = -1
 wml.on_frame(function()
   if wml.key_pressed(key) then
     enabled = not enabled
-    wml.log(enabled and "First person on" or "First person off")
+    wml.log((enabled and "First person on" or "First person off") ..
+      (hooks_ok and "" or " (no camera hook, see above)"))
   end
   if debug then
     local mode = wml.read_u32(CAMERA_MODE) + wml.read_u32(CAMERA) * 1000 + (store_open and 100000 or 0)

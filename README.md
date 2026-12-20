@@ -160,6 +160,7 @@ input. This repository adds the Saints Row-specific parts:
 | `project/src/wml`, `project/launcher` | Whompay's Mod Loader and its launcher |
 | `modding` | Mod API header, examples and documentation |
 | `tools/sdk015/sdk-patches` | Changes to the SDK that the game needs (a patch series per topic) |
+| `patches/minhook-trampoline.patch` | MinHook fix so mods can hook functions that start with AVX code |
 | `tools/xiso_extract` | Xbox disc image (XDVDFS) extractor |
 | `scripts/setup.ps1` | The build script behind `setup.bat` |
 
