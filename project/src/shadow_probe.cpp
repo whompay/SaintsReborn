@@ -9,6 +9,7 @@
 // object +8 (position) and object +20 (rotation)).
 
 #include <algorithm>
+#include "physical_ext.h"
 #include <cmath>
 #include <atomic>
 #include <cstring>

@@ -20,6 +20,17 @@ restvmx_14_address = 0x8275B3E8
 savevmx_64_address = 0x8275B1E4
 restvmx_64_address = 0x8275B47C
 
+# Extended physical memory: the runtime's second 512 MB block (guest 0xC0000000,
+# physical 0x20000000 up). The D3D library linked into the game (this address
+# range, plus inlined copies the recompiler finds by their shape) converts
+# addresses for 512 MB; the recompiler rewrites those conversions. The counts
+# are what it must find: the codegen fails on any other result, because a game
+# built without the rewrite hangs at the first world load.
+physical_ext_d3d_start = 0x825C8000
+physical_ext_d3d_end = 0x825E6000
+physical_ext_rewrites = 214
+physical_ext_left = 21
+
 [entrypoint.functions]
 # Unresolved branch targets
 0x82608CC0 = { name = "sub_82608CC0" }

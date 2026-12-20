@@ -20,6 +20,27 @@ index 9b3cdf5..cc94bfc 100644
  
  # Sanitizer support for debugging memory corruption and undefined behavior
  if(REXGLUE_ENABLE_SANITIZERS)
+diff --git a/include/rex/codegen/config.h b/include/rex/codegen/config.h
+index 8200139..89713bf 100644
+--- a/include/rex/codegen/config.h
++++ b/include/rex/codegen/config.h
+@@ -112,6 +112,16 @@ struct RecompilerConfig {
+   std::unordered_map<uint32_t, JumpTable> switchTables;
+   std::unordered_map<uint32_t, MidAsmHook> midAsmHooks;
+   uint32_t longJmpAddress = 0;
++
++  // === Extended physical memory (physical_ext.cpp) ===
++  // The title's D3D library, [start, end): its inline address conversions are
++  // rewritten for the runtime's second 512 MB block. 0 / 0 = off.
++  uint32_t physicalExtD3dStart = 0;
++  uint32_t physicalExtD3dEnd = 0;
++  // What the rewrite must find, or the codegen fails (0 = not checked).
++  uint32_t physicalExtRewrites = 0;
++  uint32_t physicalExtLeft = 0;
++  bool physicalExtEnabled() const { return physicalExtD3dEnd > physicalExtD3dStart; }
+   uint32_t setJmpAddress = 0;
+ 
+   // === rexcrt: CRT function address overrides ===
 diff --git a/include/rex/filesystem/devices/host_path_file.h b/include/rex/filesystem/devices/host_path_file.h
 index 789315c..eaa592f 100644
 --- a/include/rex/filesystem/devices/host_path_file.h
@@ -1268,7 +1289,7 @@ index 3b0fd61..501cca6 100644
  
      explicit Modification(uint64_t modification_value = 0) : value(modification_value) {
 diff --git a/include/rex/graphics/pipeline/texture/cache.h b/include/rex/graphics/pipeline/texture/cache.h
-index d26cd4f..3a04bf7 100644
+index d26cd4f..9aa4b06 100644
 --- a/include/rex/graphics/pipeline/texture/cache.h
 +++ b/include/rex/graphics/pipeline/texture/cache.h
 @@ -68,6 +68,13 @@ class TextureCache {
@@ -1285,7 +1306,26 @@ index d26cd4f..3a04bf7 100644
    uint32_t draw_resolution_scale_x() const { return draw_resolution_scale_x_; }
    uint32_t draw_resolution_scale_y() const { return draw_resolution_scale_y_; }
    bool IsDrawResolutionScaled() const {
-@@ -226,9 +233,18 @@ class TextureCache {
+@@ -138,7 +145,8 @@ class TextureCache {
+ 
+     // Physical 4 KB page with the base mip level, disregarding A/C/E address
+     // range prefix.
+-    uint32_t base_page : 17;             // 17 total
++    // 18 bits: 1 GB, the console's 512 MB and the extended physical block.
++    uint32_t base_page : 18;
+     xenos::DataDimension dimension : 2;  // 19
+     uint32_t width_minus_1 : 13;         // 32
+ 
+@@ -146,7 +154,7 @@ class TextureCache {
+     uint32_t tiled : 1;            // 46
+     uint32_t packed_mips : 1;      // 47
+     // Physical 4 KB page with mip 1 and smaller.
+-    uint32_t mip_page : 17;  // 64
++    uint32_t mip_page : 18;
+ 
+     // (Layers for stacked and 3D, 6 for cube, 1 for other dimensions) - 1.
+     uint32_t depth_or_array_size_minus_1 : 10;  // 74
+@@ -226,9 +234,18 @@ class TextureCache {
      bool mips_outdated(const std::unique_lock<std::recursive_mutex>& global_lock) const {
        return mips_outdated_;
      }
@@ -1305,7 +1345,7 @@ index d26cd4f..3a04bf7 100644
  
      // For LRU caching - updates the last usage frame and moves the texture to
      // the end of the usage queue. Must be called any time the texture is
-@@ -269,9 +285,14 @@ class TextureCache {
+@@ -269,9 +286,14 @@ class TextureCache {
      bool base_outdated_ = false;
      // Whether the recent mip data needs reloading from the memory.
      bool mips_outdated_ = false;
@@ -1320,7 +1360,7 @@ index d26cd4f..3a04bf7 100644
      SharedMemory::WatchHandle mips_watch_handle_ = nullptr;
    };
  
-@@ -515,6 +536,20 @@ class TextureCache {
+@@ -515,6 +537,20 @@ class TextureCache {
    // create the texture - if it's nullptr, occasionally a recreation attempt
    // should be made.
    Texture* FindOrCreateTexture(TextureKey key);
@@ -1341,7 +1381,7 @@ index d26cd4f..3a04bf7 100644
  
    static const LoadShaderInfo& GetLoadShaderInfo(LoadShaderIndex load_shader_index) {
      assert_true(load_shader_index < kLoadShaderCount);
-@@ -576,6 +611,10 @@ class TextureCache {
+@@ -576,6 +612,10 @@ class TextureCache {
    static void ScaledResolveGlobalWatchCallbackThunk(
        const std::unique_lock<std::recursive_mutex>& global_lock, void* context,
        uint32_t address_first, uint32_t address_last, bool invalidated_by_gpu);
@@ -1352,7 +1392,7 @@ index d26cd4f..3a04bf7 100644
    void ScaledResolveGlobalWatchCallback(const std::unique_lock<std::recursive_mutex>& global_lock,
                                          uint32_t address_first, uint32_t address_last,
                                          bool invalidated_by_gpu);
-@@ -614,6 +653,8 @@ class TextureCache {
+@@ -614,6 +654,8 @@ class TextureCache {
    // so need to recheck if textures aren't outdated, disregarding whether fetch
    // constants have been changed.
    std::atomic<bool> texture_became_outdated_{false};
@@ -1362,7 +1402,7 @@ index d26cd4f..3a04bf7 100644
    std::array<TextureBinding, xenos::kTextureFetchConstantCount> texture_bindings_;
    // Bit vector with bits reset on fetch constant writes to avoid parsing fetch
 diff --git a/include/rex/graphics/shared_memory.h b/include/rex/graphics/shared_memory.h
-index 4d85a2b..bfbbde6 100644
+index 4d85a2b..b34ea5b 100644
 --- a/include/rex/graphics/shared_memory.h
 +++ b/include/rex/graphics/shared_memory.h
 @@ -10,9 +10,15 @@
@@ -1381,16 +1421,19 @@ index 4d85a2b..bfbbde6 100644
  #include <vector>
  
  #include <rex/memory.h>
-@@ -25,6 +31,8 @@ namespace rex::graphics {
+@@ -25,7 +31,10 @@ namespace rex::graphics {
  // system page size granularity.
  class SharedMemory {
   public:
+-  static constexpr uint32_t kBufferSizeLog2 = 29;
 +  memory::Memory& memory() const { return memory_; }
 +
-   static constexpr uint32_t kBufferSizeLog2 = 29;
++  // 1 GB: the console's 512 MB and the extended physical block above it.
++  static constexpr uint32_t kBufferSizeLog2 = 30;
    static constexpr uint32_t kBufferSize = 1 << kBufferSizeLog2;
  
-@@ -83,6 +91,19 @@ class SharedMemory {
+   virtual ~SharedMemory();
+@@ -83,6 +92,19 @@ class SharedMemory {
    // (to up to the first GPU-written page, as an access violation exception
    // count optimization) as modified by the CPU, also invalidating GPU-written
    // pages directly in the range.
@@ -1410,7 +1453,7 @@ index 4d85a2b..bfbbde6 100644
    std::pair<uint32_t, uint32_t> MemoryInvalidationCallback(uint32_t physical_address_start,
                                                             uint32_t length, bool exact_range);
  
-@@ -110,8 +131,6 @@ class SharedMemory {
+@@ -110,8 +132,6 @@ class SharedMemory {
    static constexpr uint32_t kHostGpuMemoryOptimalSparseAllocationLog2 = 22;
    static_assert(kHostGpuMemoryOptimalSparseAllocationLog2 <= kBufferSizeLog2);
  
@@ -1419,7 +1462,7 @@ index 4d85a2b..bfbbde6 100644
    uint32_t page_size_log2() const { return page_size_log2_; }
  
    uint32_t host_gpu_memory_sparse_granularity_log2() const {
-@@ -140,6 +159,56 @@ class SharedMemory {
+@@ -140,6 +160,56 @@ class SharedMemory {
    virtual bool UploadRanges(
        const std::vector<std::pair<uint32_t, uint32_t>>& upload_page_ranges) = 0;
  
@@ -1476,6 +1519,21 @@ index 4d85a2b..bfbbde6 100644
   private:
    memory::Memory& memory_;
  
+diff --git a/include/rex/graphics/xenos.h b/include/rex/graphics/xenos.h
+index f7fd14e..de3d27a 100644
+--- a/include/rex/graphics/xenos.h
++++ b/include/rex/graphics/xenos.h
+@@ -1070,6 +1070,10 @@ inline uint32_t GpuToCpu(uint32_t p) {
+ }
+ 
+ inline uint32_t CpuToGpu(uint32_t p) {
++  // As rex::memory::GuestToPhysical (xmemory.h): 0xC0000000 is the extended
++  // physical block, physical 0x20000000-0x3FFFFFFF.
++  if (p - 0xC0000000u < 0x20000000u) return p - 0xA0000000u;
++  if (p - 0x20000000u < 0x20000000u) return p;
+   return p & 0x1FFFFFFF;
+ }
+ 
 diff --git a/include/rex/input/mnk/mnk_input_driver.h b/include/rex/input/mnk/mnk_input_driver.h
 index c8751b7..bda99c1 100644
 --- a/include/rex/input/mnk/mnk_input_driver.h
@@ -1519,6 +1577,83 @@ index ec37017..4015508 100644
    uint32_t type() const { return 1 | 2; /* local | online profile? */ }
  
    void set_kernel_state(KernelState* ks) { kernel_state_ = ks; }
+diff --git a/include/rex/system/xmemory.h b/include/rex/system/xmemory.h
+index 0c39a42..589e6f2 100644
+--- a/include/rex/system/xmemory.h
++++ b/include/rex/system/xmemory.h
+@@ -38,6 +38,22 @@ namespace rex::memory::detail {
+ ///   - macOS arm64:    16KB granularity  -> offset
+ ///   - macOS x86_64:    4KB granularity  -> no offset
+ ///   - Linux (any):     4KB granularity  -> no offset (mmap handles it natively)
++// Extended physical memory. The console has 512 MB of physical memory, seen at
++// 0xA0000000 (64 KB pages), 0xC0000000 (16 MB pages) and 0xE0000000 (4 KB
++// pages). Here the 0xC0000000 view is not an alias: it is a second 512 MB
++// block, physical 0x20000000-0x3FFFFFFF, so the guest has 1 GB.
++constexpr u32 kPhysicalBaseSize = 0x20000000u;
++constexpr u32 kPhysicalExtBase = 0xC0000000u;   // guest view of the extension
++constexpr u32 kPhysicalExtSize = 0x20000000u;
++constexpr u32 kPhysicalSize = kPhysicalBaseSize + kPhysicalExtSize;
++// Guest address (any physical view, or already physical) -> physical address,
++// without the 0xE0000000 view's +0x1000.
++constexpr u32 GuestToPhysical(u32 a) noexcept {
++  if (a - kPhysicalExtBase < kPhysicalExtSize) return a - kPhysicalExtBase + kPhysicalBaseSize;
++  if (a - kPhysicalBaseSize < kPhysicalExtSize) return a;   // already an extension address
++  return a & 0x1FFFFFFFu;
++}
++
+ constexpr u32 PhysicalHostOffset([[maybe_unused]] u32 guest_addr) noexcept {
+ #if REX_PLATFORM_WIN32 || (REX_PLATFORM_MAC && defined(__aarch64__))
+   return (guest_addr >= 0xE0000000u) ? 0x1000u : 0u;
+@@ -50,6 +66,12 @@ constexpr u32 PhysicalHostOffset([[maybe_unused]] u32 guest_addr) noexcept {
+ 
+ namespace rex::memory {
+ 
++using detail::GuestToPhysical;
++using detail::kPhysicalBaseSize;
++using detail::kPhysicalExtBase;
++using detail::kPhysicalExtSize;
++using detail::kPhysicalSize;
++
+ /// Lightweight guest-to-host pointer translation using the memory base.
+ /// For hooks and kernel code operating with the base pointer directly.
+ /// Same raw arithmetic as recompiled code; no Memory* or heap lookup needed.
+@@ -297,7 +319,8 @@ class PhysicalHeap : public BaseHeap {
+ 
+   // Initializes the heap properties and allocates the page table.
+   void Initialize(memory::Memory* memory, uint8_t* membase, HeapType heap_type, uint32_t heap_base,
+-                  uint32_t heap_size, uint32_t page_size, VirtualHeap* parent_heap);
++                  uint32_t heap_size, uint32_t page_size, VirtualHeap* parent_heap,
++                  uint32_t physical_base = 0);
+ 
+   bool Alloc(uint32_t size, uint32_t alignment, uint32_t allocation_type, uint32_t protect,
+              bool top_down, uint32_t* out_address) override;
+@@ -332,6 +355,8 @@ class PhysicalHeap : public BaseHeap {
+   std::unique_lock<std::recursive_mutex> AcquireHostPageReconcileLock() const override;
+ 
+   VirtualHeap* parent_heap_;
++  // Physical address of heap_base_ (0 for the console's three views).
++  uint32_t physical_base_ = 0;
+ 
+   uint32_t system_page_size_;
+   uint32_t system_page_count_;
+@@ -402,7 +427,7 @@ class Memory {
+   // Note that the contents at the specified host address are big-endian.
+   template <typename T = uint8_t*>
+   inline T TranslatePhysical(uint32_t guest_address) const {
+-    return reinterpret_cast<T>(physical_membase_ + (guest_address & 0x1FFFFFFF));
++    return reinterpret_cast<T>(physical_membase_ + GuestToPhysical(guest_address));
+   }
+ 
+   // Translates a host address to a guest virtual address.
+@@ -537,6 +562,8 @@ class Memory {
+ 
+   // Gets the physical base heap.
+   VirtualHeap* GetPhysicalHeap();
++  // The second 512 MB block (guest 0xC0000000, physical 0x20000000).
++  PhysicalHeap* GetExtendedPhysicalHeap() { return &heaps_.vC0000000; }
+ 
+   // Dumps a map of all allocated memory to the log.
+   void DumpMap();
 diff --git a/include/rex/ui/presenter.h b/include/rex/ui/presenter.h
 index afb4a30..12749a3 100644
 --- a/include/rex/ui/presenter.h
@@ -1691,6 +1826,320 @@ index 7a711a8..3bae941 100644
  
    if (out_index) {
      *out_index = index;
+diff --git a/src/codegen/CMakeLists.txt b/src/codegen/CMakeLists.txt
+index cdd4f13..85028b7 100644
+--- a/src/codegen/CMakeLists.txt
++++ b/src/codegen/CMakeLists.txt
+@@ -8,6 +8,7 @@ set(CODEGEN_CORE_SOURCES
+     code_emitter.cpp
+     decoded_binary.cpp
+     codegen_writer.cpp
++    physical_ext.cpp
+     output_partition.cpp
+     output_stamp.cpp
+     config.cpp
+diff --git a/src/codegen/codegen_writer.cpp b/src/codegen/codegen_writer.cpp
+index a0484fb..f78b4b9 100644
+--- a/src/codegen/codegen_writer.cpp
++++ b/src/codegen/codegen_writer.cpp
+@@ -31,6 +31,7 @@
+ 
+ #include "codegen_logging.h"
+ #include "file_io.h"
++#include "physical_ext.h"
+ #include "template_registry_internal.h"
+ 
+ namespace {
+@@ -262,9 +263,13 @@ bool CodegenWriter::write(bool force) {
+   const size_t maxFileBytes = REXCVAR_GET(max_file_size_bytes);
+   std::unordered_set<std::string> referenced;
+   emitCtx.referenced = &referenced;
++  PhysicalExtCounts physicalExt;
+   for (const auto* fn : functions) {
+     referenced.clear();
+     std::string code = fn->emitCpp(emitCtx);
++    if (!RewritePhysicalExt(code, static_cast<uint32_t>(fn->base()), config(), physicalExt)) {
++      return false;
++    }
+     if (code.size() > maxFileBytes) {
+       REXCODEGEN_WARN("Function 0x{:08X} is {} bytes, exceeds max_file_size_bytes ({})", fn->base(),
+                       code.size(), maxFileBytes);
+@@ -274,6 +279,19 @@ bool CodegenWriter::write(bool force) {
+     references.push_back(referenced);
+   }
+   emitCtx.referenced = nullptr;
++  if (config().physicalExtEnabled()) {
++    REXCODEGEN_INFO("physical_ext: {} address conversions rewritten, {} other 29-bit masks left",
++                    physicalExt.rewritten, physicalExt.left);
++    if ((config().physicalExtRewrites && physicalExt.rewritten != config().physicalExtRewrites) ||
++        (config().physicalExtLeft && physicalExt.left != config().physicalExtLeft)) {
++      REXCODEGEN_ERROR(
++          "physical_ext: expected {} rewritten and {} left (manifest physical_ext_rewrites / "
++          "physical_ext_left). The title or the recompiler changed: check the sites before "
++          "changing the numbers, a title built without the rewrite hangs.",
++          config().physicalExtRewrites, config().physicalExtLeft);
++      return false;
++    }
++  }
+ 
+   auto partition = OutputPartition::Load(outputPath / kPartitionFileName);
+   auto buckets = partition.Assign(sizes, maxFileBytes);
+@@ -295,6 +313,10 @@ bool CodegenWriter::write(bool force) {
+     SaveCurrentOutData(fmt::format("{}_funcs.{}.h", projectName, index));
+ 
+     println("#include \"{}_funcs.{}.h\"\n", projectName, index);
++    if (config().physicalExtEnabled()) {
++      out += PhysicalExtMacro();
++      out += "\n";
++    }
+     for (size_t entry : buckets[index]) {
+       out += bodies[entry];
+     }
+diff --git a/src/codegen/config.cpp b/src/codegen/config.cpp
+index 5da54a0..3de21ca 100644
+--- a/src/codegen/config.cpp
++++ b/src/codegen/config.cpp
+@@ -121,6 +121,15 @@ void ApplyToml(const toml::table& toml, RecompilerConfig& cfg, const std::string
+   }
+ 
+   // Integer scalars (only override if present)
++  for (const auto& [key, field] : {std::pair<const char*, uint32_t RecompilerConfig::*>{
++                                       "physical_ext_d3d_start", &RecompilerConfig::physicalExtD3dStart},
++                                   {"physical_ext_d3d_end", &RecompilerConfig::physicalExtD3dEnd},
++                                   {"physical_ext_rewrites", &RecompilerConfig::physicalExtRewrites},
++                                   {"physical_ext_left", &RecompilerConfig::physicalExtLeft}}) {
++    if (auto v = toml[key].value<int64_t>()) {
++      MergeScalar(cfg.*field, static_cast<uint32_t>(*v), key);
++    }
++  }
+   if (auto v = toml["longjmp_address"].value<int64_t>()) {
+     uint32_t addr = static_cast<uint32_t>(*v);
+     MergeScalar(cfg.longJmpAddress, addr, "longjmp_address");
+diff --git a/src/codegen/physical_ext.cpp b/src/codegen/physical_ext.cpp
+new file mode 100644
+index 0000000..7e4acac
+--- /dev/null
++++ b/src/codegen/physical_ext.cpp
+@@ -0,0 +1,187 @@
++// Extended physical memory: the game's own address conversions.
++//
++// The runtime can give the guest a second 512 MB physical block (guest
++// 0xC0000000-0xDFFFFFFF = physical 0x20000000-0x3FFFFFFF, xmemory.h). The
++// XDK's D3D, linked into the title, converts addresses inline, for 512 MB:
++//
++//   CPU -> GPU   (a & 0x1FFFFFFF) + (((a >> 20) + 0x200) & 0x1000)
++//                `clrlwi rA,rS,3`, or `rlwinm rA,rS,0,3,N` (N = 30, 29, 22,
++//                19: the same mask with low bits cleared)
++//   GPU -> CPU   a + (a < 0x20000000 ? 0xC0000000 : 0xBF000000)
++//                `addis rA,rS,-16384` / `addis rA,rS,-16640`
++//
++// With the manifest's physical_ext_* keys set, the emitted C++ of those sites
++// is rewritten: the mask becomes REX_PHYS_EXT (an address in the second block
++// keeps its place above 512 MB), and both GPU -> CPU constants become
++// 0xA0000000, the view that is linear over both blocks.
++//
++// A mask site counts when it is inside the D3D library's address range or has
++// the macro's `addi rX,rY,512` + `rlwinm rX,rY,0,19,19` next to it (inlined
++// copies in the title's own code). Other `clrlwi rA,rS,3` are flag masks and
++// stay as they are. The manifest gives the expected counts: a different
++// result fails the codegen, because a title built without the rewrite hangs.
++
++#include "physical_ext.h"
++
++#include <cstdio>
++#include <cstring>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include <fmt/format.h>
++
++#include <rex/codegen/config.h>
++
++#include "codegen_logging.h"
++
++namespace rex::codegen {
++
++namespace {
++
++constexpr int kNear = 14;  // instructions either side that count as "next to"
++
++struct Line {
++  size_t begin = 0, end = 0;  // [begin, end) without the line break
++};
++
++// "rA,rS,<n>" after a mnemonic: two registers and a number.
++bool ParseRegRegImm(std::string_view text, const char* mnemonic, int& ra, int& rs, int& imm) {
++  const size_t n = std::strlen(mnemonic);
++  if (text.size() <= n || text.compare(0, n, mnemonic) != 0)
++    return false;
++  char tail = 0;
++  const std::string rest(text.substr(n));
++  return std::sscanf(rest.c_str(), " r%d,r%d,%d%c", &ra, &rs, &imm, &tail) == 3;
++}
++
++// "rlwinm rA,rS,sh,mb,me"
++bool ParseRlwinm(std::string_view text, int& ra, int& rs, int& sh, int& mb, int& me) {
++  if (text.compare(0, 7, "rlwinm ") != 0)
++    return false;
++  char tail = 0;
++  const std::string rest(text.substr(7));
++  return std::sscanf(rest.c_str(), "r%d,r%d,%d,%d,%d%c", &ra, &rs, &sh, &mb, &me, &tail) == 5;
++}
++
++}  // namespace
++
++bool RewritePhysicalExt(std::string& code, uint32_t functionBase, const RecompilerConfig& cfg,
++                        PhysicalExtCounts& counts) {
++  if (!cfg.physicalExtEnabled())
++    return true;
++  // Cheap reject: most functions have none of the three mnemonics.
++  if (code.find("clrlwi ") == std::string::npos && code.find("rlwinm ") == std::string::npos &&
++      code.find("addis ") == std::string::npos) {
++    return true;
++  }
++
++  std::vector<Line> lines;
++  for (size_t at = 0; at <= code.size();) {
++    size_t end = code.find('\n', at);
++    if (end == std::string::npos)
++      end = code.size();
++    lines.push_back({at, end});
++    at = end + 1;
++  }
++  auto text = [&](size_t i) { return std::string_view(code).substr(lines[i].begin, lines[i].end - lines[i].begin); };
++  // The instruction comments ("\t// mnemonic operands"), by line index.
++  std::vector<size_t> ins;
++  std::vector<std::string_view> insText;
++  for (size_t i = 0; i < lines.size(); ++i) {
++    std::string_view t = text(i);
++    while (!t.empty() && (t.front() == '\t' || t.front() == ' '))
++      t.remove_prefix(1);
++    if (t.size() > 3 && t.compare(0, 3, "// ") == 0) {
++      ins.push_back(i);
++      insText.push_back(t.substr(3));
++    }
++  }
++
++  const bool inD3d = functionBase >= cfg.physicalExtD3dStart && functionBase < cfg.physicalExtD3dEnd;
++  struct Edit {
++    size_t line;
++    std::string text;
++  };
++  std::vector<Edit> edits;
++
++  for (size_t k = 0; k < ins.size(); ++k) {
++    const std::string_view c = insText[k];
++    const size_t stmt = ins[k] + 1;
++    if (stmt >= lines.size())
++      continue;
++    int ra = 0, rs = 0, imm = 0, sh = 0, mb = 0, me = 0;
++
++    if (ParseRegRegImm(c, "addis", ra, rs, imm) && (imm == -16384 || imm == -16640)) {
++      const std::string want = fmt::format("\tctx.r{}.s64 = ctx.r{}.s64 + {};", ra, rs, int64_t(imm) * 65536);
++      if (text(stmt) != want) {
++        REXCODEGEN_ERROR("physical_ext: 0x{:08X} unexpected statement for '{}': {}", functionBase, c,
++                         text(stmt));
++        return false;
++      }
++      edits.push_back({stmt, fmt::format("\tctx.r{}.s64 = ctx.r{}.s64 + -1610612736;  // REX_PHYS_EXT: the "
++                                         "0xA0000000 view",
++                                         ra, rs)});
++      ++counts.rewritten;
++      continue;
++    }
++
++    int lastBit = -1;  // the mask keeps bits 3..lastBit (IBM numbering)
++    if (ParseRegRegImm(c, "clrlwi", ra, rs, imm) && imm == 3) {
++      lastBit = 31;
++    } else if (ParseRlwinm(c, ra, rs, sh, mb, me) && sh == 0 && mb == 3 &&
++               (me == 19 || me == 22 || me == 29 || me == 30 || me == 31)) {
++      lastBit = me;
++    }
++    if (lastBit < 0)
++      continue;
++
++    bool has4k = false, has512 = false;
++    const size_t lo = k > size_t(kNear) ? k - kNear : 0;
++    const size_t hi = std::min(ins.size(), k + kNear + 1);
++    for (size_t j = lo; j < hi; ++j) {
++      int a = 0, b = 0, c2 = 0, d = 0, e = 0;
++      if (ParseRlwinm(insText[j], a, b, c2, d, e) && c2 == 0 && d == 19 && e == 19)
++        has4k = true;
++      else if (ParseRegRegImm(insText[j], "addi", a, b, c2) && c2 == 512)
++        has512 = true;
++    }
++    if (!(inD3d || (has4k && has512))) {
++      ++counts.left;
++      continue;
++    }
++
++    const uint32_t low = (uint32_t(1) << (31 - lastBit)) - 1;
++    const uint32_t mask = 0x1FFFFFFFu & ~low;
++    const std::string plain = fmt::format("\tctx.r{}.u64 = ctx.r{}.u32 & 0x{:X};", ra, rs, mask);
++    const std::string rotated = fmt::format(
++        "\tctx.r{}.u64 = __builtin_rotateleft64(ctx.r{}.u32 | (ctx.r{}.u64 << 32), 0) & 0x{:X};", ra, rs, rs,
++        mask);
++    if (text(stmt) != plain && text(stmt) != rotated) {
++      REXCODEGEN_ERROR("physical_ext: 0x{:08X} unexpected statement for '{}': {}", functionBase, c,
++                       text(stmt));
++      return false;
++    }
++    edits.push_back({stmt, lastBit == 31
++                               ? fmt::format("\tctx.r{}.u64 = REX_PHYS_EXT(ctx.r{}.u32);", ra, rs)
++                               : fmt::format("\tctx.r{}.u64 = REX_PHYS_EXT(ctx.r{}.u32) & 0x{:X};", ra, rs,
++                                             0xFFFFFFFFu & ~low)});
++    ++counts.rewritten;
++  }
++
++  // Back to front, so earlier line offsets stay valid.
++  for (size_t i = edits.size(); i-- > 0;) {
++    const Line& l = lines[edits[i].line];
++    code.replace(l.begin, l.end - l.begin, edits[i].text);
++  }
++  return true;
++}
++
++const char* PhysicalExtMacro() {
++  return "// Extended physical memory (codegen physical_ext): guest 0xC0000000-0xDFFFFFFF is physical\n"
++         "// 0x20000000-0x3FFFFFFF; everything else converts as on the console.\n"
++         "#define REX_PHYS_EXT(a) ((uint32_t)(a) - 0xC0000000u < 0x20000000u ? (uint32_t)(a) - 0xA0000000u : "
++         "((uint32_t)(a) - 0x20000000u < 0x20000000u ? (uint32_t)(a) : (uint32_t)(a) & 0x1FFFFFFFu))\n";
++}
++
++}  // namespace rex::codegen
+diff --git a/src/codegen/physical_ext.h b/src/codegen/physical_ext.h
+new file mode 100644
+index 0000000..f5704ca
+--- /dev/null
++++ b/src/codegen/physical_ext.h
+@@ -0,0 +1,26 @@
++// Extended physical memory: rewrites the title's inline address conversions
++// in the emitted C++ (see physical_ext.cpp).
++
++#pragma once
++
++#include <cstdint>
++#include <string>
++
++namespace rex::codegen {
++
++struct RecompilerConfig;
++
++struct PhysicalExtCounts {
++  uint32_t rewritten = 0;  // conversions rewritten
++  uint32_t left = 0;       // 29-bit masks that are not address conversions
++};
++
++// Rewrites one function's emitted code in place. False: a site's statement was
++// not in the expected form (logged); the codegen must fail.
++bool RewritePhysicalExt(std::string& code, uint32_t functionBase, const RecompilerConfig& cfg,
++                        PhysicalExtCounts& counts);
++
++// The REX_PHYS_EXT definition, for the top of each recompiled file.
++const char* PhysicalExtMacro();
++
++}  // namespace rex::codegen
 diff --git a/src/core/memory_win.cpp b/src/core/memory_win.cpp
 index 9a668e9..4e05549 100644
 --- a/src/core/memory_win.cpp
@@ -2242,7 +2691,7 @@ index 0d8f8af..56e8d0b 100644
      <mutex>
      <unordered_map>
 diff --git a/src/graphics/command_processor.cpp b/src/graphics/command_processor.cpp
-index a744375..ff39458 100644
+index a744375..8ca7135 100644
 --- a/src/graphics/command_processor.cpp
 +++ b/src/graphics/command_processor.cpp
 @@ -10,10 +10,22 @@
@@ -2847,7 +3296,7 @@ index a744375..ff39458 100644
 +  uint32_t stream_phys = 0;
 +  {
 +    const uint8_t* physical_base = memory_->TranslatePhysical(0);
-+    if (data >= physical_base && data + size_bytes <= physical_base + 0x20000000u) {
++    if (data >= physical_base && data + size_bytes <= physical_base + rex::memory::kPhysicalSize) {
 +      stream_phys = uint32_t(data - physical_base);
 +    }
 +  }
@@ -3922,7 +4371,7 @@ index a744375..ff39458 100644
      case xenos::ShaderType::kVertex:
        active_vertex_shader_ = shader;
 diff --git a/src/graphics/d3d12/command_processor.cpp b/src/graphics/d3d12/command_processor.cpp
-index 19874a5..d406b82 100644
+index 19874a5..4538fef 100644
 --- a/src/graphics/d3d12/command_processor.cpp
 +++ b/src/graphics/d3d12/command_processor.cpp
 @@ -9,12 +9,29 @@
@@ -10205,7 +10654,7 @@ index 19874a5..d406b82 100644
  }
  
  uint64_t D3D12CommandProcessor::NormalizeOcclusionSamples(uint64_t samples) const {
-@@ -4971,11 +10328,59 @@ uint64_t D3D12CommandProcessor::NormalizeOcclusionSamples(uint64_t samples) cons
+@@ -4971,11 +10328,60 @@ uint64_t D3D12CommandProcessor::NormalizeOcclusionSamples(uint64_t samples) cons
    return (samples + (scale >> 1)) / scale;
  }
  
@@ -10214,7 +10663,7 @@ index 19874a5..d406b82 100644
 +  // then there is nothing to invalidate and no watch (a watch needs valid
 +  // pages), so skip the global lock and the watch callbacks. ~2000 writes/s.
 +  if (shared_memory_ && length &&
-+      shared_memory_->RangeHasNoValidPages(physical_address & 0x1FFFFFFF, length)) {
++      shared_memory_->RangeHasNoValidPages(rex::memory::GuestToPhysical(physical_address), length)) {
 +    return;
 +  }
 +  // Performance work: how often and where the command processor writes guest
@@ -10222,7 +10671,7 @@ index 19874a5..d406b82 100644
 +  if (D3D12PerfDiag()) {
 +    static std::unordered_map<uint32_t, uint64_t> page_stats;
 +    static uint64_t stats_tick = 0, total = 0;
-+    ++page_stats[(physical_address & 0x1FFFFFFF) >> 12];
++    ++page_stats[rex::memory::GuestToPhysical(physical_address) >> 12];
 +    ++total;
 +    const uint64_t now = GetTickCount64();
 +    if (!stats_tick) stats_tick = now;
@@ -10250,7 +10699,8 @@ index 19874a5..d406b82 100644
 +    }
 +  }
 +  if (shared_memory_ && length) {
-+    shared_memory_->MemoryInvalidationCallback(physical_address & 0x1FFFFFFF, length, true);
++    shared_memory_->MemoryInvalidationCallback(rex::memory::GuestToPhysical(physical_address), length,
++                                               true);
 +  }
 +}
 +
@@ -10265,7 +10715,7 @@ index 19874a5..d406b82 100644
    uint32_t clamped = samples > uint64_t(UINT32_MAX) ? UINT32_MAX : uint32_t(samples);
    sample_counts->Total_A = clamped;
    sample_counts->Total_B = 0;
-@@ -5008,4 +10413,1784 @@ void D3D12CommandProcessor::WriteGammaRampSRV(bool is_pwl,
+@@ -5008,4 +10414,1784 @@ void D3D12CommandProcessor::WriteGammaRampSRV(bool is_pwl,
    device->CreateShaderResourceView(gamma_ramp_buffer_.Get(), &desc, handle);
  }
  
@@ -14432,7 +14882,7 @@ index 0000000..eee3692
 +}  // namespace rex::graphics::d3d12
 diff --git a/src/graphics/d3d12/native_frame_bridge_verify.inc b/src/graphics/d3d12/native_frame_bridge_verify.inc
 new file mode 100644
-index 0000000..7cfbe5a
+index 0000000..9956c3b
 --- /dev/null
 +++ b/src/graphics/d3d12/native_frame_bridge_verify.inc
 @@ -0,0 +1,2491 @@
@@ -14577,11 +15027,11 @@ index 0000000..7cfbe5a
 +  NativeBridgeWindow w;
 +};
 +static NativeBridgeState g_native_bridge;
-+static inline uint32_t NativeBridgePhys(uint32_t address) { return address & 0x1FFFFFFFu; }
++static inline uint32_t NativeBridgePhys(uint32_t address) { return rex::memory::GuestToPhysical(address); }
 +// Engine-side (CPU virtual) address -> GPU physical, the way the game converts its own command buffer,
 +// index buffer and DMA addresses (825D2478: 0xE0000000-range pages carry +0x1000).
 +static inline uint32_t NativeBridgeGpu(uint32_t address) {
-+  return (address & 0x1FFFFFFFu) + (address >= 0xE0000000u ? 0x1000u : 0u);
++  return rex::memory::GuestToPhysical(address) + (address >= 0xE0000000u ? 0x1000u : 0u);
 +}
 +static std::unordered_map<const Shader*, uint32_t> g_native_bridge_shader_guest;
 +static constexpr size_t kNativeBridgeMaxPending = 65536;
@@ -63297,7 +63747,7 @@ index 31de175..f514e2c 100644
      uint32_t exp_adjust_temp = PushSystemTemp();
      a_.OpIBFE(dxbc::Dest::R(exp_adjust_temp, 0b0001), dxbc::Src::LU(6), dxbc::Src::LU(13),
 diff --git a/src/graphics/pipeline/texture/cache.cpp b/src/graphics/pipeline/texture/cache.cpp
-index 76f5600..e76998d 100644
+index 76f5600..ff6fbb8 100644
 --- a/src/graphics/pipeline/texture/cache.cpp
 +++ b/src/graphics/pipeline/texture/cache.cpp
 @@ -9,8 +9,17 @@
@@ -63436,7 +63886,7 @@ index 76f5600..e76998d 100644
    // In case there was a failure to create something in the previous frame, make
    // sure bindings are reset so a new attempt will surely be made if the texture
    // is requested again.
-@@ -319,6 +416,9 @@ void TextureCache::BeginFrame() {
+@@ -319,11 +416,14 @@ void TextureCache::BeginFrame() {
  }
  
  void TextureCache::MarkRangeAsResolved(uint32_t start_unscaled, uint32_t length_unscaled) {
@@ -63446,6 +63896,13 @@ index 76f5600..e76998d 100644
    if (length_unscaled == 0) {
      return;
    }
+-  start_unscaled &= 0x1FFFFFFF;
+-  length_unscaled = std::min(length_unscaled, 0x20000000 - start_unscaled);
++  start_unscaled = rex::memory::GuestToPhysical(start_unscaled);
++  length_unscaled = std::min(length_unscaled, SharedMemory::kBufferSize - start_unscaled);
+ 
+   if (IsDrawResolutionScaled()) {
+     uint32_t page_first = start_unscaled >> 12;
 @@ -339,11 +439,64 @@ void TextureCache::MarkRangeAsResolved(uint32_t start_unscaled, uint32_t length_
        if (i == block_last && (page_last & 31) != 31) {
          add_bits &= (UINT32_C(1) << ((page_last & 31) + 1)) - 1;
@@ -63960,7 +64417,7 @@ index 76f5600..e76998d 100644
        if (scaled_resolve_pages_[resolve_block_index] == 0) {
          scaled_resolve_pages_l2_[i] &= ~(UINT64_C(1) << resolve_block_relative_index);
 diff --git a/src/graphics/pipeline/texture/util.cpp b/src/graphics/pipeline/texture/util.cpp
-index 26d554c..28ddc03 100644
+index 26d554c..3f5a25e 100644
 --- a/src/graphics/pipeline/texture/util.cpp
 +++ b/src/graphics/pipeline/texture/util.cpp
 @@ -11,6 +11,7 @@
@@ -63971,6 +64428,17 @@ index 26d554c..28ddc03 100644
  
  #include <rex/assert.h>
  #include <rex/graphics/pipeline/texture/util.h>
+@@ -68,8 +69,8 @@ void GetSubresourcesFromFetchConstant(const xenos::xe_gpu_texture_fetch_t& fetch
+   }
+   uint32_t size_mip_max_level = rex::log2_floor(longest_axis_minus_1 + uint32_t(1));
+ 
+-  uint32_t base_page = fetch.base_address & 0x1FFFF;
+-  uint32_t mip_page = fetch.mip_address & 0x1FFFF;
++  uint32_t base_page = fetch.base_address & 0x3FFFF;
++  uint32_t mip_page = fetch.mip_address & 0x3FFFF;
+ 
+   uint32_t mip_min_level, mip_max_level;
+   // Not taking mip_filter == kBaseMap into account for mip_max_level because
 @@ -199,12 +200,54 @@ bool GetPackedMipOffset(uint32_t width, uint32_t height, uint32_t depth,
    return true;
  }
@@ -67797,6 +68265,177 @@ index 3f1a852..81b2804 100644
    if (XFAILED(result)) {
      REXKRNL_IMPORT_FAIL("NtCreateFile", "path='{}' -> {:#x}", target_path, result);
    } else {
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_memory.cpp b/src/kernel/xboxkrnl/xboxkrnl_memory.cpp
+index 8684eda..5e33137 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_memory.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_memory.cpp
+@@ -344,6 +344,71 @@ u32 NtQueryVirtualMemory_entry(u32 base_address,
+   return X_STATUS_SUCCESS;
+ }
+ 
++// Extended physical memory (0xC0000000, physical 0x20000000 up), by
++// physical_ext.txt next to the game:
++//   0 off     the console's 512 MB only
++//   1 ask     (default) only an allocation whose lowest acceptable physical
++//             address is 0x20000000 or above gets it - nothing the game does
++//             by itself changes
++//   2 spill   64 KB-page allocations that don't fit in the 512 MB go there
++//   3 first   64 KB-page allocations go there first (a test: everything the
++//             game loads is then read by the GPU above 512 MB)
++static int PhysicalExtMode() {
++  static const int mode = [] {
++    int m = 1;
++    if (FILE* f = std::fopen("physical_ext.txt", "rb")) {
++      if (std::fscanf(f, "%d", &m) != 1 || m < 0 || m > 3) m = 1;
++      std::fclose(f);
++    }
++    REXKRNL_INFO("Physical memory: 512 MB + {} MB extended at C0000000 (mode {})",
++                 m ? memory::kPhysicalExtSize >> 20 : 0, m);
++    return m;
++  }();
++  return mode;
++}
++
++// physical_log.txt next to the game: one line per physical allocation of
++// 64 KB or more and per free, with what is left (a memory map of the game).
++static bool PhysicalLogOn() {
++  static const bool on = [] {
++    FILE* f = std::fopen("physical_log.txt", "rb");
++    if (f) std::fclose(f);
++    return f != nullptr;
++  }();
++  return on;
++}
++static void PhysicalLog(const char* what, uint32_t address, uint32_t size, uint32_t protect_bits) {
++  if (!PhysicalLogOn() || (size && size < 0x10000)) return;
++  auto mem = REX_KERNEL_MEMORY();
++  const uint32_t free_base =
++      (mem->LookupHeapByType(true, 0x10000)->unreserved_page_count() -
++       (mem->LookupHeapByType(true, 0x1000)->total_page_count() -
++        mem->LookupHeapByType(true, 0x1000)->unreserved_page_count()) / 16) >> 4;
++  const uint32_t free_ext = mem->GetExtendedPhysicalHeap()->unreserved_page_count() >> 4;
++  // Virtual memory in use (host memory outside the physical block).
++  auto v0 = mem->LookupHeapByType(false, 0x1000);
++  auto v4 = mem->LookupHeapByType(false, 0x10000);
++  const uint32_t virt = ((v0->total_page_count() - v0->unreserved_page_count()) >> 8) +
++                        ((v4->total_page_count() - v4->unreserved_page_count()) >> 4);
++  REXKRNL_INFO("PHYS {} {:08X} size {:08X} ({} KB) protect {:08X}; free {} MB + {} MB extended; "
++               "virtual in use {} MB",
++               what, address, size, size >> 10, protect_bits, free_base, free_ext, virt);
++}
++
++static uint32_t AllocExtendedPhysical(uint32_t size, uint32_t alignment, uint32_t protect) {
++  auto heap = REX_KERNEL_MEMORY()->GetExtendedPhysicalHeap();
++  size = rex::round_up(size, heap->page_size());
++  alignment = rex::round_up(alignment, heap->page_size());
++  uint32_t base_address = 0;
++  if (!heap->AllocRange(heap->heap_base(), heap->heap_base() + (heap->heap_size() - 1), size,
++                        alignment,
++                        memory::kMemoryAllocationReserve | memory::kMemoryAllocationCommit, protect,
++                        true, &base_address)) {
++    return 0;
++  }
++  return base_address;
++}
++
+ u32 MmAllocatePhysicalMemoryEx_entry(u32 flags, u32 region_size, u32 protect_bits,
+                                      u32 min_addr_range, u32 max_addr_range, u32 alignment) {
+   REXKRNL_IMPORT_TRACE("MmAllocatePhysicalMemoryEx",
+@@ -382,6 +447,18 @@ u32 MmAllocatePhysicalMemoryEx_entry(u32 flags, u32 region_size, u32 protect_bit
+   uint32_t allocation_type = memory::kMemoryAllocationReserve | memory::kMemoryAllocationCommit;
+   uint32_t protect = FromXdkProtectFlags(protect_bits);
+   bool top_down = true;
++  const int ext_mode = PhysicalExtMode();
++  const bool ext_asked = uint32_t(min_addr_range) >= memory::kPhysicalBaseSize;
++  if (ext_mode && (ext_asked || (ext_mode == 3 && page_size == 64 * 1024))) {
++    uint32_t ext_address = AllocExtendedPhysical(region_size, alignment, protect);
++    if (ext_address || ext_asked) {
++      PhysicalLog("alloc", ext_address, region_size, protect_bits);
++      REXKRNL_IMPORT_RESULT("MmAllocatePhysicalMemoryEx", "addr={:#x} (extended)", ext_address);
++      return ext_address;
++    }
++  } else if (ext_asked) {
++    return 0;
++  }
+   auto heap =
+       static_cast<memory::PhysicalHeap*>(REX_KERNEL_MEMORY()->LookupHeapByType(true, page_size));
+   // min_addr_range/max_addr_range are bounds in physical memory, not virtual.
+@@ -400,8 +477,15 @@ u32 MmAllocatePhysicalMemoryEx_entry(u32 flags, u32 region_size, u32 protect_bit
+   if (!heap->AllocRange(heap_min_addr, heap_max_addr, adjusted_size, adjusted_alignment,
+                         allocation_type, protect, top_down, &base_address)) {
+     // Failed - assume no memory available.
+-    return 0;
++    if (ext_mode == 2 && page_size == 64 * 1024 && max_addr_range >= memory::kPhysicalBaseSize) {
++      base_address = AllocExtendedPhysical(region_size, alignment, protect);
++    } else {
++      base_address = 0;
++    }
++    PhysicalLog(base_address ? "alloc" : "alloc FAILED", base_address, region_size, protect_bits);
++    return base_address;
+   }
++  PhysicalLog("alloc", base_address, region_size, protect_bits);
+   REXKRNL_IMPORT_RESULT("MmAllocatePhysicalMemoryEx", "addr={:#x}", base_address);
+ 
+   return base_address;
+@@ -418,7 +502,9 @@ void MmFreePhysicalMemory_entry(u32 type, u32 base_address) {
+   assert_true((base_address & 0x1F) == 0);
+ 
+   auto heap = REX_KERNEL_MEMORY()->LookupHeap(base_address);
+-  heap->Release(base_address);
++  uint32_t released = 0;
++  heap->Release(base_address, &released);
++  PhysicalLog("free", base_address, released, 0);
+ }
+ 
+ u32 MmQueryAddressProtect_entry(u32 base_address) {
+@@ -515,14 +601,21 @@ u32 MmQueryStatistics_entry(ppc_ptr_t<X_MM_QUERY_STATISTICS_RESULT> stats_ptr) {
+   uint32_t unreserved_pages = 0;
+   uint32_t used_pages = 0;
+   uint32_t reserved_pages_bytes = 0;
++  // The extended block counts as memory the title can have only when
++  // allocations go there by themselves (spill / first); in "ask" mode the
++  // figures are the console's, and highest_physical_page tells a mod it's there.
++  const int ext_mode = PhysicalExtMode();
+   const memory::BaseHeap* physical_heaps[3] = {
+       REX_KERNEL_MEMORY()->LookupHeapByType(true, 0x1000),
+       REX_KERNEL_MEMORY()->LookupHeapByType(true, 0x10000),
+-      REX_KERNEL_MEMORY()->LookupHeapByType(true, 0x1000000)};
++      REX_KERNEL_MEMORY()->GetExtendedPhysicalHeap()};
+ 
+-  REX_KERNEL_MEMORY()->GetHeapsPageStatsSummary(physical_heaps, std::size(physical_heaps),
++  REX_KERNEL_MEMORY()->GetHeapsPageStatsSummary(physical_heaps, ext_mode >= 2 ? 3 : 2,
+                                                 unreserved_pages, reserved_pages, used_pages,
+                                                 reserved_pages_bytes);
++  if (ext_mode >= 2) {
++    stats_ptr->total_physical_pages = memory::kPhysicalSize >> 12;
++  }
+ 
+   assert_true(used_pages < stats_ptr->total_physical_pages);
+ 
+@@ -539,7 +632,13 @@ u32 MmQueryStatistics_entry(ppc_ptr_t<X_MM_QUERY_STATISTICS_RESULT> stats_ptr) {
+   stats_ptr->title.page_table_pages = 0x00000100;
+   stats_ptr->title.cache_pages = 0x00000100;
+ 
+-  stats_ptr->system.available_pages = 0x00000000;
++  // The extended block's free 4 KB pages (0 without it): what a mod that asks
++  // for memory there (lowest physical address 0x20000000) can still have.
++  {
++    auto ext = REX_KERNEL_MEMORY()->GetExtendedPhysicalHeap();
++    stats_ptr->system.available_pages =
++        ext_mode ? ext->unreserved_page_count() * (ext->page_size() / 4096) : 0;
++  }
+   stats_ptr->system.total_virtual_memory_bytes = 0x00000000;
+   stats_ptr->system.reserved_virtual_memory_bytes = 0x00000000;
+   stats_ptr->system.physical_pages = 0x00000000;
+@@ -551,7 +650,7 @@ u32 MmQueryStatistics_entry(ppc_ptr_t<X_MM_QUERY_STATISTICS_RESULT> stats_ptr) {
+   stats_ptr->system.page_table_pages = 0x00000000;
+   stats_ptr->system.cache_pages = 0x00000000;
+ 
+-  stats_ptr->highest_physical_page = 0x0001FFFF;
++  stats_ptr->highest_physical_page = ext_mode ? (memory::kPhysicalSize >> 12) - 1 : 0x0001FFFF;
+ 
+   return X_STATUS_SUCCESS;
+ }
 diff --git a/src/system/CMakeLists.txt b/src/system/CMakeLists.txt
 index fc46d86..7987be3 100644
 --- a/src/system/CMakeLists.txt
@@ -70852,7 +71491,7 @@ index a77f5e6..a4383a9 100644
      fclose(file);
    } else {
 diff --git a/src/system/xmemory.cpp b/src/system/xmemory.cpp
-index 76cc877..0f67ce0 100644
+index 76cc877..54b6c74 100644
 --- a/src/system/xmemory.cpp
 +++ b/src/system/xmemory.cpp
 @@ -12,6 +12,10 @@
@@ -70866,7 +71505,90 @@ index 76cc877..0f67ce0 100644
  
  #if REX_PLATFORM_MAC
  #include <sys/mman.h>
-@@ -869,6 +873,38 @@ bool Memory::HasAnyFunctionTable() const {
+@@ -138,7 +142,8 @@ bool Memory::Initialize() {
+   // uncommitted (so it shouldn't expand page file).
+   // Round up to allocation granularity to accommodate platforms with large pages.
+   const size_t mapping_size =
+-      rex::round_up(static_cast<size_t>(0x120000000ull) + system_allocation_granularity_,
++      rex::round_up(static_cast<size_t>(0x100000000ull + kPhysicalSize) +
++                        system_allocation_granularity_,
+                     static_cast<size_t>(system_allocation_granularity_));
+   mapping_ = rex::memory::CreateFileMappingHandle(file_name_, mapping_size,
+                                                   rex::memory::PageAccess::kReadWrite, false);
+@@ -193,11 +198,13 @@ bool Memory::Initialize() {
+ 
+   // Prepare physical heaps.
+   heaps_.physical.Initialize(this, physical_membase_, memory::HeapType::kGuestPhysical, 0x00000000,
+-                             0x20000000, 4096);
++                             kPhysicalSize, 4096);
+   heaps_.vA0000000.Initialize(this, virtual_membase_, memory::HeapType::kGuestPhysical, 0xA0000000,
+                               0x20000000, 64 * 1024, &heaps_.physical);
+-  heaps_.vC0000000.Initialize(this, virtual_membase_, memory::HeapType::kGuestPhysical, 0xC0000000,
+-                              0x20000000, 16 * 1024 * 1024, &heaps_.physical);
++  // Extended physical memory: its own 512 MB, physical 0x20000000 up.
++  heaps_.vC0000000.Initialize(this, virtual_membase_, memory::HeapType::kGuestPhysical,
++                              kPhysicalExtBase, kPhysicalExtSize, 64 * 1024, &heaps_.physical,
++                              kPhysicalBaseSize);
+   heaps_.vE0000000.Initialize(this, virtual_membase_, memory::HeapType::kGuestPhysical, 0xE0000000,
+                               0x1FD00000, 4096, &heaps_.physical);
+ 
+@@ -211,8 +218,8 @@ bool Memory::Initialize() {
+                              memory::kMemoryProtectNoAccess);
+ 
+   // GPU writeback.
+-  // 0xC... is physical, 0x7F... is virtual. We may need to overlay these.
+-  heaps_.vC0000000.AllocFixed(0xC0000000, 0x01000000, 32,
++  // Physical 0-16 MB, also seen at 0x7F000000 (0xC0000000 is the extension).
++  heaps_.vA0000000.AllocFixed(0xA0000000, 0x01000000, 32,
+                               memory::kMemoryAllocationReserve | memory::kMemoryAllocationCommit,
+                               memory::kMemoryProtectRead | memory::kMemoryProtectWrite);
+ 
+@@ -224,7 +231,7 @@ bool Memory::Initialize() {
+ 
+   // Install MMIO handler for physical address translation and MMIO ranges
+   mmio_handler_ = runtime::MMIOHandler::Install(
+-      virtual_membase_, physical_membase_, physical_membase_ + 0x1FFFFFFF, HostToGuestVirtualThunk,
++      virtual_membase_, physical_membase_, physical_membase_ + (kPhysicalSize - 1), HostToGuestVirtualThunk,
+       this, AccessViolationCallbackThunk, this);
+   if (!mmio_handler_) {
+     REXSYS_ERROR("Unable to install MMIO handlers");
+@@ -293,11 +300,11 @@ static const struct {
+         0xBFFFFFFF,
+         0x0000000100000000ull,
+     },
+-    //          - physical 16mb pages
++    //          - extended physical memory (its own 512mb)
+     {
+         0xC0000000,
+         0xDFFFFFFF,
+-        0x0000000100000000ull,
++        0x0000000120000000ull,
+     },
+     //          - physical 4k pages
+     {
+@@ -308,7 +315,7 @@ static const struct {
+     //          - physical raw
+     {
+         0x100000000,
+-        0x11FFFFFFF,
++        0x13FFFFFFF,
+         0x0000000100000000ull,
+     },
+ };
+@@ -420,10 +427,9 @@ BaseHeap* Memory::LookupHeapByType(bool physical, uint32_t page_size) {
+   if (physical) {
+     if (page_size <= 4096) {
+       return &heaps_.vE0000000;
+-    } else if (page_size <= 64 * 1024) {
+-      return &heaps_.vA0000000;
+     } else {
+-      return &heaps_.vC0000000;
++      // 64 KB pages, and 16 MB pages (their old view is the extension now).
++      return &heaps_.vA0000000;
+     }
+   } else {
+     if (page_size <= 4096) {
+@@ -869,6 +875,38 @@ bool Memory::HasAnyFunctionTable() const {
    return !function_tables_.empty();
  }
  
@@ -70905,7 +71627,7 @@ index 76cc877..0f67ce0 100644
  rex::memory::PageAccess ToPageAccess(uint32_t protect) {
    bool is_writable =
        (protect & memory::kMemoryProtectWrite) || (protect & memory::kMemoryProtectWriteCombine);
-@@ -1347,12 +1383,27 @@ bool BaseHeap::AllocFixed(uint32_t base_address, uint32_t size, uint32_t alignme
+@@ -1347,12 +1385,27 @@ bool BaseHeap::AllocFixed(uint32_t base_address, uint32_t size, uint32_t alignme
      auto alloc_type = (allocation_type & memory::kMemoryAllocationCommit)
                            ? rex::memory::AllocationType::kCommit
                            : rex::memory::AllocationType::kReserve;
@@ -70939,7 +71661,7 @@ index 76cc877..0f67ce0 100644
      }
    }
  
-@@ -1621,6 +1672,8 @@ bool BaseHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
+@@ -1621,6 +1674,8 @@ bool BaseHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
      // it. It's possible this is some virtual/physical stuff where the GPU
      // still can access it.
      if (REXCVAR_GET(protect_on_release)) {
@@ -70948,7 +71670,7 @@ index 76cc877..0f67ce0 100644
        if (!rex::memory::Protect(TranslateRelative(base_page_number << page_size_shift_),
                                  base_page_entry.region_page_count << page_size_shift_,
                                  rex::memory::PageAccess::kNoAccess, nullptr)) {
-@@ -1701,6 +1754,7 @@ bool BaseHeap::Protect(uint32_t address, uint32_t size, uint32_t protect, uint32
+@@ -1701,6 +1756,7 @@ bool BaseHeap::Protect(uint32_t address, uint32_t size, uint32_t protect, uint32
    // Change host protection directly when guest pages are at least as large as
    // host pages. Smaller guest pages are reconciled after the page table update.
    if (page_size_ >= memory_->system_page_size_) {
@@ -70956,6 +71678,25 @@ index 76cc877..0f67ce0 100644
      const uint32_t page_count = end_page_number - start_page_number + 1;
      memory::PageAccess old_protect_access;
      if (!rex::memory::Protect(TranslateRelative(start_page_number << page_size_shift_),
+@@ -1871,7 +1927,8 @@ PhysicalHeap::~PhysicalHeap() = default;
+ 
+ void PhysicalHeap::Initialize(memory::Memory* memory, uint8_t* membase, HeapType heap_type,
+                               uint32_t heap_base, uint32_t heap_size, uint32_t page_size,
+-                              VirtualHeap* parent_heap) {
++                              VirtualHeap* parent_heap, uint32_t physical_base) {
++  physical_base_ = physical_base;
+   uint32_t host_address_offset;
+   if (heap_base >= 0xE0000000 && rex::memory::allocation_granularity() > 0x1000) {
+     host_address_offset = 0x1000;
+@@ -2354,7 +2411,7 @@ uint32_t PhysicalHeap::GetPhysicalAddress(uint32_t address) const {
+   if (heap_base_ >= 0xE0000000) {
+     address += 0x1000;
+   }
+-  return address;
++  return address + physical_base_;
+ }
+ 
+ }  // namespace rex::memory
 diff --git a/src/system/xobject.cpp b/src/system/xobject.cpp
 index d358f39..f3d54a4 100644
 --- a/src/system/xobject.cpp

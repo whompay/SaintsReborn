@@ -29,6 +29,7 @@
 #include "saintsrow_init.h"
 #include "options_menu.h"
 #include "native_renderer_bridge.h"
+#include "physical_ext.h"
 #include "wml/mod_loader.h"
 
 #include <rex/logging.h>

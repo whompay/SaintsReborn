@@ -1,4 +1,5 @@
 #include "native_renderer_bridge.h"
+#include "physical_ext.h"
 
 #include <rex/logging.h>
 
@@ -396,10 +397,10 @@ StreamMirror& Mirror(uint32_t dev) {
 }
 
 // Physical (GPU) address -> the guest view the CPU uses for physical memory.
-inline uint32_t PhysView(uint32_t gpu) { return 0xA0000000u | (gpu & 0x1FFFFFFFu); }
+inline uint32_t PhysView(uint32_t gpu) { return sr::PhysCpuView(gpu); }
 // Engine-side CPU address -> GPU physical (identical to NativeBridgeGpu in the SDK's verify code:
 // 0xE0000000-range pages carry +0x1000).
-inline uint32_t GpuAddr(uint32_t a) { return (a & 0x1FFFFFFFu) + (a >= 0xE0000000u ? 0x1000u : 0u); }
+inline uint32_t GpuAddr(uint32_t a) { return sr::PhysMask(a) + (a >= 0xE0000000u ? 0x1000u : 0u); }
 
 // What the writer's own stream mirror knew when it made a record (the rest came from the device shadow):
 // the kick merge keeps these and fills only the remainder from the kick mirror.
@@ -674,7 +675,7 @@ bool ApplyPackets(const uint8_t* base, StreamMirror& m, uint32_t from, uint32_t 
         // The SDK executes nested buffers up to depth 4.
         if (depth < 4 && ib && len && len <= 0xFFFFFu) {
           const uint32_t a = PhysView(ib);
-          if (emit) emit->k->nested.emplace_back(ib & 0x1FFFFFFFu, (ib & 0x1FFFFFFFu) + len * 4);
+          if (emit) emit->k->nested.emplace_back(sr::PhysMask(ib), sr::PhysMask(ib) + len * 4);
           if (emit && !PacketsTile(base, a, a + len * 4)) {
             emit->failed = true;
             m.Reset();
@@ -2520,13 +2521,13 @@ void OnKick(uint8_t* base, uint32_t r3, uint32_t gpu_addr, uint32_t dwords) {
   if (g_meta_only.load(std::memory_order_relaxed)) {
     ++Kick().epoch;  // writers spanning this kick drop their forward walk
     TickScope ts(g_t_meta, g_n_meta);
-    MetaBuild(dev, gpu_addr & 0x1FFFFFFFu, dwords, 0, batch);
+    MetaBuild(dev, sr::PhysMask(gpu_addr), dwords, 0, batch);
     if (dwords && dwords < 0x400000u) MetaSend(batch);  // only when the caller really submits the stream
     return;
   }
   {
     TickScope ts(g_t_meta, g_n_meta);
-    MetaBuild(dev, gpu_addr & 0x1FFFFFFFu, dwords, 0, batch);
+    MetaBuild(dev, sr::PhysMask(gpu_addr), dwords, 0, batch);
   }
   if (g_lean.load(std::memory_order_relaxed)) {
     if (!g_meta_index) g_meta_index = new MetaIndex();  // lives for the process (bridge on only)
@@ -2594,14 +2595,14 @@ void OnKickWalk(uint8_t* base, uint32_t r3, uint32_t gpu_addr, uint32_t dwords) 
   }
   const uint32_t from = PhysView(gpu_addr);
   const uint32_t to = from + dwords * 4u;
-  const uint32_t from_gpu = gpu_addr & 0x1FFFFFFFu, to_gpu = from_gpu + dwords * 4u;
+  const uint32_t from_gpu = sr::PhysMask(gpu_addr), to_gpu = from_gpu + dwords * 4u;
   ++k.epoch;
   bool overlap = false;
   for (const KickState::Range& r : k.recent) {
     if (r.epoch && from_gpu < r.to && to_gpu > r.from) overlap = true;
   }
   if (overlap) g_kick_overlap.fetch_add(1, std::memory_order_relaxed);
-  if (!dwords || dwords >= 0x400000u || to < from || to_gpu > 0x20000000u) {
+  if (!dwords || dwords >= 0x400000u || to < from || to_gpu > sr::kPhysicalEnd) {
     g_kick_too_big.fetch_add(1, std::memory_order_relaxed);
     km.Reset();
   } else if (!dev) {

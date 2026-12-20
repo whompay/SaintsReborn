@@ -648,7 +648,7 @@ PPC_FUNC(sub_825D3218) {
     }
     auto* ks = REX_KERNEL_STATE();
     if (dwords && dwords < 0x400000u) {
-        const uint8_t* host = ks->memory()->TranslatePhysical(gpu_addr & 0x1FFFFFFFu);
+        const uint8_t* host = ks->memory()->TranslatePhysical(gpu_addr);
         ks->emulator()->graphics_system()->SubmitCommandStream(host, dwords * 4u);
     }
     if (bridge_lock) [[unlikely]] native_renderer_bridge::UnlockSubmit();
