@@ -1251,6 +1251,96 @@ int main() {
     Check(never_worse, "full server, 12-24 MB: never more bare players than before, and from 14 MB never a bare torso");
   }
 
+  // ---- performance_review_2026-12-20 ----
+  {
+    // #6: the small extras, by the game's category names (0x827ACBD8).
+    Check(SmallExtra("finger left ring") && SmallExtra("socks") && SmallExtra("hair beard") && SmallExtra("hair eyebrows") && SmallExtra("piercing nose middle") &&
+          SmallExtra("necklace low") && SmallExtra("medallion medium") && SmallExtra("pennant high") && SmallExtra("left wrist") && SmallExtra("right wrist") &&
+          !SmallExtra("hair head") && !SmallExtra("headwear") && !SmallExtra("eyewear") && !SmallExtra("coat") && !SmallExtra("shoes") && !SmallExtra("belts") &&
+          !SmallExtra("tattoo back") && !SmallExtra("undershirt") && !SmallExtra("overshirt") && !SmallExtra("pants") && !SmallExtra("Skin") && !SmallExtra(nullptr),
+          "detail: the small extras by name; torso, legs, coat, shoes, hair, headwear, eyewear, belts, tattoos stay");
+    Check(!DetailFar(39, false, 40) && DetailFar(41, false, 40) && DetailFar(35, true, 40) && !DetailFar(29, true, 40) && !DetailFar(500, false, 0) && !DetailFar(500, true, 0),
+          "detail: off beyond 40 m, back within 30 m; never with clothing_detail_m = 0");
+    bool off = false; unsigned flips = 0;
+    for (int t = 0; t < 120; ++t) { const bool f = DetailFar(t % 2 ? 45.0f : 35.0f, off, 40); flips += f != off; off = f; }
+    Check(flips == 1, "detail: a player walking 35-45 m back and forth for 2 min changes once (10 m hysteresis)");
+    // The test's category numbers: 1-4 facial hair, 10 socks, 15-16 wrists, 17-22 necklaces / medallions / pennant, 25-28 fingers, 29-43 piercings.
+    uint64_t mask = Bit(1) | Bit(2) | Bit(3) | Bit(4) | Bit(10);
+    for (int c = 15; c <= 22; ++c) mask |= Bit(c);
+    for (int c = 25; c <= 43; ++c) mask |= Bit(c);
+    const std::vector<int> big{8, 11, 10, 3, 53, 24, 15, 16, 1, 2, 4, 0, 9, 6, 17, 18, 21, 20, 19, 22, 12, 25, 26, 27, 28};
+    const uint64_t ess = Essential(big.data(), unsigned(big.size()));
+    uint16_t want[kCategories];
+    Want(big.data(), unsigned(big.size()), kFull, want, 0, ess, mask);
+    int usable[kCategories];
+    std::fill(usable, usable + kCategories, 5);
+    const Fit far_fit = FitOutfit(big.data(), unsigned(big.size()), kFull, usable, 0, ess, mask);
+    std::fill(usable, usable + kCategories, 5);
+    const Fit near_fit = FitOutfit(big.data(), unsigned(big.size()), kFull, usable, 0, ess, 0);
+    std::fill(usable, usable + kCategories, 5);
+    const Fit base_fit = FitOutfit(big.data(), unsigned(big.size()), kBase, usable, 0, ess, mask);
+    Check(want[25] == 0 && want[10] == 0 && want[12] == 1 && want[24] == 1 && want[0] == 1 && want[9] == 1 && want[6] == 1 &&
+          far_fit.left_detail == 17 && far_fit.kept == 8 && far_fit.detail == (mask & ~Bit(29) & ~Bit(30) & ~Bit(31) & ~Bit(32) & ~Bit(33) & ~Bit(34) & ~Bit(35) & ~Bit(36) & ~Bit(37) & ~Bit(38) & ~Bit(39) & ~Bit(40) & ~Bit(41) & ~Bit(42) & ~Bit(43)) &&
+          !far_fit.distant && !far_fit.lacking && (far_fit.on & (Bit(12) | Bit(24) | Bit(0) | Bit(6) | Bit(9) | Bit(11))) == (Bit(12) | Bit(24) | Bit(0) | Bit(6) | Bit(9) | Bit(11)) &&
+          near_fit.kept == 25 && !near_fit.left_detail && base_fit.left_detail == 0 && base_fit.left_far == near_fit.kept - base_fit.kept,
+          "detail: the 25-item outfit far away: 17 small extras off (no component asked for them), its hair, hat, glasses, shirt, pants, shoes on; near: all 25");
+    // Which player's small extras change: the farthest off first, then the nearest back on (not with someone lacking its base layer).
+    View v[3];
+    v[0].dressed = v[1].dressed = v[2].dressed = true;
+    v[0].distance = 50; v[0].detail_on = Bit(25);
+    v[1].distance = 70; v[1].detail_on = Bit(25);
+    v[2].distance = 20; v[2].detail_far = true; v[2].detail_off = Bit(25);
+    const DetailChange d1 = PickDetail(v, 3, 40, 1000, true);
+    v[1].detail_far = true; v[1].detail_on = 0; v[1].detail_off = Bit(25); v[1].next_change = 11000;
+    const DetailChange d2 = PickDetail(v, 3, 40, 1000, true);
+    v[0].detail_far = true; v[0].detail_on = 0; v[0].detail_off = Bit(25);
+    const DetailChange d3 = PickDetail(v, 3, 40, 1000, true), d4 = PickDetail(v, 3, 40, 1000, false), d5 = PickDetail(v, 3, 0, 1000, true);
+    v[2].detail_off = 0;
+    const DetailChange d6 = PickDetail(v, 3, 40, 1000, true);
+    Check(d1.index == 1 && d1.off && d2.index == 0 && d2.off && d3.index == 2 && !d3.off && d4.index < 0 && d5.index < 0 && d6.index < 0,
+          "detail: the farthest goes first, then the nearest comes back; none while a base layer is lacking, none with clothing_detail_m = 0, none with nothing to change");
+  }
+  {
+    // #2: the re-dress loop at the cap (PC round 3, Player 10: "room for headwear" 13 times in 130 s, the hat left off each time).
+    Check(NextRoomHold(0, false) == kUpgradeHoldMs && NextRoomHold(kUpgradeHoldMs, false) == 2 * kUpgradeHoldMs && NextRoomHold(kUpgradeHoldMaxMs, false) == kUpgradeHoldMaxMs &&
+          NextRoomHold(2 * kUpgradeHoldMs, true) == 0, "room: a retry that put nothing on holds the next one 60 s, doubling to 480 s; one that put something on clears it");
+    Fit same; same.lacking = Bit(12); same.kept = 5; same.on = Bit(0) | Bit(9);
+    Fit hat = same; hat.on |= Bit(12); hat.kept = 6; hat.lacking = 0;
+    Check(!RoomGained(Bit(12), 5, same) && RoomGained(Bit(12), 5, hat), "room: gained only when something it lacked went on");
+    auto loop = [&](bool hold) {
+      View x; x.dressed = true; x.distance = 10; x.tier = kFull; x.lacking = Bit(12);
+      uint64_t next_pool = 0, next_change = 0, room_hold = 0, room_after = 0, bump_at = 0;
+      uint32_t epoch = 1, dressed_epoch = 0;
+      unsigned tries = 0;
+      for (uint64_t t = 0; t <= 130000; t += 1000) {
+        if (bump_at && t >= bump_at) { ++epoch; bump_at = 0; }   // (its plan's unused component given back 5 s later: the epoch moves)
+        x.changed = dressed_epoch != epoch; x.next_change = next_change; x.room_after = hold ? room_after : 0;
+        if (t < next_pool || PickChange(&x, 1, true, 0, true, t).index < 0) continue;
+        ++tries;
+        dressed_epoch = ++epoch; bump_at = t + 5000;   // (its own component added: the epoch moves before it is noted)
+        room_hold = NextRoomHold(room_hold, RoomGained(Bit(12), 5, same)); room_after = t + room_hold;
+        next_change = t + kSwapMs; next_pool = t + kPoolGapMs;
+      }
+      return tries;
+    };
+    const unsigned before = loop(false), after = loop(true);
+    std::printf("      room retries in 130 s that put nothing on: %u before, %u with the hold\n", before, after);
+    View y; y.dressed = true; y.lacking = Bit(12); y.room_after = 100000;
+    Check(before >= 12 && after <= 2 && PickChange(&y, 1, true, 0, true, 1000).index < 0 && PickChange(&y, 1, true, Bit(12), true, 1000).index == 0,
+          "room: the loop of 13 retries in 130 s is 2 with the hold; a free component in what it lacks is never held back");
+  }
+  {
+    // #1: a queued first dressing's character is shown once its top and trousers are loaded, at most 5 s after the wear.
+    const uint64_t e = Bit(kOvershirt) | Bit(kPants);
+    Check(ShowFirst(e, 0, e, 100) && !ShowFirst(e, 0, Bit(kPants), 1000) && ShowFirst(e, 0, Bit(kPants), kFirstHideMs) && ShowFirst(e, Bit(kOvershirt), Bit(kPants), 100) &&
+          ShowFirst(0, 0, 0, 0), "first dressing: shown with its top and trousers loaded, 5 s after the wear at most, at once when the game refuses one or it wears neither");
+    // (The merged test) Hidden from its character made: while its first dressing isn't on (waiting for its turn, under way) it
+    // stays hidden whatever is loaded, and never past 20 s from being made.
+    Check(!ShowFirstNow(true, e, 0, e, 0, 3200) && !ShowFirstNow(true, 0, 0, 0, 99999, 19999) && ShowFirstNow(true, e, 0, 0, 0, kBareHideMs) &&
+          ShowFirstNow(false, e, 0, e, 100, 3300) && !ShowFirstNow(false, e, 0, Bit(kPants), 1000, 4000) && ShowFirstNow(false, e, 0, Bit(kPants), 1000, kBareHideMs),
+          "first dressing: hidden from its character made until it is on and loaded, 20 s at most in all");
+  }
+
   std::printf("%s: %d failure(s)\n", failures ? "FAILED" : "ALL PASSED", failures);
   return failures ? 1 : 0;
 }

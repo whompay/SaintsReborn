@@ -1277,6 +1277,14 @@ bool own_body_block_failed=false;   // the block couldn't be made (no size, 8271
 // had no memory: nothing loaded or asked for).
 constexpr uint32_t kGroup3=kStreamTable+3*204;
 unsigned own_body_slots=2;          // mod.ini own_body_slots (coopclothing::BodySlots)
+// (performance_review_2026-12-20, "avatar: made") mod.ini own_body_async = 1:
+// a player's own body model is only requested (8250C750, "load now"), the
+// game's streaming update loads it over the next frames, and its character is
+// made in the update it is resident (8250F3C8); 0 = as before: 8250F160 pumps
+// the loader inside "character made" until it is in (71-252 ms on the PC, up
+// to 459 ms on the Mac). Not in by the existing 8 s wait: the shared body.
+bool own_body_async=true;
+uint64_t own_body_asked_at[12]={}; unsigned own_body_polls[12]={};   // (when each slot's model was asked for across frames, the looks since)
 unsigned own_body_block_slots=0;    // the slots the block was made with (K; 11 when group 3 wasn't idle)
 coopclothing::BodyRefs own_body_refs;   // the pool indices whose StyleTest_PC_MP definition co-op references (at most the block's slots)
 coopclothing::BodyGroupState ReadBodyGroup() {
@@ -1398,6 +1406,17 @@ void OwnBodySessionStart() { own_body_off=false; own_body_asked=0; own_body_kept
 // The characters made now get the shared body without waiting for their own
 // (off past own_body_max, or the block failed: review_memfair M5).
 bool OwnBodyHeldOff() { return (own_body_off || own_body_block_failed) && !api->read_u32(kGroup3Base); }
+// (performance_review_2026-12-20 #3) A Perf part for code above the Perf
+// sections (SectionTimer, further down): the same timing by name, so the
+// clothing steps' guest calls (the wear 8248DE28, the plan, the memory query,
+// the colours; a character made: its own body's pump, the respawn) show in "Perf parts" and in the worst update's text.
+void* PerfPartBegin(const char* name,void*& outer);
+void PerfPartEnd(void* part,void* outer,const LARGE_INTEGER& at);
+struct PerfPart {
+  void* outer=nullptr; void* s; LARGE_INTEGER at;   // (outer first: PerfPartBegin sets it)
+  explicit PerfPart(const char* name) : s(PerfPartBegin(name,outer)) { QueryPerformanceCounter(&at); }
+  ~PerfPart() { PerfPartEnd(s,outer,at); }
+};
 uint32_t OwnBodyDefinition(GuestScratch& scratch,uint32_t slot,bool request) {
   if(!own_body || slot<1 || slot>11) return 0;
   char name[32];
@@ -1412,7 +1431,16 @@ uint32_t OwnBodyDefinition(GuestScratch& scratch,uint32_t slot,bool request) {
   // Loaded = in the group's resident list (8250F3C8, as the game checks).
   auto loaded=[&]() { scratch.ctx.r3.u64=id; return scratch.Call(0x8250F3C8) && (scratch.ctx.r3.u32&0xFF)!=0; };
   const bool held=(own_body_refs.held>>slot&1)!=0;
-  if(loaded() && (held || !request)) return def;   // (loaded but not held: a cached model of a released reference, which the pass may reuse: taken again below)
+  if(own_body_asked_at[slot] && held) ++own_body_polls[slot];
+  if(loaded() && (held || !request)) {   // (loaded but not held: a cached model of a released reference, which the pass may reuse: taken again below)
+    if(own_body_asked_at[slot] && held) {
+      char line[220];
+      std::snprintf(line,sizeof(line),"Own body: %s in across frames %.2f s after it was asked for (%u looks; no pump: mod.ini own_body_async = 1)",name,(MonoMs()-own_body_asked_at[slot])/1000.0,own_body_polls[slot]);
+      ProbeLog(line);
+      own_body_asked_at[slot]=0;
+    }
+    return def;
+  }
   static uint32_t dumped=0;
   static uint64_t last_try[12]={};
   const uint64_t now=MonoMs();
@@ -1444,9 +1472,30 @@ uint32_t OwnBodyDefinition(GuestScratch& scratch,uint32_t slot,bool request) {
       scratch.ctx.r5.u64=5; scratch.ctx.r6.u64=0; scratch.ctx.r7.u64=1;
       scratch.Call(0x8250C750);
     }
+    // (own_body_async) The request above carries the "load now" flag and
+    // marks the group dirty: the game's streaming update (8250F098 ->
+    // 8250C620) loads it over the next frames. No pump here; the caller looks
+    // again each update (UpdateAvatar) and makes the character once it is in.
+    if(own_body_async) {
+      if(first || !own_body_asked_at[slot]) {
+        own_body_asked_at[slot]=now; own_body_polls[slot]=0;
+        char line[260];
+        std::snprintf(line,sizeof(line),"Own body: %s (definition %08X, stream %08X) asked for, loading across frames (no pump; its character is made once it is in, 8 s at most, else the shared body)",name,def,id);
+        ProbeLog(line);
+      }
+      if(loaded()) {
+        char line[220];
+        std::snprintf(line,sizeof(line),"Own body: %s in across frames %.2f s after it was asked for (%u looks; no pump: mod.ini own_body_async = 1)",name,(now-own_body_asked_at[slot])/1000.0,own_body_polls[slot]);
+        ProbeLog(line);
+        own_body_asked_at[slot]=0;
+        return def;
+      }
+      return 0;
+    }
     // Load it now (8250F160 pumps the loader until it is in; returns false
     // at once when it can't be scheduled).
     scratch.ctx.r3.u64=id; scratch.ctx.r4.u64=5; scratch.ctx.r5.u64=0;
+    PerfPart perf("avatar: own body pump (8250F160)");
     const bool ok=scratch.Call(0x8250F160) && (scratch.ctx.r3.u32&0xFF)!=0;
     char info[160];
     StreamState(id,info,sizeof(info));
@@ -1494,7 +1543,7 @@ uint32_t SpawnPlayerObject(GuestScratch& scratch,uint32_t player,uint32_t pos,ui
   api->write_u32(obj+2324,0);
   api->write_u32(obj+3548,0);  // no equipped item from an earlier character (1.70)
   scratch.ctx.r3.u64=obj; scratch.ctx.r4.u64=0;
-  scratch.Call(0x82435228);
+  { PerfPart perf("avatar: object reset (82435228)"); scratch.Call(0x82435228); }
   api->write_u32(obj+2320,0);
   api->write_u8(obj+3593,api->read_u8(obj+3593)&0x7F);
   api->write_u32(obj+3704,0); api->write_u32(obj+3700,0xFFFFFFFF);
@@ -1513,7 +1562,8 @@ uint32_t SpawnPlayerObject(GuestScratch& scratch,uint32_t player,uint32_t pos,ui
   for(uint32_t i=0;i<queued*4;++i) queue[i]=api->read_u32(0x838F9348+i*4);
   if(queued) { static unsigned logged=0; if(logged++<10) { std::snprintf(line,sizeof(line),"%s: player object made with %u crimes of this player queued (8247BA28 -> 821D2D38 empties the queue): put back",tag,queued); ProbeLog(line); } }
   scratch.ctx.r3.u64=obj;
-  const bool made=scratch.Call(0x8247E248);
+  bool made;
+  { PerfPart perf("avatar: respawn (8247E248)"); made=scratch.Call(0x8247E248); }   // (the Mac's 459 ms "character made" of a shared-body character was here or in 8243E6F8: performance_review_2026-12-20)
   if(queued) {
     for(uint32_t i=0;i<queued*4;++i) api->write_u32(0x838F9348+i*4,queue[i]);
     api->write_u32(0x82B2BA6C,queued);
@@ -1521,7 +1571,7 @@ uint32_t SpawnPlayerObject(GuestScratch& scratch,uint32_t player,uint32_t pos,ui
   if(!made) { ProbeLog("Player object: respawn call failed"); return 0; }
   for(unsigned i=0;i<9;++i) api->write_f32(obj+32+i*4,api->read_f32(matrix+i*4));
   scratch.ctx.r3.u64=obj; scratch.ctx.r4.u64=pos; scratch.ctx.r5.u64=0; scratch.ctx.r6.u64=~0ull;
-  scratch.Call(0x8243E6F8);
+  { PerfPart perf("avatar: placed (8243E6F8)"); scratch.Call(0x8243E6F8); }
   std::snprintf(line,sizeof(line),"%s: player slot %u object %08X handle %08X customization %08X",
                 tag,index,obj,api->read_u32(obj+68),api->read_u32(obj+4484));
   ProbeLog(line);
@@ -1687,6 +1737,7 @@ unsigned ReadExtras(GuestScratch& scratch,uint32_t human,uint8_t* out) {
 bool ApplyExtras(GuestScratch& scratch,uint32_t human,const uint8_t* bytes,unsigned length,bool rebuild=true) {
   const uint32_t custom=api->read_u32(human+4484);
   if(!Readable(custom,12) || api->read_u32(custom+8)>=12 || !length || length>40 || (length&7)) return false;
+  PerfPart perf("clothing: colours (ApplyExtras)");
   const uint32_t buffer=scratch.data()+1624;
   std::memcpy(api->guest_pointer(buffer),bytes,length);
   scratch.ctx.r3.u64=custom; scratch.ctx.r4.u64=buffer; scratch.ctx.r5.u64=length;
@@ -1809,8 +1860,23 @@ unsigned clothing_core_takes=0, clothing_wear_fixed=0;
 // that still took everything off, and the first dressings kept hidden until
 // their top and trousers were on (mod.ini clothing_hide_bare).
 bool clothing_cut_ids=true, clothing_hide_bare=true;
+// performance_review_2026-12-20 #1: a first dressing queued over several
+// updates like any other, its character hidden until its torso and legs are
+// on (mod.ini first_dressing_queued; 0 = as before: one update waits for every
+// item to load, 92-99 ms typical, up to 461 ms). Counted for the Clothing line.
+bool first_dressing_queued=true;
+unsigned clothing_first_done=0; double clothing_first_s=0, clothing_first_max_s=0, clothing_first_step_ms=0;
+// #6: beyond this many metres the small extras go off whatever the memory
+// (clothing.h DetailFar; mod.ini clothing_detail_m, 0 = never), changes counted.
+float clothing_detail_m=40.0f;
+unsigned clothing_detail_changes=0;
+// #5: what nobody uses goes back mid-session once nobody was dressed for this
+// long (mod.ini clothing_idle_give_back_s, 0 = only in memory low and after
+// the session, as before); components given back so.
+uint64_t clothing_idle_give_back_ms=120000;
+unsigned clothing_idle_given=0;
 unsigned clothing_wear_retried=0, clothing_wear_stuck=0, clothing_cut_mapped=0, clothing_full_again=0, clothing_hidden_bare=0;
-unsigned clothing_bare_updates=0, clothing_bare_window=0, clothing_bare_spells=0;
+unsigned clothing_bare_updates=0, clothing_bare_window=0, clothing_bare_spells=0, clothing_bare_undressed=0;   // (undressed: of the updates, those before a first dressing; the merged test)
 unsigned clothing_lost_put_back=0;   // lost pieces put back by difference, the rest left on (the clothes check, clothing.h PutBackLost)
 std::vector<uint16_t> local_worn_cuts;   // local_worn's (cut id, variant id) pairs; guarded by pose_mutex
 
@@ -1841,6 +1907,22 @@ std::string ClothingCategoryList(uint64_t bits) {
   for(int c=0;c<coopclothing::kCategories;++c) if(bits&coopclothing::Bit(c)) s+=(s.empty()?"":", ")+ClothingCategoryName(c);
   return s.empty() ? "none" : s;
 }
+// (performance_review_2026-12-20 #6) The small extras' categories (clothing.h
+// SmallExtra, by the game's names: the exe's table, read once); none with
+// mod.ini clothing_detail_m = 0.
+uint64_t ClothingDetailMask() {
+  static uint64_t mask=0; static bool read=false;
+  if(clothing_detail_m<=0) return 0;
+  if(!read) {
+    read=true;
+    for(int c=0;c<coopclothing::kCategories;++c) if(coopclothing::SmallExtra(ClothingCategoryName(c).c_str())) mask|=coopclothing::Bit(c);
+    ProbeLog(("Clothing: small extras left off beyond "+std::to_string(int(clothing_detail_m))+" m (back within "+std::to_string(int(std::max(0.0f,clothing_detail_m-coopclothing::kDetailHysteresisM)))+
+              " m; mod.ini clothing_detail_m): "+ClothingCategoryList(mask)).c_str());
+  }
+  return mask;
+}
+// The small extras a plan leaves off for this player now.
+uint64_t ClothingDetailOff(bool detail_far) { return detail_far ? ClothingDetailMask() : 0; }
 // A category's ring: its components, and those in use (+132 0x10 / 0x40, as 8248D5F0 tests them).
 void ClothingRing(int c,unsigned& count,unsigned& in_use) {
   count=in_use=0;
@@ -2358,10 +2440,13 @@ uint64_t clothing_dropped=0;         // what the last ClothingAfterWear found th
 // outfit's own and before its hair or shoes). Returns the worn list to put
 // on (a top or trousers the game would leave off in another wear option,
 // ClothingWearFallback; swaps: the wear options found for items it did leave
-// off, ClothingWearRetry); fit says what was left off and why.
+// off, ClothingWearRetry); fit says what was left off and why. detail_off:
+// the small extras left off for the distance (clothing.h DetailFar,
+// ClothingDetailMask; performance_review_2026-12-20 #6).
 std::vector<uint8_t> ClothingPlan(GuestScratch& scratch,uint32_t custom,const uint8_t* worn,unsigned length,coopclothing::Tier tier,coopclothing::Fit& fit,const char* who,
-                                  const uint16_t* reserve=nullptr,uint64_t promoted=0,unsigned unknown_players=0,const std::vector<uint32_t>* swaps=nullptr) {
+                                  const uint16_t* reserve=nullptr,uint64_t promoted=0,unsigned unknown_players=0,const std::vector<uint32_t>* swaps=nullptr,uint64_t detail_off=0) {
   using namespace coopclothing;
+  PerfPart perf("clothing: plan");
   fit=Fit{};
   if(!length || length!=1u+4u*worn[0]) return std::vector<uint8_t>(worn,worn+length);
   ClothingStart();
@@ -2377,7 +2462,7 @@ std::vector<uint8_t> ClothingPlan(GuestScratch& scratch,uint32_t custom,const ui
   const uint64_t essential=clothing_core_first ? Essential(cats.data(),n) : 0;
   promoted|=essential;
   uint16_t want[kCategories], held[kCategories];
-  Want(cats.data(),n,tier,want,promoted,essential);
+  Want(cats.data(),n,tier,want,promoted,essential,detail_off);
   ClothingHeld(custom,held);
   Grow grow[kCategories];
   uint64_t headroom=0;   // this outfit's base layer (RestFits, HeadroomBytes)
@@ -2414,26 +2499,34 @@ std::vector<uint8_t> ClothingPlan(GuestScratch& scratch,uint32_t custom,const ui
     }
     if(!need) return true;
     for(const Arena& a:clothing_arenas) { const uint32_t at=AlignUp(a.used,kBufferAlign); if(at<a.size) room+=a.size-at; }
+    PerfPart perf_query("clothing: memory query (MmQueryStatistics)");
     room+=uint64_t(RoomMb(PhysicalFreeMb(scratch),clothing_low.Low(MonoMs()),LowArenasBytes(clothing_arenas)))<<20;
     if(const uint32_t high_mb=HighFreeMb(scratch); high_mb>kHighKeepMb) room+=uint64_t(high_mb-kHighKeepMb)<<20;
     return RestFits(need,headroom,room);
   };
   const unsigned added_before=clothing_added;
-  const int stages=GrowRings(grow,[&](int c) { return AddClothingComponent(scratch,c); },rest_ok);
+  const int stages=GrowRings(grow,[&](int c) { PerfPart perf_add("clothing: components added"); return AddClothingComponent(scratch,c); },rest_ok);
   int usable[kCategories]{};
   for(int c=0;c<kCategories;++c)
     usable[c]=(essential&Bit(c)) ? Usable(grow[c].count,grow[c].others) :
               BaseFor(c,promoted) ? UsableBase(grow[c].count,grow[c].others,grow[c].reserve_ess) : UsableRest(grow[c].count,grow[c].others,grow[c].reserve);
-  fit=FitOutfit(cats.data(),n,tier,usable,promoted,essential);
+  fit=FitOutfit(cats.data(),n,tier,usable,promoted,essential,detail_off);
   fit.grown=stages; fit.essential=essential;
   static unsigned logged=0;
   if(logged++<200) {
     static const char* const grown[]={"its torso and legs short of memory","its torso and legs; not all the others'","every torso and legs here; its base layer short of memory",
                                       "its base layer; not all the others'","every base layer here; not the rest","all of it; no spare","all of it and a spare"};
     char line[800];
-    std::snprintf(line,sizeof(line),"%s clothing plan (%s): %u items, %u go on (%u not known here), %u left off for the distance, %u for memory (%s); grown: %s (%u base-layer items of the others here held for them); %u components added, pool %u components / %.1f MB in %zu arenas",
-                  who,tier==kFull?"full":tier==kBase?"base layer":tier==kCore?"torso and legs":"nothing, memory low",n,fit.kept,fit.unknown,fit.left_far,fit.left_short,ClothingCategoryList(fit.lacking).c_str(),
+    // (Round 3: "left off for the distance" for every tier's cut. The base
+    // layer is memory's tier - a far player while memory is short, or extras
+    // taken for the others' base layers - and torso and legs too.)
+    const char* const cut=tier==kBase ? "outside its base layer (the base-layer tier: memory short)" : tier==kCore ? "outside its torso and legs (memory short: for the others' tops and trousers)" :
+                          tier==kNone ? "(all: memory low)" : "for the distance";
+    std::snprintf(line,sizeof(line),"%s clothing plan (%s): %u items, %u go on (%u not known here), %u left off %s, %u for memory (%s); grown: %s (%u base-layer items of the others here held for them); %u components added, pool %u components / %.1f MB in %zu arenas",
+                  who,tier==kFull?"full":tier==kBase?"base layer":tier==kCore?"torso and legs":"nothing, memory low",n,fit.kept,fit.unknown,fit.left_far,cut,fit.left_short,ClothingCategoryList(fit.lacking).c_str(),
                   grown[std::clamp(stages,0,int(kStages))],reserved,clothing_added-added_before,clothing_added,clothing_bytes/1048576.0,clothing_arenas.size());
+    // (performance_review_2026-12-20 #6: and the small extras left off for the distance, clothing_detail_m.)
+    if(fit.left_detail) { const size_t at=std::strlen(line); std::snprintf(line+at,sizeof(line)-at,"; %u small extras off beyond %.0f m for the distance (%s)",fit.left_detail,clothing_detail_m,ClothingCategoryList(fit.detail).c_str()); }
     ProbeLog(line);
   }
   std::vector<uint8_t> on=Filter(worn,length,fit.keep);
@@ -2460,7 +2553,7 @@ void ClothingAfterWear(GuestScratch& scratch,uint32_t custom,const coopclothing:
   clothing_dropped=0;
   if(!Readable(custom,12) || api->read_u32(custom+8)>=12) return;
   uint16_t nodes[kCategories], held[kCategories];
-  const uint64_t bits=ClothingNodeCategories(custom,nodes), unplanned=bits&~fit.on&~(fit.lacking|fit.distant);
+  const uint64_t bits=ClothingNodeCategories(custom,nodes), unplanned=bits&~fit.on&~(fit.lacking|fit.distant|fit.detail);
   ClothingHeld(custom,held);
   const unsigned added_before=clothing_added;
   for(int c=0;c<kCategories;++c) {
@@ -2483,6 +2576,9 @@ void ClothingAfterWear(GuestScratch& scratch,uint32_t custom,const coopclothing:
   }
 }
 
+// (Perf part names used in more than one place: one pointer each, SectionTimer.)
+const char* const kPerfWear="clothing: wear (8248DE28)";
+const char* const kPerfLoadWait="clothing: load wait (8248CFC8)";
 // Takes every item off (8248D198 per item, then 8248D340), like the first
 // half of 82318B38. Its second half wipes the slot's tables, which leaves the
 // character unable to show clothing, so it is not used.
@@ -2494,6 +2590,7 @@ void UnwearAll(GuestScratch& scratch,uint32_t custom) {
     scratch.ctx.r4.u64=api->read_u32(kSlotTables+13120+slot*1080+i*20);
     scratch.Call(0x8248D198);
   }
+  PerfPart perf(kPerfLoadWait);
   scratch.Call(0x8248CFC8);
   scratch.ctx.r3.u64=custom; scratch.Call(0x8248D340);
   scratch.Call(0x8248CFC8);
@@ -2523,6 +2620,7 @@ bool WearItems(GuestScratch& scratch,uint32_t custom,const uint8_t* worn,unsigne
   std::memcpy(api->guest_pointer(buffer),worn,length);
   api->write_u32(reader,length); api->write_u32(reader+4,buffer); api->write_u32(cursor,0);
   scratch.ctx.r3.u64=custom; scratch.ctx.r4.u64=reader; scratch.ctx.r5.u64=cursor; scratch.ctx.r6.u64=0;
+  PerfPart perf(kPerfWear);
   return scratch.Call(0x8248DE28) && api->read_u32(cursor)==length;
 }
 
@@ -2547,8 +2645,8 @@ bool DressPlayerObject(GuestScratch& scratch,uint32_t obj,const uint8_t* worn,un
   std::memcpy(api->guest_pointer(buffer),worn,length);
   api->write_u32(reader,length); api->write_u32(reader+4,buffer); api->write_u32(cursor,0);
   scratch.ctx.r3.u64=custom; scratch.ctx.r4.u64=reader; scratch.ctx.r5.u64=cursor; scratch.ctx.r6.u64=0;
-  if(!scratch.Call(0x8248DE28)) return false;
-  scratch.Call(0x8248CFC8);
+  { PerfPart perf(kPerfWear); if(!scratch.Call(0x8248DE28)) return false; }
+  { PerfPart perf(kPerfLoadWait); scratch.Call(0x8248CFC8); }
   if(plan) ClothingAfterWear(scratch,custom,*plan,who ? who : "Player");   // (after the queue ran: the nodes are linked now)
   char line[160];
   std::snprintf(line,sizeof(line),"Dress slot %u: listed %u, after taking off %u, now %u (read %u of %u bytes)",
@@ -5324,6 +5422,26 @@ struct Remote {
   // trousers (clothing.h HideBare) and since when.
   unsigned bare_run=0; uint64_t bare_since=0;
   bool bare_hidden=false; uint64_t bare_hidden_at=0;
+  // performance_review_2026-12-20 #1: a first dressing queued like any other
+  // (steps 1-3, not one update waiting for the loads): first_queued while it
+  // goes; first_hidden: its character hidden (with bare_hidden) until its torso
+  // and legs are loaded (clothing.h ShowFirst; first_settled: when the game's
+  // queue had run its wear); when it began, in which update, its steps' time.
+  bool first_queued=false, first_hidden=false;
+  uint64_t first_started=0, first_settled=0; uint32_t first_pass=0; double first_ms=0, first_worst_ms=0;
+  // (The merged test) hidden from its character made (first_made_at) until its
+  // first dressing is shown, 20 s at most (clothing.h ShowFirstNow); once shown
+  // (first_spell_over) it isn't hidden again for that until a new character.
+  // bare_undressed: the bare spell under way is one before its first dressing.
+  uint64_t first_made_at=0; bool first_spell_over=false, bare_undressed=false;
+  // #2: a retry for room under way (ClothingPoolTick: no free component in
+  // what it lacked), what it lacked and how many items went on before it, and
+  // the hold after one that put nothing more on (clothing.h NextRoomHold).
+  bool clothing_room_retry=false; uint64_t room_lacking_before=0; unsigned room_kept_before=0; uint64_t room_hold=0, room_after=0;
+  // #6: dressed with its small extras off for the distance (clothing.h
+  // DetailFar; the plans follow it, ClothingPoolTick changes it), and what its
+  // last dressing left off for that.
+  bool clothing_detail_far=false; uint64_t clothing_detail=0;
   bool lost_put_back=false;   // the dressing asked for puts back pieces the clothes check found gone (by difference)
   // 12-player fixes: the items its slot listed right after the last dressing
   // (-1: not dressed by the pool; the clothes check expects these, not the
@@ -5401,6 +5519,7 @@ float AvatarDistance(uint32_t obj) {
 // 3.0 clothing pool: memory counts as short for a minute after a character
 // was last left without something for lack of a component.
 uint64_t clothing_short_at=0;
+unsigned clothing_room_gained=0, clothing_room_held=0;   // retries for room that put something on / nothing (performance_review_2026-12-20 #2)
 bool ClothingShort(uint64_t now) { return clothing_short_at && now-clothing_short_at<coopclothing::kShortHoldMs; }
 // What a dressing put on (the plan's fit), kept for the clothes check and
 // ClothingPoolTick. listed: what the slot lists right after it (the clothes
@@ -5418,7 +5537,7 @@ void ClothingNoteFit(Remote& r,const coopclothing::Fit& fit,const std::vector<ui
   // (The game dropped a base-layer item it was given while others were left
   // off: the hat-wear hair without its hat. They are its base layer now, for
   // this outfit.)
-  if(r.pending_worn!=r.promoted_for) { r.clothing_promoted=0; r.promoted_for=r.pending_worn; }
+  if(r.pending_worn!=r.promoted_for) { r.clothing_promoted=0; r.promoted_for=r.pending_worn; r.room_hold=0; r.room_after=0; }   // (a new outfit: no room hold of the last one's)
   const uint64_t promoted=coopclothing::Promote(r.clothing_promoted,clothing_dropped,fit.lacking|fit.distant);
   if(promoted!=r.clothing_promoted) {
     static unsigned logged=0;
@@ -5441,6 +5560,24 @@ void ClothingNoteFit(Remote& r,const coopclothing::Fit& fit,const std::vector<ui
     r.clothing_upgrading=false;
     r.upgrade_hold=coopclothing::NextUpgradeHold(r.upgrade_hold,fit.left_short!=0);
     r.upgrade_after=now+r.upgrade_hold;
+  }
+  r.clothing_detail=fit.detail;
+  // (performance_review_2026-12-20 #2) A retry for room after which nothing it
+  // lacked went on: no retry for room for a minute, doubled each time (and not
+  // before memory changes, its epoch); one that put something on clears it.
+  if(r.clothing_room_retry) {
+    r.clothing_room_retry=false;
+    const bool gained=coopclothing::RoomGained(r.room_lacking_before,r.room_kept_before,fit);
+    r.room_hold=coopclothing::NextRoomHold(r.room_hold,gained);
+    r.room_after=now+r.room_hold;
+    ++(gained ? clothing_room_gained : clothing_room_held);
+    static unsigned logged=0;
+    if(!gained && logged++<60) {
+      char line[400];
+      std::snprintf(line,sizeof(line),"%s clothing: dressed again for room, but nothing it lacked went on (%s still off for memory): no retry for room for %u s, and not before memory changes",
+                    r.tag,ClothingCategoryList(fit.lacking).c_str(),unsigned(r.room_hold/1000));
+      ProbeLog(line);
+    }
   }
 }
 // The base-layer items the other players here (all but except) wear that hold
@@ -7470,7 +7607,7 @@ void HudHook(WmlContext* c,uint8_t* b) {
 // single update spent its time on (PerfUpdateText), and the heaviest single
 // step of that update (PerfNoteHeavy: a character made, a dressing).
 struct PerfSection { const char* name; double ms, update_ms; const PerfSection* parent; };
-constexpr unsigned kPerfSections=48;
+constexpr unsigned kPerfSections=64;   // (48 before the clothing parts, performance_review_2026-12-20 #3)
 PerfSection perf_sections[kPerfSections]; unsigned perf_section_count=0;
 PerfSection* perf_open=nullptr;   // (the part being timed now)
 char perf_heavy[96]=""; double perf_heavy_ms=0;   // (this update's heaviest noted step)
@@ -7492,6 +7629,24 @@ struct SectionTimer {
   }
 };
 #define PERF_SECTION(n) SectionTimer perf_timer_##__LINE__(n)
+// (PerfPart, declared above the clothing code: SectionTimer's steps by hand.)
+void* PerfPartBegin(const char* name,void*& outer) {
+  PerfSection* s=nullptr;
+  outer=perf_open;
+  for(unsigned i=0;i<perf_section_count;++i) if(perf_sections[i].name==name) { s=&perf_sections[i]; break; }
+  if(!s && perf_section_count<kPerfSections) { s=&perf_sections[perf_section_count++]; s->name=name; s->ms=0; s->update_ms=0; s->parent=perf_open; }
+  if(s) perf_open=s;
+  return s;
+}
+void PerfPartEnd(void* part,void* outer,const LARGE_INTEGER& at) {
+  if(!part) return;
+  static LARGE_INTEGER f{}; if(!f.QuadPart) QueryPerformanceFrequency(&f);
+  LARGE_INTEGER b; QueryPerformanceCounter(&b);
+  const double ms=double(b.QuadPart-at.QuadPart)*1000.0/double(f.QuadPart);
+  PerfSection* s=static_cast<PerfSection*>(part);
+  s->ms+=ms; s->update_ms+=ms;
+  perf_open=static_cast<PerfSection*>(outer);
+}
 std::string PerfSectionsText(double seconds) {
   std::vector<PerfSection> v(perf_sections,perf_sections+perf_section_count);
   std::sort(v.begin(),v.end(),[](const PerfSection& x,const PerfSection& y){return x.ms>y.ms;});
@@ -7542,6 +7697,7 @@ struct HeavyAvatarStep {
   const char* who; const char* what; uint32_t was; LARGE_INTEGER a;
   HeavyAvatarStep(const char* w,const char* step) : who(w), what(step), was(heavy_avatar_pass) { heavy_avatar_pass=avatar_pass; QueryPerformanceCounter(&a); }
   void Refused() { heavy_avatar_pass=was; what=nullptr; }   // (the game refused it at once: the turn stays free)
+  double Ms() const { LARGE_INTEGER b, f; QueryPerformanceCounter(&b); QueryPerformanceFrequency(&f); return double(b.QuadPart-a.QuadPart)*1000.0/double(f.QuadPart); }
   ~HeavyAvatarStep() {
     if(!what) return;
     LARGE_INTEGER b, f; QueryPerformanceCounter(&b); QueryPerformanceFrequency(&f);
@@ -8021,6 +8177,9 @@ void UpdateAvatar(GuestScratch& scratch,Remote& r,int slot,uint64_t now,bool clo
       if(now-r.appearance_wait<wait) return;
       if(!r.appearance_told) { r.appearance_told=true; char line[180]; std::snprintf(line,sizeof(line),"%s: no appearance (WAP1 %u, their pose names %u) after %u s: the character is made with what is here",r.tag,unsigned(appearance),unsigned(p.appearance),unsigned(wait/1000)); ProbeLog(line); }
     }
+    // (own_body_async) Its own body loading across frames: looked at each
+    // update (8250F3C8 only), made in the update it is in, not a second later.
+    if(r.own_body_wait && own_body_async && use_player_avatar && own_body && now<r.next_attempt && OwnBodyDefinition(scratch,NextPlayerSlot(),false)) r.next_attempt=now;
     if(MonoMs()<heavy_avatar_until || !HeavyAvatarTurn()) return;   // (another player's character first)
     if(now<r.next_attempt) return;
     r.next_attempt=now+1000;
@@ -8038,6 +8197,10 @@ void UpdateAvatar(GuestScratch& scratch,Remote& r,int slot,uint64_t now,bool clo
       if(OwnBodyBlock(scratch,now)==coopclothing::kBodyWait) return;
       if(!r.own_body_wait) r.own_body_wait=now;
       if(now-r.own_body_wait<8000) return;
+      if(own_body_async) {
+        static unsigned logged=0;
+        if(logged++<20) ProbeLog((std::string(r.tag)+": its own body model wasn't in after 8 s across frames (mod.ini own_body_async = 1): made with the shared body").c_str());
+      }
     }
     r.own_body_wait=0;
     if(use_player_avatar && p.model[0] && !std::strcmp(p.model,local_model)) {
@@ -8065,6 +8228,17 @@ void UpdateAvatar(GuestScratch& scratch,Remote& r,int slot,uint64_t now,bool clo
     r.follow.walk_logged=0;   // (its "walks here" lines: 10 per character made)
     r.next_item_check=0; r.applied_worn.clear(); r.put_on.clear(); r.listed=-1; r.pool_redress=false; r.dress_step=0; r.far_m=0; r.far_back=false;
     r.by_diff=false; r.full_dress=false; r.plan_kept=false;
+    // (performance_review_2026-12-20 #1, the merged test) A character dressed
+    // from the pool is hidden from now until its first dressing is shown, its
+    // name tag too (DrawNameTags skips a hidden one), 20 s at most: the wait for
+    // its turn (one first dressing at a time) showed it bare for up to 3.2 s.
+    r.first_queued=false; r.first_spell_over=false; r.bare_run=0;
+    r.first_hidden=r.bare_hidden=r.player_obj; r.first_made_at=now;
+    if(r.player_obj) {
+      SetCharacterHidden(scratch,obj,true);
+      static unsigned logged=0;
+      if(logged++<200) ProbeLog((std::string(r.tag)+" character hidden until its first dressing is on (20 s at most)").c_str());
+    }
     // Get-up spots where it stands (SetGetUpSpots); down at once if they lie.
     SetGetUpSpots(obj,p.pos,r.tag,"made");
     r.owner_down=false; r.getup_until=0; r.knock_check_at=0; r.stranded_since=0; r.stranded_logged=false;
@@ -8275,7 +8449,17 @@ void UpdateAvatar(GuestScratch& scratch,Remote& r,int slot,uint64_t now,bool clo
       // update; in the next one without the 300 ms wait.
       if(first && (made_now || !HeavyAvatarTurn() || (avatar_pass!=r.made_pass+1 && MonoMs()<heavy_avatar_until))) {}   // another character's turn: next update
       else if(first) {
-        HeavyAvatarStep heavy(r.tag,"first dressing");
+        // (performance_review_2026-12-20 #1) Queued like any other dressing:
+        // what the record still lists comes off (queued), steps 1-3 below wear
+        // the plan made now once the game's queue is idle, and its character is
+        // hidden from now until its torso and legs are loaded (clothing.h
+        // ShowFirst). Before, this one update waited for every item to load
+        // (8248CFC8: 92-99 ms typical, up to 461 ms, each time a player
+        // appeared). The old way with mod.ini first_dressing_queued = 0 (and for
+        // a record not readable, which DressPlayerObject refuses as before).
+        const uint32_t first_custom=api->read_u32(obj+4484);
+        const bool queued=first_dressing_queued && Readable(first_custom,12) && api->read_u32(first_custom+8)<12;
+        HeavyAvatarStep heavy(r.tag,queued ? "first dressing (planned)" : "first dressing");
         // Colours first, as multiplayer does, so the hair goes on in its colour.
         { std::vector<uint8_t> ex; { std::lock_guard lock(pose_mutex); ex=remote_in[slot].extras; }
           r.extras_at_dress.clear();
@@ -8284,7 +8468,9 @@ void UpdateAvatar(GuestScratch& scratch,Remote& r,int slot,uint64_t now,bool clo
         std::vector<uint8_t> on;
         coopclothing::Fit fit;
         if(clothing_pool) {
-          r.clothing_tier=coopclothing::PickTier(AvatarDistance(obj),r.clothing_tier,ClothingShort(now));
+          const float distance=AvatarDistance(obj);
+          r.clothing_tier=coopclothing::PickTier(distance,r.clothing_tier,ClothingShort(now));
+          r.clothing_detail_far=coopclothing::DetailFar(distance,false,clothing_detail_m);   // (#6: its small extras, from here on ClothingPoolTick's)
           // (Someone here lacks part of its base layer: only the base layer for now, the rest once memory allows: memory_fair_notes 1.)
           if(clothing_base_pressure && r.clothing_tier==coopclothing::kFull) r.clothing_tier=coopclothing::kBase;
           // (... lacks its top or trousers: only those, torso and legs first.)
@@ -8292,9 +8478,38 @@ void UpdateAvatar(GuestScratch& scratch,Remote& r,int slot,uint64_t now,bool clo
           uint16_t reserve[coopclothing::kReserveSlots];
           const unsigned unknown=ClothingBaseReserve(&r,reserve);
           on=ClothingPlan(scratch,api->read_u32(obj+4484),r.pending_worn.data(),unsigned(r.pending_worn.size()),r.clothing_tier,fit,r.tag,
-                          reserve,r.pending_worn==r.promoted_for ? r.clothing_promoted : 0,unknown,r.pending_worn==r.wear_swaps_for ? &r.wear_swaps : nullptr);
+                          reserve,r.pending_worn==r.promoted_for ? r.clothing_promoted : 0,unknown,r.pending_worn==r.wear_swaps_for ? &r.wear_swaps : nullptr,
+                          ClothingDetailOff(r.clothing_detail_far));
           clothing_next_dress=now+coopclothing::kDressGapMs; ++clothing_dressings_window;
         } else on=r.pending_worn;
+        if(queued) {
+          // (Hidden since its character was made; one made earlier and not yet
+          // hidden for this is hidden from now, unless that spell is over.)
+          if(!r.first_hidden && !r.first_spell_over) { r.first_hidden=r.bare_hidden=true; r.first_made_at=now; }
+          if(r.first_hidden) SetCharacterHidden(scratch,obj,true);
+          r.bare_hidden_at=now;
+          r.bare_run=0; r.diff_off.clear();
+          // (UnwearAll's take-offs without its two waits; its commit, 8248D340,
+          // is step 1's. With the pool, nodes still holding pieces with nothing
+          // listed come off too, as DressPlayerObject did.)
+          const uint32_t cslot=api->read_u32(first_custom+8);
+          bool take_off=WornCount(first_custom)!=0;
+          if(clothing_pool && !take_off) {
+            uint16_t held[coopclothing::kCategories];
+            ClothingHeld(first_custom,held);
+            take_off=std::any_of(held,held+coopclothing::kCategories,[](uint16_t h) { return h!=0; });
+          }
+          for(uint32_t i=0;i<54 && i<api->read_u32(kSlotTables+13056+cslot*4);++i) {
+            scratch.ctx.r3.u64=first_custom; scratch.ctx.r4.u64=api->read_u32(kSlotTables+13120+cslot*1080+i*20);
+            scratch.Call(0x8248D198);
+          }
+          r.by_diff=false; r.full_dress=false; r.lost_put_back=false;
+          r.plan_kept=true; r.plan_for=r.pending_worn; r.diff_on=on; r.diff_fit=fit;
+          r.first_queued=true; r.first_started=now; r.first_pass=avatar_pass; r.first_settled=0;
+          r.dress_step=take_off ? 1 : 2; r.dress_started=now;
+          heavy_avatar_until=MonoMs()+300;
+          r.first_ms=r.first_worst_ms=heavy.Ms();
+        } else {
         const bool ok=DressPlayerObject(scratch,obj,on.data(),unsigned(on.size()),clothing_pool ? &fit : nullptr,r.tag);
         ClothingNoteFit(r,fit,on,now,WornCount(api->read_u32(obj+4484)));
         char line[140];
@@ -8303,7 +8518,7 @@ void UpdateAvatar(GuestScratch& scratch,Remote& r,int slot,uint64_t now,bool clo
         // (Round 2) Its top or trousers left off for memory: not shown until
         // they are on (the pool takes them from the others' extras; clothing.h
         // HideBare), 20 s at most. A new character starts shown.
-        if(r.bare_hidden) { r.bare_hidden=false; SetCharacterHidden(scratch,obj,false); }
+        if(r.bare_hidden) { r.bare_hidden=false; r.first_hidden=false; r.first_spell_over=true; SetCharacterHidden(scratch,obj,false); }
         r.bare_run=0; r.diff_off.clear();
         if(clothing_pool && clothing_hide_bare && coopclothing::HideBare(fit.essential,fit.lacking)) {
           SetCharacterHidden(scratch,obj,true);
@@ -8314,6 +8529,7 @@ void UpdateAvatar(GuestScratch& scratch,Remote& r,int slot,uint64_t now,bool clo
         r.applied_worn=r.pending_worn; r.pending_worn.clear();
         r.dressed_record=api->read_u32(obj+4484);
         heavy_avatar_until=MonoMs()+300;
+        }
       } else if(HeavyAvatarTurn()) {
         const uint32_t custom=api->read_u32(obj+4484);
         const uint32_t cslot=Readable(custom,12) ? api->read_u32(custom+8) : 99;
@@ -8341,7 +8557,8 @@ void UpdateAvatar(GuestScratch& scratch,Remote& r,int slot,uint64_t now,bool clo
             const unsigned unknown=ClothingBaseReserve(&r,reserve);
             coopclothing::Fit fit;
             std::vector<uint8_t> on=ClothingPlan(scratch,custom,r.pending_worn.data(),unsigned(r.pending_worn.size()),r.clothing_tier,fit,r.tag,
-                                                 reserve,r.pending_worn==r.promoted_for ? r.clothing_promoted : 0,unknown,r.pending_worn==r.wear_swaps_for ? &r.wear_swaps : nullptr);
+                                                 reserve,r.pending_worn==r.promoted_for ? r.clothing_promoted : 0,unknown,r.pending_worn==r.wear_swaps_for ? &r.wear_swaps : nullptr,
+                                                 ClothingDetailOff(r.clothing_detail_far));
             std::vector<uint32_t> pieces;
             if(!on.empty() && on.size()==1u+4u*on[0])
               for(unsigned i=0;i<on[0];++i) pieces.push_back(WornItemPiece(uint32_t(on[1+4*i])<<24|uint32_t(on[2+4*i])<<16|uint32_t(on[3+4*i])<<8|on[4+4*i]));
@@ -8380,12 +8597,13 @@ void UpdateAvatar(GuestScratch& scratch,Remote& r,int slot,uint64_t now,bool clo
         }
       }
     } else if(r.dress_step==1 && ClothingQueueIdle() && HeavyAvatarTurn()) {
-      HeavyAvatarStep heavy(r.tag,"dressing again (taken off)");
+      HeavyAvatarStep heavy(r.tag,r.first_queued ? "first dressing (taken off)" : "dressing again (taken off)");
       const uint32_t custom=api->read_u32(obj+4484);
       if(!r.by_diff) { scratch.ctx.r3.u64=custom; scratch.Call(0x8248D340); }   // (every node off: full dressings only)
       r.dress_step=2;
+      if(r.first_queued) { const double ms=heavy.Ms(); r.first_ms+=ms; r.first_worst_ms=std::max(r.first_worst_ms,ms); }
     } else if(r.dress_step==2 && ClothingQueueIdle() && !CutscenePlaying() && HeavyAvatarTurn()) {
-      HeavyAvatarStep heavy(r.tag,"dressing again (wearing)");
+      HeavyAvatarStep heavy(r.tag,r.first_queued ? "first dressing (wearing)" : "dressing again (wearing)");
       const uint32_t custom=api->read_u32(obj+4484);
       r.wear_ok=true;
       if(r.by_diff) {
@@ -8396,7 +8614,8 @@ void UpdateAvatar(GuestScratch& scratch,Remote& r,int slot,uint64_t now,bool clo
           uint16_t reserve[coopclothing::kReserveSlots];
           const unsigned unknown=ClothingBaseReserve(&r,reserve);
           r.diff_on=ClothingPlan(scratch,custom,r.pending_worn.data(),unsigned(r.pending_worn.size()),r.clothing_tier,r.diff_fit,r.tag,
-                                 reserve,r.pending_worn==r.promoted_for ? r.clothing_promoted : 0,unknown,r.pending_worn==r.wear_swaps_for ? &r.wear_swaps : nullptr);
+                                 reserve,r.pending_worn==r.promoted_for ? r.clothing_promoted : 0,unknown,r.pending_worn==r.wear_swaps_for ? &r.wear_swaps : nullptr,
+                                 ClothingDetailOff(r.clothing_detail_far));
         } else if(!clothing_pool) { r.diff_on=r.pending_worn; r.diff_fit=coopclothing::Fit{}; }
         // (The outfit planned for: one received since goes on next.)
         if(!r.plan_kept) { r.plan_for=r.pending_worn; r.plan_kept=true; }
@@ -8409,6 +8628,7 @@ void UpdateAvatar(GuestScratch& scratch,Remote& r,int slot,uint64_t now,bool clo
       // chest of the 11-player test), and that outfit never went by
       // difference again.
       r.wear_pass=avatar_pass; r.wear_at=now; r.dress_step=3;
+      if(r.first_queued) { const double ms=heavy.Ms(); r.first_ms+=ms; r.first_worst_ms=std::max(r.first_worst_ms,ms); }
     } else if(r.dress_step==3 && coopclothing::WearSettled(avatar_pass==r.wear_pass,api->read_u32(0x8370F894)!=0,ClothingSlotLoading(api->read_u32(obj+4484)),now-r.wear_at)) {
       const uint32_t custom=api->read_u32(obj+4484);
       const std::vector<uint8_t> on=r.diff_on, dressing=r.plan_for;
@@ -8439,10 +8659,39 @@ void UpdateAvatar(GuestScratch& scratch,Remote& r,int slot,uint64_t now,bool clo
       }
       if(clothing_pool) ClothingAfterWear(scratch,custom,fit,r.tag);
       ClothingNoteFit(r,fit,on,now,WornCount(custom));
+      if(r.first_queued) {
+        // (performance_review_2026-12-20 #1) A queued first dressing is on:
+        // how long it took across updates. Its character stays hidden until
+        // its torso and legs are loaded (below, ShowFirst), or, when the plan
+        // had to leave one off for memory, the HideBare way (20 s at most).
+        r.first_queued=false; r.first_settled=now;
+        const double took=(now-r.first_started)/1000.0;
+        ++clothing_first_done; clothing_first_s+=took; clothing_first_max_s=std::max(clothing_first_max_s,took); clothing_first_step_ms=std::max(clothing_first_step_ms,r.first_worst_ms);
+        char line[300];
+        std::snprintf(line,sizeof(line),"%s clothing: %zu bytes %s",r.tag,dressing.size(),r.wear_ok?"worn":"not fully applied");
+        DressLog(line);
+        const bool lacking=clothing_pool && clothing_hide_bare && coopclothing::HideBare(fit.essential,fit.lacking);
+        static unsigned logged=0;
+        if(logged++<200) {
+          std::snprintf(line,sizeof(line),"%s first dressing (queued): %u items listed, worn %.2f s after it began, over %u updates (its steps %.1f ms in all, the longest %.1f ms); %s",
+                        r.tag,WornCount(custom),took,avatar_pass-r.first_pass,r.first_ms,r.first_worst_ms,
+                        !r.first_hidden ? "shown already (the 20 s from its character made were up)" :
+                        lacking ? "hidden until its top and trousers have memory (the old 'shown after N s hidden' line ends it)" : clothing_pool ? "hidden until its top and trousers are loaded" : "shown");
+          ProbeLog(line);
+        }
+        // (Lacking them for memory: the HideBare way, its 20 s counted from its
+        // character made, so it is never hidden longer than that in all.)
+        if(lacking && r.first_hidden) {
+          r.first_hidden=false; r.bare_hidden=true; r.bare_hidden_at=r.first_made_at; ++clothing_hidden_bare;
+          static unsigned logged_bare=0;
+          if(logged_bare++<200) ProbeLog((std::string(r.tag)+" clothing: no memory yet for its "+ClothingCategoryList(fit.essential&fit.lacking)+": its character stays hidden until they are on (20 s at most; mod.ini clothing_hide_bare)").c_str());
+        } else if(!clothing_pool && r.first_hidden) { r.first_hidden=false; r.bare_hidden=false; r.first_spell_over=true; SetCharacterHidden(scratch,obj,false); }
+      } else {
       char line[200];
       std::snprintf(line,sizeof(line),"%s dressed again%s: %zu bytes %s, %u items listed (%.1f s)",r.tag,by_diff ? " (by difference)" : "",dressing.size(),
                     r.wear_ok?"worn":"not fully applied",WornCount(custom),(now-r.dress_started)/1000.0);
       DressLog(line);
+      }
       r.applied_worn=dressing; if(r.pending_worn==dressing) r.pending_worn.clear();
       r.dressed_record=custom; r.dress_step=0; r.plan_kept=false; r.by_diff=false; r.diff_off=late;
     }
@@ -8459,33 +8708,73 @@ void UpdateAvatar(GuestScratch& scratch,Remote& r,int slot,uint64_t now,bool clo
     if(r.dress_step && now-r.dress_started>20000) {
       ProbeLog((std::string(r.tag)+" dressing gave up: the game's clothing requests didn't finish in 20 s; trying again later").c_str());
       r.dress_step=0; r.by_diff=false; r.plan_kept=false; r.diff_off.clear();
+      // (A queued first dressing: shown again; its first dressing starts over.)
+      if(r.first_queued) {
+        r.first_queued=false;
+        if(r.first_hidden) { r.first_hidden=false; r.bare_hidden=false; r.first_spell_over=true; SetCharacterHidden(scratch,obj,false); }
+      }
     }
     // Round 2, bare while dressing: the updates this character is shown with
     // no top or no trousers loaded while its plan (the one going on, else the
     // last) has one (clothing.h BareNow), counted for the Clothing line, each
     // spell logged when it ends. And a first dressing hidden for its top or
     // trousers is shown again once both are loaded (ShowAgain).
-    if(r.bare_hidden) {
-      if(coopclothing::ShowAgain(r.clothing_ess,r.clothing_refused,ClothingLoaded(api->read_u32(obj+4484)),now-r.bare_hidden_at)) {
-        r.bare_hidden=false;
+    if(r.bare_hidden && r.first_hidden) {
+      // (performance_review_2026-12-20 #1, the merged test) Hidden from its
+      // character made until its first dressing is on and its torso and legs
+      // are loaded, 20 s at most in all (clothing.h ShowFirstNow).
+      const bool under_way=r.dress_step || r.first_queued || r.applied_worn.empty();
+      const uint64_t loaded=ClothingLoaded(api->read_u32(obj+4484));
+      if(coopclothing::ShowFirstNow(under_way,r.clothing_ess,r.clothing_refused,loaded,now-r.first_settled,now-r.first_made_at)) {
+        r.bare_hidden=false; r.first_hidden=false; r.first_spell_over=true;
         SetCharacterHidden(scratch,obj,false);
         static unsigned logged=0;
-        if(logged++<40) { char line[200]; std::snprintf(line,sizeof(line),"%s clothing: shown after %.1f s hidden (%s)",r.tag,(now-r.bare_hidden_at)/1000.0,
+        if(logged++<200) {
+          char line[300], began[64]="its first dressing not begun";
+          if(r.first_started>=r.first_made_at) std::snprintf(began,sizeof(began),"its first dressing began after %.2f s",(r.first_started-r.first_made_at)/1000.0);
+          std::snprintf(line,sizeof(line),"%s first dressing (queued): shown %.2f s after its character was made, %s (%s)",r.tag,(now-r.first_made_at)/1000.0,began,
+                        under_way ? "its first dressing not on: the 20 s are up" :
+                        (r.clothing_refused&r.clothing_ess) ? "the game refuses its top or trousers" :
+                        !coopclothing::BareTorso(r.clothing_ess,loaded) && !coopclothing::BareLegs(r.clothing_ess,loaded) ? "its top and trousers are loaded" :
+                        now-r.first_made_at>=coopclothing::kBareHideMs ? "its top or trousers still loading: the 20 s are up" : "5 s after its wear, its top or trousers still loading");
+          ProbeLog(line);
+        }
+      } else SetCharacterHidden(scratch,obj,true);   // (a cutscene's end showed it meanwhile)
+    } else
+    if(r.bare_hidden) {
+      if(coopclothing::ShowAgain(r.clothing_ess,r.clothing_refused,ClothingLoaded(api->read_u32(obj+4484)),now-r.bare_hidden_at)) {
+        r.bare_hidden=false; r.first_spell_over=true;
+        SetCharacterHidden(scratch,obj,false);
+        static unsigned logged=0;
+        if(logged++<200) { char line[200]; std::snprintf(line,sizeof(line),"%s clothing: shown after %.1f s hidden (%s)",r.tag,(now-r.bare_hidden_at)/1000.0,
                                                         now-r.bare_hidden_at>=coopclothing::kBareHideMs ? "still without its top or trousers: the 20 s are up" : (r.clothing_refused&r.clothing_ess) ? "the game refuses its top or trousers" : "its top and trousers are on"); ProbeLog(line); }
       } else SetCharacterHidden(scratch,obj,true);   // (a cutscene's end showed it meanwhile)
     }
-    if(clothing_pool && Readable(api->read_u32(obj+4484),12) && r.dressed_record==api->read_u32(obj+4484) && !(r.far_m>0 && !r.far_back)) {
+    // (The merged test) A character shown before its first dressing is on
+    // counts too: nothing of its outfit is on (the Clothing line never saw the
+    // 2-3 s the Mac showed Bot6 bare, as it counted from the plan on). Before
+    // its first dressing is the first-dressing test above: no outfit applied
+    // AND not dressed in this record. (Round 3: applied_worn alone, emptied by
+    // every pool re-dress and clothes check, counted each re-dress of a dressed
+    // player as bare - 250 updates on the PC, all of them dressed.)
+    if(clothing_pool && Readable(api->read_u32(obj+4484),12) && !(r.far_m>0 && !r.far_back)) {
+      const bool undressed=r.applied_worn.empty() && r.dressed_record!=api->read_u32(obj+4484);
+      if(undressed || r.dressed_record==api->read_u32(obj+4484)) {
       const uint64_t loaded=ClothingLoaded(api->read_u32(obj+4484));
       const uint64_t planned=r.dress_step && r.plan_kept ? r.diff_fit.on : r.clothing_on;
-      const bool bare=!r.bare_hidden && !(api->read_u32(obj+120)&0x08000000u) && coopclothing::BareNow(planned,r.clothing_refused,loaded);
+      const bool shown=!(api->read_u32(obj+120)&0x08000000u);
+      const bool bare=shown && (undressed || (!r.bare_hidden && coopclothing::BareNow(planned,r.clothing_refused,loaded)));
       if(bare) {
-        if(!r.bare_run++) r.bare_since=now;
+        if(!r.bare_run++) { r.bare_since=now; r.bare_undressed=undressed; }
         ++clothing_bare_updates; ++clothing_bare_window;
+        if(undressed) ++clothing_bare_undressed;
       } else if(r.bare_run) {
         ++clothing_bare_spells;
         static unsigned logged=0;
-        if(logged++<100) { char line[200]; std::snprintf(line,sizeof(line),"%s clothing: shown without a loaded top or trousers for %u updates (%.2f s) while dressing",r.tag,r.bare_run,(now-r.bare_since)/1000.0); ProbeLog(line); }
+        if(logged++<100) { char line[240]; std::snprintf(line,sizeof(line),"%s clothing: shown without a loaded top or trousers for %u updates (%.2f s) %s",r.tag,r.bare_run,(now-r.bare_since)/1000.0,
+                                                         r.bare_undressed ? "before its first dressing (nothing of its outfit on yet)" : "while dressing"); ProbeLog(line); }
         r.bare_run=0;
+      }
       }
     }
     std::vector<float> morphs;
@@ -8843,6 +9132,15 @@ void ClothingPoolTick(GuestScratch& scratch,uint64_t now) {
     v.changed=r.dress_epoch!=clothing_epoch;
     v.wearing=!r.put_on.empty() ? r.put_on[0]>0 : !r.applied_worn.empty();
     v.on_screen=(api->read_u32(obj+216)&0x4000) && OnThisScreen(scratch,obj);   // (review_overnight M4: items taken from those off it first)
+    v.room_after=r.room_after;   // (performance_review_2026-12-20 #2)
+    // (#6) Its small extras for the distance (clothing.h DetailFar): one with
+    // nothing to change (none on going far, none left off coming near) only has
+    // its state flipped, for its next dressing; the others PickDetail below.
+    v.detail_far=r.clothing_detail_far; v.detail_on=r.clothing_on&ClothingDetailMask(); v.detail_off=r.clothing_detail;
+    if(v.dressed) {
+      const bool far_now=DetailFar(v.distance,r.clothing_detail_far,clothing_detail_m);
+      if(far_now!=r.clothing_detail_far && !(far_now ? v.detail_on : v.detail_off)) r.clothing_detail_far=v.detail_far=far_now;
+    }
     const uint64_t promoted=r.applied_worn==r.promoted_for ? r.clothing_promoted : 0;
     for(int c=0;c<kCategories;++c) if((r.clothing_short&Bit(c)) && BaseFor(c,promoted)) v.base_lacking|=Bit(c);
     // (Torso and legs first: what of them it lacks; a coat that is its only top counts as its base layer too.)
@@ -8963,6 +9261,34 @@ void ClothingPoolTick(GuestScratch& scratch,uint64_t now) {
   if(!room) { room_lost=true; room_pending=false; }
   else if(room_lost && RoomMb(clothing_free_mb,low,LowArenasBytes(clothing_arenas))>=2) { room_lost=false; room_pending=true; }
   if(room_pending && now-room_epoch_at>=30000) { ++clothing_epoch; room_epoch_at=now; room_pending=false; }
+  // (performance_review_2026-12-20 #5) The pool was a high-water mark: after
+  // a busy moment (players gone, others undressed for memory) its components
+  // and arenas stayed until memory ran low or the session ended (the Mac kept
+  // 30 MB in 33 arenas with nobody else there, 14 MB free instead of 42). Once
+  // nobody was dressed for clothing_idle_give_back_s (120 s) and nobody here
+  // lacks anything nor was left short in the last minute, what nobody uses
+  // goes back as in memory low (ClothingGiveBack: seen idle 5 s at every look,
+  // so it is asked each tick; arenas with no buffer in use go back to the
+  // game). The next dressing grows the pool again. Never with clothing_release = 0.
+  if(clothing_release && clothing_idle_give_back_ms && !base_lacking && !ClothingShort(now) && now>=clothing_next_dress+clothing_idle_give_back_ms &&
+     !CutscenePlaying() && !host_cutscene.load()) {
+    bool busy=false;   // (someone lacking, or not dressed yet, or being dressed)
+    for(unsigned i=0;i<n;++i) { const Remote& o=remotes[slots[i]]; busy|=views[i].lacking!=0 || o.applied_worn.empty() || o.dress_step || o.pool_redress; }
+    if(!busy) {
+      const unsigned arenas_before=clothing_arenas_freed;
+      const uint64_t bytes_before=clothing_bytes;
+      if(const unsigned back=ClothingGiveBack(scratch,now)) {
+        clothing_idle_given+=back;
+        static unsigned logged=0;
+        if(logged++<30) {
+          char line[300];
+          std::snprintf(line,sizeof(line),"Clothing pool: %u components (%.1f MB) and %u arenas given back mid-session (nobody dressed for %u s, nobody lacking); pool now %.1f MB in %zu arenas, %u MB physical free",
+                        back,(bytes_before-clothing_bytes)/1048576.0,clothing_arenas_freed-arenas_before,unsigned(clothing_idle_give_back_ms/1000),clothing_bytes/1048576.0,clothing_arenas.size(),clothing_free_mb);
+          ProbeLog(line);
+        }
+      }
+    }
+  }
   if(!n || CutscenePlaying() || host_cutscene.load() || !PoolChangeDue(now,clothing_next_dress,clothing_next_pool) || ClothingDressInFlight(nullptr)) return;
   // (A category's free components went up since the last tick outside a
   // dressing - pieces the game unloaded or took off, a character gone, a
@@ -8990,7 +9316,26 @@ void ClothingPoolTick(GuestScratch& scratch,uint64_t now) {
   const bool any_room=room || ClothingBufferRoom(waiting);
   const Change change=PickChange(views,n,ClothingShort(now),free_cats,core_first ? core_room : base_lacking ? base_room : any_room,now,base_lacking!=0,core_first);
   if(change.index<0) {
-    if(!clothing_release || !MayTakeExtras(core_first ? core_lacking : base_lacking,free_cats,core_first ? core_room : base_room,core_first ? false : freeing)) return;
+    if(!clothing_release || !MayTakeExtras(core_first ? core_lacking : base_lacking,free_cats,core_first ? core_room : base_room,core_first ? false : freeing)) {
+      // (performance_review_2026-12-20 #6) Nothing else to change: a player's
+      // small extras off for the distance, or back on (not while someone here
+      // lacks part of its base layer: then they would take its memory).
+      const DetailChange d=PickDetail(views,n,clothing_detail_m,now,!base_lacking && !core_first);
+      if(d.index<0) return;
+      Remote& r=remotes[slots[d.index]];
+      const View& v=views[d.index];
+      ++clothing_detail_changes;
+      static unsigned logged=0;
+      if(logged++<100) {
+        char line[400];
+        std::snprintf(line,sizeof(line),"%s clothing: small extras %s %.0f m for the distance (now %.1f m; %s; mod.ini clothing_detail_m = %.0f)",r.tag,d.off ? "off beyond" : "back on within",
+                      d.off ? clothing_detail_m : std::max(0.0f,clothing_detail_m-kDetailHysteresisM),v.distance,ClothingCategoryList(d.off ? v.detail_on : v.detail_off).c_str(),clothing_detail_m);
+        ProbeLog(line);
+      }
+      r.clothing_detail_far=d.off; r.pool_redress=true; r.next_outfit_change=now+kSwapMs; r.next_clothes_check=0;
+      clothing_next_pool=now+kPoolGapMs;
+      return;
+    }
     Change take=PickTake(views,n,ClothingCoopExtras(),now);
     if(take.index<0 && core_first && !freeing) {
       for(unsigned i=0;i<n;++i) {
@@ -9001,6 +9346,23 @@ void ClothingPoolTick(GuestScratch& scratch,uint64_t now) {
       take=PickTake(views,n,0,now,true);
     }
     if(take.index<0) {
+      // (Round 3: nobody left to take from, so the small extras of a player
+      // beyond clothing_detail_m go off here too: it frees memory and only
+      // takes off. Never back on while a base layer is lacking.)
+      if(const DetailChange d=PickDetail(views,n,clothing_detail_m,now,false); d.index>=0) {
+        Remote& o=remotes[slots[d.index]];
+        ++clothing_detail_changes;
+        static unsigned logged=0;
+        if(logged++<100) {
+          char line[400];
+          std::snprintf(line,sizeof(line),"%s clothing: small extras off beyond %.0f m for the distance (now %.1f m; %s; a base layer here lacking)",o.tag,clothing_detail_m,views[d.index].distance,
+                        ClothingCategoryList(views[d.index].detail_on).c_str());
+          ProbeLog(line);
+        }
+        o.clothing_detail_far=true; o.pool_redress=true; o.next_outfit_change=now+kSwapMs; o.next_clothes_check=0;
+        clothing_next_pool=now+(core_first ? kCoreGapMs : kPoolGapMs);
+        return;
+      }
       static uint64_t logged_none=0;
       if(now-logged_none>=60000) {
         logged_none=now;
@@ -9048,6 +9410,15 @@ void ClothingPoolTick(GuestScratch& scratch,uint64_t now) {
   }
   // (A way back that comes up short waits, doubled each time: a far player's into its full outfit, anyone's out of kCore.)
   r.clothing_upgrading=(v.tier==kBase && change.tier==kFull && v.distance>kNearM) || (v.tier==kCore && change.tier==kBase);
+  // (performance_review_2026-12-20 #2) So does a retry for room (none of what
+  // it lacks has a free component): ClothingNoteFit sees whether it put
+  // anything more on (clothing.h RoomGained, NextRoomHold).
+  {
+    const uint64_t retry_cats=core_first ? v.core_lacking : base_lacking ? v.base_lacking : v.lacking;
+    r.clothing_room_retry=v.tier!=kNone && !(v.tier==kFull && change.tier==kBase) && !(v.tier==kBase && change.tier==kFull) && !(v.tier==kCore && change.tier==kBase) &&
+                          retry_cats && !(retry_cats&free_cats);
+    if(r.clothing_room_retry) { r.room_lacking_before=r.clothing_short; r.room_kept_before=r.put_on.empty() ? 0u : r.put_on[0]; }
+  }
   r.clothing_tier=change.tier; r.pool_redress=true; r.next_outfit_change=now+kSwapMs; r.next_clothes_check=0;
   clothing_next_pool=now+(core_first ? kCoreGapMs : kPoolGapMs);
 }
@@ -9061,7 +9432,7 @@ std::string ClothingStatusText() {
   // lists a top / trousers and whose record holds no loaded piece of one;
   // those the plan left one off for memory, those the game left one off, and
   // those in their torso and legs only.
-  unsigned shown=0, bare_torso=0, bare_legs=0, core_short=0, core_refused=0, core_only=0, hidden_now=0;
+  unsigned shown=0, bare_torso=0, bare_legs=0, core_short=0, core_refused=0, core_only=0, hidden_now=0, first_hidden_now=0;
   const uint64_t now=MonoMs();
   for(const Remote& r:remotes) {
     const uint32_t obj=r.player_obj ? ResolveHuman(r.avatar) : 0;
@@ -9071,7 +9442,8 @@ std::string ClothingStatusText() {
     if(r.clothing_short&r.clothing_ess) ++core_short;
     if(r.clothing_refused&r.clothing_ess) ++core_refused;
     if(r.clothing_tier==kCore) ++core_only;
-    if(r.bare_hidden) ++hidden_now;
+    if(r.bare_hidden && !r.first_hidden) ++hidden_now;
+    if(r.first_hidden) ++first_hidden_now;
     if(!r.applied_worn.empty() && r.applied_worn.size()==1u+4u*r.applied_worn[0] && !r.dress_step && !r.pool_redress && !(r.far_m>0 && !r.far_back) &&
        r.dressed_at && now-r.dressed_at>=3000) {
       uint64_t worn=0, on=0;
@@ -9108,6 +9480,15 @@ std::string ClothingStatusText() {
                 clothing_free_mb==kUnknownMb ? "?" : std::to_string(clothing_free_mb).c_str(),low==kUnknownMb ? "?" : std::to_string(LowNowMb(low,LowArenasBytes(clothing_arenas))).c_str(),
                 RoomMb(clothing_free_mb,low,LowArenasBytes(clothing_arenas)),clothing_memory_low ? "; MEMORY LOW, giving back" : "",clothing_refusals,clothing_refusals_window,clothing_add_failed,
                 clothing_dressings_window,clothing_held_back_window,clothing_epoch,clothing_no_place,no_place.c_str(),cats.empty() ? "none added" : cats.c_str());
+  // (performance_review_2026-12-20 #1, #2, #6)
+  {
+    unsigned detail_now=0;
+    for(const Remote& r:remotes) if(r.player_obj && ResolveHuman(r.avatar) && r.clothing_detail) ++detail_now;
+    const size_t at=std::strlen(line);
+    std::snprintf(line+at,sizeof(line)-at,"; first dressings queued %u (on in %.2f s on average, the longest %.2f s; their longest step %.1f ms); retries for room %u put something on, %u nothing (each then held back); small extras off for the distance on %u players (%u changes%s); %u components given back mid-session%s; bare before a first dressing %u updates (counted in 'bare for'); %u hidden now until their first dressing is on",
+                  clothing_first_done,clothing_first_done ? clothing_first_s/clothing_first_done : 0.0,clothing_first_max_s,clothing_first_step_ms,clothing_room_gained,clothing_room_held,
+                  detail_now,clothing_detail_changes,clothing_detail_m>0 ? "" : "; clothing_detail_m = 0",clothing_idle_given,clothing_idle_give_back_ms ? "" : " (clothing_idle_give_back_s = 0)",clothing_bare_undressed,first_hidden_now);
+  }
   // (memory_plan_12 section 1) The item sizes the pick saw, and phase B's guards.
   if(clothing_size_log || clothing_item_sized) {
     const ItemSizeStats& z=item_size;
@@ -27524,12 +27905,16 @@ extern "C" WML_EXPORT int wml_mod_init(const WmlApi* loader, const WmlMod* mod) 
     sync_body=GetPrivateProfileIntA("settings","body",0,(std::string(self->folder)+"\\mod.ini").c_str())!=0;
     body_test=GetPrivateProfileIntA("settings","body_test",0,(std::string(self->folder)+"\\mod.ini").c_str())!=0;
     own_body=GetPrivateProfileIntA("settings","own_body",1,(std::string(self->folder)+"\\mod.ini").c_str())!=0;
+    own_body_async=GetPrivateProfileIntA("settings","own_body_async",1,(std::string(self->folder)+"\\mod.ini").c_str())!=0;   // (performance_review_2026-12-20: "avatar: made")
     clothing_pool=GetPrivateProfileIntA("settings","clothing_pool",1,(std::string(self->folder)+"\\mod.ini").c_str())!=0;   // (3.0)
     clothing_release=GetPrivateProfileIntA("settings","clothing_release",1,(std::string(self->folder)+"\\mod.ini").c_str())!=0;   // (3.0, review_clothing_release)
     clothing_core_first=GetPrivateProfileIntA("settings","clothing_core_first",1,(std::string(self->folder)+"\\mod.ini").c_str())!=0;   // (torso and legs first, clothing_at_the_cap)
     clothing_wear_fallback=GetPrivateProfileIntA("settings","clothing_wear_fallback",1,(std::string(self->folder)+"\\mod.ini").c_str())!=0;
     clothing_cut_ids=GetPrivateProfileIntA("settings","clothing_cut_ids",1,(std::string(self->folder)+"\\mod.ini").c_str())!=0;   // (clothing_at_the_cap, round 2)
     clothing_hide_bare=GetPrivateProfileIntA("settings","clothing_hide_bare",1,(std::string(self->folder)+"\\mod.ini").c_str())!=0;
+    first_dressing_queued=GetPrivateProfileIntA("settings","first_dressing_queued",1,(std::string(self->folder)+"\\mod.ini").c_str())!=0;   // (performance_review_2026-12-20 #1)
+    clothing_idle_give_back_ms=uint64_t(std::clamp<int>(GetPrivateProfileIntA("settings","clothing_idle_give_back_s",120,(std::string(self->folder)+"\\mod.ini").c_str()),0,3600))*1000;   // (#5; 0 = off)
+    clothing_detail_m=float(std::clamp<int>(GetPrivateProfileIntA("settings","clothing_detail_m",40,(std::string(self->folder)+"\\mod.ini").c_str()),0,130));   // (#6; 0 = off)
     clothing_item_sized=GetPrivateProfileIntA("settings","clothing_item_sized",0,(std::string(self->folder)+"\\mod.ini").c_str())!=0;   // (memory_plan_12 section 1, phase B)
     clothing_size_log=std::min<unsigned>(GetPrivateProfileIntA("settings","clothing_size_log",0,(std::string(self->folder)+"\\mod.ini").c_str()),1000);   // (phase A)
     {

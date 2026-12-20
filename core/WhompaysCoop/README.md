@@ -47,6 +47,10 @@ Two players, each with their own Saints Reborn install.
   Knockdowns and hit reactions of people show on both screens.
 - The joiner's game never pauses the world: its pause menu and prompts still
   open, but the game keeps running (the host's world doesn't stop either).
+- Another player appearing doesn't stall the game while their clothes load:
+  their character shows once its shirt and trousers are on. Beyond 40 m their
+  small extras (rings, chains, piercings, facial hair, socks) are left off to
+  save drawing (`clothing_detail_m` in `mod.ini`).
 - If the other player's character looks wrong, press **F8** to write a report to
   the log (send it along).
 - **F9** records 15 seconds of what both players' characters do (climbing,
@@ -72,4 +76,6 @@ Each writes `Mission credit: ...` lines to the log.
 - Host: pause > **CO-OP** > **Host Co-op** (or F6, then **4**). After a few seconds a message on screen (and the F6 overlay while it is open) shows a **join code** (6 letters/digits).
 - Joiner: **Join Co-op** (main menu or pause > **CO-OP**) and type the code instead of an IP.
 - No port forwarding or VPN needed: it goes through Epic Online Services (free; no Epic account needed). The `eos` folder and `eos.ini` must be next to the DLL.
+- Your address stays private: every online connection goes through Epic's relay servers, so the other players never see your internet address (`online_direct = 0` in `mod.ini`, the default). `online_direct = 1` connects directly when it can (a little less delay, but each player sees the other's address).
+- If going online fails with a device ID error, co-op deletes Epic's device ID on this PC, makes a new one and tries once more; if that fails too, play by direct IP (host: F6, then **1**; the others type the host's IP in **Join Co-op**).
 - An IP address in `join_ip.txt` still joins directly like before (1 = host direct).

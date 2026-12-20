@@ -293,17 +293,49 @@ inline Tier PickTier(float distance, Tier was, bool short_of_memory) {
   if (!short_of_memory || distance <= kNearM) return kFull;
   return was == kFull && distance <= kNearM + kHysteresisM ? kFull : kBase;
 }
+// ---- Small extras left off for the distance (performance_review_2026-12-20 #6) ----
+// Each fully dressed character costs about 275-350 draws, and with memory to
+// spare everyone was dressed in full at any distance. Beyond detail_m (mod.ini
+// clothing_detail_m, 40 m; 0 = off) the small extras nobody sees from there go
+// off whatever the memory - rings, wrists, necklaces, medallions, pennants,
+// piercings, facial hair, socks - and come back within detail_m -
+// kDetailHysteresisM, so a player walking at that distance isn't dressed back
+// and forth. The torso, legs, coat, shoes, hair, headwear, eyewear, belts and
+// tattoos always stay. Matched by the category's name in the game's table
+// (0x827ACBD8), not by index.
+constexpr float kDetailHysteresisM = 10.0f;
+inline bool SmallExtra(const char* name) {
+  if (!name) return false;
+  static const char* const prefixes[] = {"finger ", "left wrist", "right wrist", "necklace", "medallion", "pennant", "piercing",
+                                         "hair beard", "hair mustache", "hair sideburns", "hair eyebrows", "socks"};
+  for (const char* p : prefixes) {
+    size_t i = 0;
+    while (p[i] && name[i] == p[i]) ++i;
+    if (!p[i]) return true;
+  }
+  return false;
+}
+// Its small extras off at this distance (was_far: they are off now).
+inline bool DetailFar(float distance, bool was_far, float detail_m) {
+  if (detail_m <= 0) return false;
+  return distance > (was_far ? std::max(0.0f, detail_m - kDetailHysteresisM) : detail_m);
+}
 
 // ---- One outfit ----
 // cats[i]: item i's category (-1: not known here; it goes on and the game
 // shows where it went). The base layer goes first, then the rest, each in
 // list order.
 // Components the outfit asks for per category, with what the tier keeps.
-// (essential: the outfit's torso and legs, Essential; what kCore keeps.)
-inline void Want(const int* cats, unsigned n, Tier tier, uint16_t* want, uint64_t promoted = 0, uint64_t essential = 0) {
+// (essential: the outfit's torso and legs, Essential; what kCore keeps.
+// detail_off: the small extras left off for the distance, DetailFar; never its
+// base layer or torso and legs.)
+inline bool DetailOff(int c, uint64_t detail_off, uint64_t promoted, uint64_t essential) {
+  return (detail_off & Bit(c)) && !BaseFor(c, promoted) && !(essential & Bit(c));
+}
+inline void Want(const int* cats, unsigned n, Tier tier, uint16_t* want, uint64_t promoted = 0, uint64_t essential = 0, uint64_t detail_off = 0) {
   std::fill(want, want + kCategories, uint16_t(0));
   for (unsigned i = 0; i < n; ++i)
-    if (cats[i] >= 0 && cats[i] < kCategories &&
+    if (cats[i] >= 0 && cats[i] < kCategories && !DetailOff(cats[i], detail_off, promoted, essential) &&
         (tier == kFull || (tier == kBase && BaseFor(cats[i], promoted)) || (tier == kCore && (essential & Bit(cats[i]))))) ++want[cats[i]];
 }
 // What one category can give this outfit: every free component (none is kept
@@ -397,10 +429,12 @@ struct Fit {
   uint64_t distant = 0, lacking = 0;   // category bits left off for the distance / for memory
   int grown = kStages;            // the stages its plan grew in full (GrowRings)
   uint64_t essential = 0;         // the outfit's torso and legs (Essential; the caller's)
+  uint64_t detail = 0;            // category bits of the small extras left off for the distance (DetailFar; not in distant)
+  unsigned left_detail = 0;
 };
 // usable[c] is used up as items go on. essential: what kCore keeps (the rest
-// is left off as for the distance).
-inline Fit FitOutfit(const int* cats, unsigned n, Tier tier, int* usable, uint64_t promoted = 0, uint64_t essential = 0) {
+// is left off as for the distance). detail_off: as Want's.
+inline Fit FitOutfit(const int* cats, unsigned n, Tier tier, int* usable, uint64_t promoted = 0, uint64_t essential = 0, uint64_t detail_off = 0) {
   Fit f;
   f.keep.assign(n, 0);
   for (int pass = 0; pass < 2; ++pass)
@@ -411,6 +445,7 @@ inline Fit FitOutfit(const int* cats, unsigned n, Tier tier, int* usable, uint64
       if (tier == kNone) { ++f.left_far; f.distant |= Bit(c); continue; }
       if (c < 0 || c >= kCategories) { f.keep[i] = 1; ++f.kept; ++f.unknown; continue; }
       if ((tier == kBase && !base) || (tier == kCore && !(essential & Bit(c)))) { ++f.left_far; f.distant |= Bit(c); continue; }
+      if (DetailOff(c, detail_off, promoted, essential)) { ++f.left_detail; f.detail |= Bit(c); continue; }
       if (usable[c] <= 0) { ++f.left_short; f.lacking |= Bit(c); continue; }
       --usable[c];
       f.keep[i] = 1; ++f.kept; f.on |= Bit(c);
@@ -562,6 +597,10 @@ struct View {
   uint64_t base_lacking = 0;      // lacking in its base layer (its promoted categories too): fair sharing (PickTake)
   uint64_t core_lacking = 0;      // lacking of its torso and legs (Essential)
   bool core_take = false;         // what it wears besides its torso and legs is on co-op memory that, given back, holds a top or trousers someone lacks
+  uint64_t room_after = 0;        // no retry for room (no free component in what it lacks) before this (NextRoomHold)
+  bool detail_far = false;        // dressed with its small extras off for the distance (DetailFar)
+  uint64_t detail_on = 0;         // its small extras on now (category bits)
+  uint64_t detail_off = 0;        // its small extras left off for the distance (Fit::detail)
 };
 struct Change { int index = -1; Tier tier = kFull; };
 // (review_overnight M4) A change the pool begins (a tier swap, a retry, a
@@ -579,6 +618,24 @@ inline bool TakeFirst(const View& x, bool best_on, float best_d) { return best_d
 inline uint64_t NextUpgradeHold(uint64_t hold, bool came_up_short) {
   return came_up_short ? std::min(kUpgradeHoldMaxMs, hold ? hold * 2 : kUpgradeHoldMs) : 0;
 }
+// (performance_review_2026-12-20 #2) A retry for room: a player that lacks
+// something none of whose categories has a free component is dressed again
+// when a spare, an arena's tail or a new arena may hold it (PickChange's room).
+// That room is not what the plan asks for: its base layer grows in category
+// order (the hair before the hat its hair needs), and the rest only with
+// headroom for one more base layer (RestFits). At a full 512 MB server one
+// player was dressed again for its headwear 13 times in 130 s, each a 35-42 ms
+// update, the hat left off each time: the plan's own component, unused, went
+// back 5 s later and moved the memory epoch, which re-armed the retry. So a
+// retry for room after which nothing it lacked went on (RoomGained) holds that
+// player's next one back kUpgradeHoldMs, doubled each time up to
+// kUpgradeHoldMaxMs (as a far player's way back into its full outfit), and a
+// later memory change (its epoch) is still needed; one that put something on
+// clears the hold. A free component in what it lacks is never held back.
+inline bool RoomGained(uint64_t lacking_before, unsigned kept_before, const Fit& f) {
+  return (lacking_before & f.on) != 0 || f.kept > kept_before;
+}
+inline uint64_t NextRoomHold(uint64_t hold, bool gained) { return NextUpgradeHold(hold, !gained); }
 // free_cats: the categories with a free component.
 // room: a new arena may be made (ArenaAllowed).
 // 1. While memory is short, a far player (PickTier: beyond kNearM +
@@ -622,7 +679,7 @@ inline Change PickChange(const View* v, unsigned n, bool short_of_memory, uint64
     for (unsigned i = 0; i < n; ++i) {
       const View& x = v[i];
       if (!x.dressed) continue;
-      const bool retry = x.changed && x.core_lacking && ((x.core_lacking & free_cats) != 0 || room);
+      const bool retry = x.changed && x.core_lacking && ((x.core_lacking & free_cats) != 0 || (room && now >= x.room_after));
       if (retry && (best.index < 0 || x.distance < near_d)) { best = {int(i), x.tier == kNone ? kCore : x.tier}; near_d = x.distance; }
     }
     return best;
@@ -636,7 +693,7 @@ inline Change PickChange(const View* v, unsigned n, bool short_of_memory, uint64
     for (unsigned i = 0; i < n; ++i) {
       const View& x = v[i];
       if (!x.dressed || now < x.next_change) continue;
-      const bool retry = x.changed && x.base_lacking && ((x.base_lacking & free_cats) != 0 || room);
+      const bool retry = x.changed && x.base_lacking && ((x.base_lacking & free_cats) != 0 || (room && now >= x.room_after));
       if ((retry || x.tier == kNone || core_back(x)) && (best.index < 0 || x.distance < near_d)) {
         best = {int(i), x.tier == kNone || core_back(x) ? kBase : x.tier}; near_d = x.distance;
       }
@@ -658,7 +715,7 @@ inline Change PickChange(const View* v, unsigned n, bool short_of_memory, uint64
     const View& x = v[i];
     if (!x.dressed || now < x.next_change) continue;
     if (x.tier == kCore) {   // (into its base layer first, or a retry in kCore; the full outfit comes from there)
-      const bool retry = x.changed && x.lacking && ((x.lacking & free_cats) != 0 || room);
+      const bool retry = x.changed && x.lacking && ((x.lacking & free_cats) != 0 || (room && now >= x.room_after));
       if ((core_back(x) || retry) && (best.index < 0 || x.distance < near_d)) { best = {int(i), core_back(x) ? kBase : kCore}; near_d = x.distance; }
       continue;
     }
@@ -667,11 +724,36 @@ inline Change PickChange(const View* v, unsigned n, bool short_of_memory, uint64
     const bool upgrade = x.tier == kBase && want == kFull && x.distant &&
                          (x.distance <= kNearM ? (x.distant & free_cats) != 0 || room
                                                : x.changed && now >= x.upgrade_after && (all_free || (!short_of_memory && room)));
-    const bool retry = x.changed && x.lacking && ((x.lacking & free_cats) != 0 || room);
+    const bool retry = x.changed && x.lacking && ((x.lacking & free_cats) != 0 || (room && now >= x.room_after));
     const bool unshed = x.tier == kNone;   // (memory is back: PickChange isn't asked while it is low)
     // (A retry of a far player in the base layer stays in it unless the upgrade may be made.)
     const Tier to = x.tier == kBase && !upgrade && x.distance > kNearM ? kBase : want;
     if ((upgrade || retry || unshed) && (best.index < 0 || x.distance < near_d)) { best = {int(i), to}; near_d = x.distance; }
+  }
+  return best;
+}
+// The player whose small extras go off or come back for the distance
+// (DetailFar), asked when PickChange found nothing: one going off first (the
+// farthest; it frees memory and only takes off), then one coming back (the
+// nearest), only with adding (nobody here lacks part of its base layer).
+// Its 10 s and the pool's gaps hold as for any change. A player with nothing
+// to change (none of its small extras on, or none left off) isn't dressed
+// again: the caller only flips its state.
+struct DetailChange { int index = -1; bool off = false; };   // (off: its small extras go off)
+inline DetailChange PickDetail(const View* v, unsigned n, float detail_m, uint64_t now, bool adding) {
+  DetailChange best;
+  float best_d = 0;
+  if (detail_m <= 0) return best;
+  for (unsigned i = 0; i < n; ++i) {
+    const View& x = v[i];
+    if (!x.dressed || now < x.next_change || x.tier == kNone || x.detail_far || !x.detail_on || !DetailFar(x.distance, false, detail_m)) continue;
+    if (best.index < 0 || x.distance > best_d) { best = {int(i), true}; best_d = x.distance; }
+  }
+  if (best.index >= 0 || !adding) return best;
+  for (unsigned i = 0; i < n; ++i) {
+    const View& x = v[i];
+    if (!x.dressed || now < x.next_change || x.tier == kNone || !x.detail_far || !x.detail_off || DetailFar(x.distance, true, detail_m)) continue;
+    if (best.index < 0 || x.distance < best_d) { best = {int(i), false}; best_d = x.distance; }
   }
   return best;
 }
@@ -940,6 +1022,28 @@ inline bool HideBare(uint64_t essential, uint64_t lacking) { return (essential &
 inline bool ShowAgain(uint64_t essential, uint64_t refused, uint64_t loaded, uint64_t hidden_ms) {
   if (hidden_ms >= kBareHideMs || (essential & refused)) return true;
   return !BareTorso(essential, loaded) && !BareLegs(essential, loaded);
+}
+// (performance_review_2026-12-20 #1) A first dressing goes like any other now:
+// queued over several updates (take off, wear, WearSettled), not waiting in one
+// update for every item to load (8248CFC8: 92-99 ms typical, up to 461 ms,
+// each time another player appeared). Its character is hidden from the start
+// and shown once its torso and legs are loaded, at most kFirstHideMs after the
+// game's queue ran the wear (since_wear_ms), or at once when the game refuses
+// one (ShowAgain's rules). One that had to leave them off for memory goes the
+// HideBare way instead (20 s at most).
+constexpr uint64_t kFirstHideMs = 5000;
+inline bool ShowFirst(uint64_t essential, uint64_t refused, uint64_t loaded, uint64_t since_wear_ms) {
+  return since_wear_ms >= kFirstHideMs || ShowAgain(essential, refused, loaded, 0);
+}
+// (The merged test of 2026-12-20: with the first dressings one at a time, a
+// character waited up to 3.2 s for its turn, shown bare and without hair with
+// its name tag over it.) So a new character is hidden from the moment it is
+// made, through the wait for its turn and its first dressing, until ShowFirst
+// says its top and trousers are on, and never longer than kBareHideMs from
+// being made, whatever the queue (under_way: its first dressing not on yet).
+inline bool ShowFirstNow(bool under_way, uint64_t essential, uint64_t refused, uint64_t loaded, uint64_t since_wear_ms, uint64_t since_made_ms) {
+  if (since_made_ms >= kBareHideMs) return true;
+  return !under_way && ShowFirst(essential, refused, loaded, since_wear_ms);
 }
 
 // ---- The body block (own_body, memory_fair_notes 2) ----
