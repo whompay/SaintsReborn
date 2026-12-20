@@ -473,10 +473,11 @@ public:
         sr::AddMouseWheel(e.scroll_y());
         sr::world_studio::AddMouseWheel(float(e.scroll_y()) / float(rex::ui::MouseEvent::kScrollPerDetent));
     }
-    // The cursor is hidden while the game has focus (the mouse moves the camera).
+    // The cursor is hidden while the game has focus (the mouse moves the camera),
+    // unless it was let go in windowed mode (kbm.cpp).
     void OnGotFocus(rex::ui::UISetupEvent& e) override {
         (void)e;
-        if (window_ && !sr::world_studio::EditorHostEnabled())
+        if (window_ && !sr::world_studio::EditorHostEnabled() && !sr::CursorReleased())
             window_->SetCursorVisibility(rex::ui::Window::CursorVisibility::kHidden);
     }
     void OnLostFocus(rex::ui::UISetupEvent& e) override {
@@ -584,6 +585,14 @@ public:
         const bool studio_host = sr::world_studio::EditorHostEnabled();
         window_->SetCursorVisibility(studio_host ? rex::ui::Window::CursorVisibility::kVisible
                                                  : rex::ui::Window::CursorVisibility::kHidden);
+        // Windowed mode: the cursor shows while kbm.cpp has let it go.
+        sr::SetCursorReleaseListener([this](bool released) {
+            app_context().CallInUIThread([this, released]() {
+                if (window_)
+                    window_->SetCursorVisibility(released ? rex::ui::Window::CursorVisibility::kVisible
+                                                          : rex::ui::Window::CursorVisibility::kHidden);
+            });
+        });
         // Start fullscreen unless a file named "start_windowed" exists next to the exe.
         {
             FILE* sw = std::fopen("start_windowed", "rb");
