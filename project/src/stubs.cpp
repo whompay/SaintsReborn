@@ -972,7 +972,7 @@ PPC_FUNC_IMPL(__imp__ExCreateThread) {
 // each time; after 200 re-creations, reuse existing thread handles instead of
 // creating more threads, which otherwise ends in STATUS_NO_MEMORY.
 extern "C" void __imp__sub_8260CC50(PPCContext& ctx, uint8_t* base);
-PPC_FUNC(sub_8260CC50) {
+static void CreateXAudioEngine(PPCContext& ctx, uint8_t* base) {
     static bool first_call_done = false;
     if (!first_call_done) {
         first_call_done = true;
@@ -990,6 +990,143 @@ PPC_FUNC(sub_8260CC50) {
     if (reuse) {
         g_skip_thread_creation.store(false);
     }
+}
+
+// XAudio effect table, as the library reads it: {u8 count; u32 entries}, and
+// 12-byte entries {u8 id; u32 get_size; u32 create}. The engine's effect types
+// come only from the table of the init that creates it (r4 + 4; null means the
+// library default at 0x82087360, effects 0-3). XAudioInitialize (sub_82604B00)
+// ignores the table when an engine already exists, and sub_82604C10, which
+// would release the first engine, is stubbed (above). Only the game's own call
+// (sub_821063B0) passes the table with effect 4, the "Exterior" filter
+// (0x8203B568: effects 0-3 plus 4), and the engine exists before it. So all 128
+// filter voices (sub_82105FE8, effect 4) fail and the filter never plays.
+// When the creating table has no effect 4, give the engine a copy of it with
+// the game's effect-4 entry appended: the other effects resolve as before.
+// Only with two or more voice categories, as the filter voices are category 1.
+namespace {
+constexpr uint32_t kXAudioDefaultEffectTable = 0x82087360u;
+constexpr uint32_t kXAudioEngine = 0x837102B4u;
+constexpr uint32_t kGameExteriorEntry = 0x8203B598u;  // {4, 0x821071F8, 0x82107208}
+constexpr uint8_t kExteriorEffectId = 4;
+
+// The table's ids, e.g. " 0 1 2 3", and whether `id` is among them.
+bool XAudioTableHas(uint8_t* base, uint32_t table, uint8_t id, std::string* ids) {
+    bool found = false;
+    const uint8_t count = *GuestPtr(base, table);
+    const uint32_t entries = GRd32(base, table + 4);
+    for (uint32_t i = 0; i < count && entries; ++i) {
+        const uint8_t e = *GuestPtr(base, entries + i * 12);
+        if (e == id) found = true;
+        if (ids) *ids += " " + std::to_string(e);
+    }
+    return found;
+}
+
+// A copy of `table` with the game's effect-4 entry appended (guest heap).
+uint32_t XAudioTableWithExterior(uint8_t* base, uint32_t table) {
+    const uint8_t count = *GuestPtr(base, table);
+    const uint32_t entries = GRd32(base, table + 4);
+    if (count == 0xFF) return 0;
+    const uint32_t size = 8 + (uint32_t(count) + 1) * 12;
+    const uint32_t t = REX_KERNEL_STATE()->memory()->SystemHeapAlloc(size);
+    if (!t) return 0;
+    uint8_t* p = GuestPtr(base, t);
+    std::memset(p, 0, size);
+    p[0] = uint8_t(count + 1);
+    *reinterpret_cast<uint32_t*>(p + 4) = __builtin_bswap32(t + 8);
+    if (count && entries) std::memcpy(p + 8, GuestPtr(base, entries), size_t(count) * 12);
+    std::memcpy(p + 8 + size_t(count) * 12, GuestPtr(base, kGameExteriorEntry), 12);
+    return t;
+}
+
+// Guest return addresses above the current frame (back chain; LR at -8).
+std::string GuestCallers(uint8_t* base, uint32_t sp) {
+    std::string out;
+    for (int i = 0; i < 5; ++i) {
+        if (sp < 0x10000u || sp >= 0x80000000u) break;
+        const uint32_t back = GRd32(base, sp);
+        if (back <= sp || back >= 0x80000000u) break;
+        char b[16];
+        std::snprintf(b, sizeof(b), " %08X", GRd32(base, back - 8));
+        out += b;
+        sp = back;
+    }
+    return out;
+}
+}  // namespace
+
+PPC_FUNC(sub_8260CC50) {
+    const uint32_t init = ctx.r4.u32;
+    const uint8_t categories = init ? *GuestPtr(base, init + 1) : 0;
+    const uint32_t given = init ? GRd32(base, init + 4) : 0;
+    const uint32_t table = given ? given : kXAudioDefaultEffectTable;
+    std::string ids;
+    const bool has_exterior = XAudioTableHas(base, table, kExteriorEffectId, &ids);
+    uint32_t* table_field = nullptr;
+    uint32_t saved_field = 0;
+    uint32_t merged = 0;
+    if (init && !has_exterior && categories >= 2) {
+        static uint32_t cached_from = 0, cached = 0;  // engine creation is serialised
+        if (cached_from != table || !cached) {
+            cached = XAudioTableWithExterior(base, table);
+            cached_from = table;
+        }
+        merged = cached;
+        if (merged) {
+            table_field = reinterpret_cast<uint32_t*>(GuestPtr(base, init + 4));
+            saved_field = *table_field;
+            *table_field = __builtin_bswap32(merged);
+        }
+    }
+    const std::string callers = GuestCallers(base, ctx.r1.u32);
+    char raw[40] = "";
+    if (init) {
+        const uint8_t* b = GuestPtr(base, init);
+        std::snprintf(raw, sizeof(raw), "%02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X", b[0], b[1],
+                      b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11]);
+    }
+    CreateXAudioEngine(ctx, base);
+    if (table_field) *table_field = saved_field;
+    static int logged = 0;
+    if (logged < 4) {
+        ++logged;
+        REXLOG_INFO("Audio: XAudio engine created ({} voice categories, effect table {:08X}, ids{}{}): {:08X} | "
+                    "init {:08X} [{}] | callers{}",
+                    categories, table, ids, merged ? ", game effects added" : "", ctx.r3.u32, init, raw, callers);
+    }
+}
+
+// XAudio create voice (init r3, r4, out r5). Logs the first failures: the
+// HRESULT, the voice's channels, category and first effect id, and the effect
+// ids and voice categories the engine has.
+extern "C" void __imp__sub_8260F990(PPCContext& ctx, uint8_t* base);
+PPC_FUNC(sub_8260F990) {
+    const uint32_t init = ctx.r3.u32;
+    const uint32_t lr = uint32_t(ctx.lr);
+    __imp__sub_8260F990(ctx, base);
+    if (ctx.r3.s32 >= 0 || !init) return;
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1) >= 4) return;
+    uint32_t effect = 0xFFFFFFFFu;
+    const uint32_t chain = GRd32(base, init + 12);
+    if (chain && *GuestPtr(base, chain)) {
+        const uint32_t first = GRd32(base, GRd32(base, chain + 4));
+        if (first) effect = *GuestPtr(base, first);
+    }
+    uint32_t engine_effects = 0, engine_categories = 0;
+    const uint32_t engine = GRd32(base, kXAudioEngine);
+    if (engine) {
+        engine_categories = *GuestPtr(base, engine + 128);
+        // engine+60 points at the registry's count (registry + 8): 1 + highest id.
+        const uint32_t reg = GRd32(base, engine + 60);
+        if (reg) engine_effects = GRd32(base, reg);
+    }
+    REXLOG_INFO("Audio: voice creation failed {:08X} ({} ch, category {}, effect {}; engine {:08X} has effect ids "
+                "below {}, {} categories) | callers {:08X}{}",
+                ctx.r3.u32, *GuestPtr(base, init + 1), *GuestPtr(base, init + 10),
+                effect == 0xFFFFFFFFu ? -1 : int(effect), engine, engine_effects, engine_categories, lr,
+                GuestCallers(base, ctx.r1.u32));
 }
 
 // Route the NtAllocateVirtualMemory import thunk directly to the kernel export.
@@ -1121,6 +1258,22 @@ PPC_FUNC(sub_82106580) {
     __imp__sub_82106580(ctx, base);
 }
 
+// Sound filter update (slot r3): sets the filter amount and enables the effect on
+// the slot's submix voice (slot+8). A slot whose voice failed to be created (see
+// SrSkipNullVoiceDispatch) has none, and the original calls through its null
+// vtable: "Call to invalid or unregistered function at 0x00000000" (return
+// addresses 0x82604624, 0x82106864) 20-75 times a second. Skip it: the call did
+// nothing anyway, and the effect's flag stays clear, so releasing the slot
+// doesn't dispatch either.
+extern "C" void __imp__sub_821067D0(PPCContext& ctx, uint8_t* base);
+PPC_FUNC(sub_821067D0) {
+    const uint32_t slot = ctx.r3.u32;
+    if (slot != 0 && GRd32(base, slot + 8) == 0) {
+        return;
+    }
+    __imp__sub_821067D0(ctx, base);
+}
+
 // Huffman/inflate decoder (state r3). With null decode tables it makes no
 // progress and spins forever; bail out with 0 when the state or its tables are
 // clearly not valid pointers.
@@ -1147,7 +1300,13 @@ PPC_FUNC(sub_82656CA8) {
 // sub_82105FE8 @ 0x821061BC: per-voice virtual call. Slots whose voice failed
 // to be created are null; skip the dispatch (jumps to 0x821061D8) for those.
 bool SrSkipNullVoiceDispatch(PPCRegister& r28) {
-    return r28.u32 == 0;
+    if (r28.u32 != 0) return false;
+    // How many of the 128 filter voices failed (once at boot): their sounds play
+    // without the game's filter. Logged so a report can say why.
+    static int failed = 0;
+    ++failed;
+    if (failed == 1 || failed % 16 == 0) REXLOG_INFO("Audio: {} filter voice(s) could not be created; their sounds play unfiltered", failed);
+    return true;
 }
 
 // sub_8265F4F0 @ 0x8265F50C / 0x8265F554 / 0x8265F660: byte loads that bound
