@@ -344,30 +344,31 @@ void LimitFrameRate(double fps) {
     static HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr,
                                                  CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                                  TIMER_ALL_ACCESS);
+    // Sleep the whole wait, no spinning at the end (issue #62): the schedule
+    // runs from `next`, not from the wake-up, so a late wake-up only shortens
+    // the next wait and the average rate stays on the cap.
     auto remaining = next - now;
-    // Sleep most of the way, then spin for the last half millisecond.
-    auto sleep_for = remaining - microseconds(500);
-    if (sleep_for > microseconds(0)) {
-      bool slept = false;
-      if (timer) {
-        LARGE_INTEGER due;
-        due.QuadPart = -int64_t(duration_cast<nanoseconds>(sleep_for).count() / 100);
-        if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
-          slept = WaitForSingleObject(timer, INFINITE) == WAIT_OBJECT_0;
-        }
+    bool slept = false;
+    if (timer) {
+      LARGE_INTEGER due;
+      due.QuadPart = -int64_t(duration_cast<nanoseconds>(remaining).count() / 100);
+      if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+        slept = WaitForSingleObject(timer, INFINITE) == WAIT_OBJECT_0;
       }
-      // Older Windows versions may reject the high-resolution timer flag.
-      // Do not turn the entire remaining frame budget into a busy wait.
-      if (!slept) {
-        std::this_thread::sleep_until(next - microseconds(500));
-      }
+    }
+    // Older Windows versions may reject the high-resolution timer flag.
+    if (!slept) {
+      std::this_thread::sleep_until(next);
+    }
+    static bool logged = false;
+    if (!logged) {
+      logged = true;
+      REXLOG_INFO("Frame cap: {:.0f} fps, waiting by sleeping (high-resolution timer {})", fps,
+                  timer ? "yes" : "no");
     }
 #else
-    std::this_thread::sleep_until(next - microseconds(500));
+    std::this_thread::sleep_until(next);
 #endif
-    while (steady_clock::now() < next) {
-      std::this_thread::yield();
-    }
   }
   next += interval;
   // Don't bank time from slow frames: never let the schedule fall behind now.

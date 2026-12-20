@@ -23,6 +23,7 @@
 #include <rex/ui/imgui_drawer.h>
 #include <rex/ui/immediate_drawer.h>
 #include <rex/ui/presenter.h>
+#include <rex/ui/ui_drawer.h>
 #include <rex/ui/window.h>
 
 namespace sr {
@@ -508,16 +509,53 @@ class BeamDialog : public rex::ui::ImGuiDialog {
   std::vector<float> beams_;
 };
 
+// Draws the overlay into the frames the window presents anyway: one for each
+// game frame, and the repaints Windows asks for. The ImGui drawer is not given
+// the presenter, because with it it asks for another paint after every paint:
+// while any overlay was up (the F1 counter, the F10 notice, chat, mod text),
+// the window was presented again at the monitor's refresh rate between game
+// frames, above the frame cap, with the GPU busy (issue #62).
+class OverlayPaint : public rex::ui::UIDrawer {
+ public:
+  explicit OverlayPaint(rex::ui::ImGuiDrawer* imgui) : imgui_(imgui) {}
+  void Draw(rex::ui::UIDrawContext& context) override { imgui_->Draw(context); }
+
+ private:
+  rex::ui::ImGuiDrawer* imgui_;
+};
+
+constexpr size_t kOverlayZOrder = 64;  // above the game, below anything else
+
 }  // namespace
 
 struct FpsOverlay::Impl {
+  rex::ui::Presenter* presenter = nullptr;
   std::unique_ptr<rex::ui::ImmediateDrawer> immediate_drawer;
   std::unique_ptr<rex::ui::ImGuiDrawer> imgui_drawer;
+  std::unique_ptr<OverlayPaint> paint;
+  bool painting = false;
   std::unique_ptr<FpsDialog> dialog;
   std::unique_ptr<NoticeDialog> notice;
   std::unique_ptr<ModTextDialog> mod_text;
   std::unique_ptr<GizmoDialog> gizmo;
   std::unique_ptr<BeamDialog> beams;
+
+  // Drawn with the frames while any overlay is up. UI thread only.
+  void SyncPaint() {
+    const bool needed = imgui_drawer && imgui_drawer->HasDialogs();
+    if (needed == painting) return;
+    painting = needed;
+    if (needed) {
+      presenter->AddUIDrawerFromUIThread(paint.get(), kOverlayZOrder);
+    } else {
+      presenter->RemoveUIDrawerFromUIThread(paint.get());
+    }
+    static bool logged = false;
+    if (needed && !logged) {
+      logged = true;
+      REXLOG_INFO("Overlay: drawn with the game's frames (no presents of its own)");
+    }
+  }
 };
 
 FpsOverlay::FpsOverlay() = default;
@@ -530,9 +568,11 @@ bool FpsOverlay::Initialize(rex::ui::Window* window, rex::ui::GraphicsProvider* 
   impl->immediate_drawer = provider->CreateImmediateDrawer();
   if (!impl->immediate_drawer) return false;
   impl->immediate_drawer->SetPresenter(presenter);
-  // Above the game, below anything else.
-  impl->imgui_drawer = std::make_unique<rex::ui::ImGuiDrawer>(window, 64, SetupFont);
-  impl->imgui_drawer->SetPresenterAndImmediateDrawer(presenter, impl->immediate_drawer.get());
+  impl->presenter = presenter;
+  impl->imgui_drawer = std::make_unique<rex::ui::ImGuiDrawer>(window, kOverlayZOrder, SetupFont);
+  // No presenter here: OverlayPaint draws it (see there).
+  impl->imgui_drawer->SetPresenterAndImmediateDrawer(nullptr, impl->immediate_drawer.get());
+  impl->paint = std::make_unique<OverlayPaint>(impl->imgui_drawer.get());
   impl_ = std::move(impl);
   return true;
 }
@@ -546,6 +586,7 @@ void FpsOverlay::Toggle() {
   } else {
     impl_->dialog = std::make_unique<FpsDialog>(impl_->imgui_drawer.get());
   }
+  impl_->SyncPaint();
 }
 
 void FpsOverlay::ShowNotice(int cap) {
@@ -554,6 +595,7 @@ void FpsOverlay::ShowNotice(int cap) {
     impl_->notice = std::make_unique<NoticeDialog>(impl_->imgui_drawer.get());
   }
   impl_->notice->Show(cap);
+  impl_->SyncPaint();
 }
 
 // Created on demand on the UI thread: a dialog made at start-up, before the
@@ -567,6 +609,7 @@ void FpsOverlay::SetModTextVisible(bool visible) {
   } else if (!visible) {
     impl_->mod_text.reset();
   }
+  impl_->SyncPaint();
 }
 
 void FpsOverlay::SetStudioGizmoVisible(bool visible) {
@@ -576,6 +619,7 @@ void FpsOverlay::SetStudioGizmoVisible(bool visible) {
   } else if (!visible) {
     impl_->gizmo.reset();
   }
+  impl_->SyncPaint();
 }
 
 void FpsOverlay::SetBeamsVisible(bool visible) {
@@ -585,6 +629,7 @@ void FpsOverlay::SetBeamsVisible(bool visible) {
   } else if (!visible) {
     impl_->beams.reset();
   }
+  impl_->SyncPaint();
 }
 
 void FpsOverlay::Shutdown() {
@@ -594,6 +639,7 @@ void FpsOverlay::Shutdown() {
   impl_->mod_text.reset();
   impl_->notice.reset();
   impl_->dialog.reset();
+  impl_->SyncPaint();
   impl_->imgui_drawer.reset();
   if (impl_->immediate_drawer) impl_->immediate_drawer->SetPresenter(nullptr);
   impl_->immediate_drawer.reset();
