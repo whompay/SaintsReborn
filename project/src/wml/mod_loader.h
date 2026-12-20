@@ -20,6 +20,11 @@ namespace wml {
 void Initialize(const std::filesystem::path& exe_dir, const std::filesystem::path& game_dir,
                 rex::filesystem::VirtualFileSystem* vfs, const std::string& game_mount_path);
 
+// The file the game reads instead of its own for a path relative to the game
+// folder (e.g. "packfiles/pegfiles.vpp_xbox2"): from a mod's files folder or
+// the packfiles changed by patch scripts. Empty when no mod changes it.
+std::filesystem::path ModdedGameFile(const std::string& relative);
+
 // Loads code (DLL) and script (Lua) mods and runs their initialisation.
 // Call after the XEX has been loaded, before the game starts running.
 void Start(uint8_t* guest_base);
