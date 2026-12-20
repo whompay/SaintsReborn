@@ -5,7 +5,8 @@
 // jump table and moves the cursor with the generic list code): rows are added
 // after Quit Game - "Host Co-op" and "Join Co-op", or "End Co-op" / "Leave
 // Co-op" during a session. Rows past 3 are ignored by the game's A handler, so
-// ours are acted on here.
+// ours are acted on here. In an online (Epic) build Host Co-op goes online
+// (join code) and "Host Co-op (LAN)" hosts by IP for this network only.
 //
 // Main menu (built by sub_822852B0, 7 rows; its update sub_822861F0 keeps the
 // cursor at menu object +8 and dispatches A on it): "Join Co-op" is added as
@@ -55,12 +56,13 @@ constexpr uint32_t kMainMenuDone = 0x822861B8u;      // return address of sub_82
 constexpr uint32_t kPlayer = 0x8309ABECu;
 constexpr uint32_t kActiveScreen = 0x839E0DF8u;
 
-enum Action { kHost, kJoin, kStop, kName, kZombies };
+enum Action { kHost, kJoin, kStop, kName, kZombies, kHostLan };
 // 0-3: rows of the pause menu's CO-OP tab (mixed case like the game's own
-// rows), 4: the tab's name, 5: the main menu row (upper case like its rows).
-const char* const kLabels[] = {"Host Co-op", "Join Co-op", "End Co-op", "Leave Co-op", "CO-OP", "JOIN CO-OP", "Photo Mode"};
-constexpr int kLabelCount = 7;
-constexpr int kTabLabel = 4, kMainLabel = 5, kPhotoLabel = 6;
+// rows), 4: the tab's name, 5: the main menu row (upper case like its rows),
+// 7: the CO-OP tab's direct host in an online build (Host Co-op is online there).
+const char* const kLabels[] = {"Host Co-op", "Join Co-op", "End Co-op", "Leave Co-op", "CO-OP", "JOIN CO-OP", "Photo Mode", "Host Co-op (LAN)"};
+constexpr int kLabelCount = 8;
+constexpr int kTabLabel = 4, kMainLabel = 5, kPhotoLabel = 6, kLanLabel = 7;
 // Story pause menu > OPTIONS: "Photo Mode" after Quit Game (photo_mode.cpp). Its list row, -1 = none.
 int g_photo_row = -1;
 
@@ -148,7 +150,7 @@ enum class DialogFor { kNone, kPause, kMainMenu, kName, kFriend } g_dialog_for =
 // (hosting online right away with the pause menu up crashed): the pause
 // menu is closed with a short Start press (sent by kbm.cpp), then the action
 // runs when no menu is open (or after 4 s regardless).
-int g_resume_action = 0;  // 1 host, 2 join, 3 photo mode (it starts itself once the menu is gone)
+int g_resume_action = 0;  // 1 host, 2 join, 3 photo mode (it starts itself once the menu is gone), 4 host LAN
 std::string g_resume_code;
 std::chrono::steady_clock::time_point g_resume_since{};
 bool g_resume_clock = false;
@@ -197,6 +199,13 @@ int CoopState() {
 }
 void CoopHost() {
   if (auto f = CoopFunction<void (*)()>("WhompaysCoopHost")) f();
+}
+// Host Co-op (LAN): in an online (Epic) build, where Host Co-op goes online,
+// a direct host that only this network can join (a co-op without the export:
+// no row).
+bool CoopHasLan() { return (CoopState() & 8) && CoopFunction<void (*)()>("WhompaysCoopHostLan"); }
+void CoopHostLan() {
+  if (auto f = CoopFunction<void (*)()>("WhompaysCoopHostLan")) f();
 }
 void CoopStop() {
   if (auto f = CoopFunction<void (*)()>("WhompaysCoopStop")) f();
@@ -718,6 +727,7 @@ void BuildCoopTab(PPCContext& ctx, uint8_t* base) {
   const int s = CoopState();
   g_pause_actions.clear();
   if (s & 3) g_pause_actions = {kStop};
+  else if (CoopHasLan()) g_pause_actions = {kHost, kHostLan, kJoin};
   else g_pause_actions = {kHost, kJoin};
   // Player name row (only while no session: the name is sent when joining).
   if (!(s & 3)) g_pause_actions.push_back(kName);
@@ -733,7 +743,7 @@ void BuildCoopTab(PPCContext& ctx, uint8_t* base) {
       AddRow(ctx, base, g_name_text);
       continue;
     }
-    AddRow(ctx, base, g_text[a == kHost ? 0 : a == kJoin ? 1 : (s & 1) ? 2 : 3]);
+    AddRow(ctx, base, g_text[a == kHost ? 0 : a == kHostLan ? kLanLabel : a == kJoin ? 1 : (s & 1) ? 2 : 3]);
   }
   // During a session: the join code / IP (and whether the other player is
   // in) as a greyed row under End Co-op.
@@ -788,7 +798,7 @@ void UpdateCoopTab(PPCContext& ctx, uint8_t* base) {
         if (row >= 0 && row < int(g_pause_actions.size()) &&
             Host(base, menu + 64 + uint32_t(g_pause_first + row))[0]) {
           const Action a = g_pause_actions[size_t(row)];
-          REXLOG_INFO("Co-op menu: {}", a == kHost ? "host" : a == kJoin ? "join" : a == kName ? "name" : a == kZombies ? "zombies" : "end");
+          REXLOG_INFO("Co-op menu: {}", a == kHost ? "host" : a == kHostLan ? "host LAN" : a == kJoin ? "join" : a == kName ? "name" : a == kZombies ? "zombies" : "end");
           {
             rex::CallFrame frame(ctx);
             frame.ctx.r3.u64 = R32(base, 0x827B05B8u);  // the menu's select sound
@@ -797,6 +807,7 @@ void UpdateCoopTab(PPCContext& ctx, uint8_t* base) {
             __imp__sub_82287FC0(frame.ctx, base);
           }
           if (a == kHost) StartAfterResume(1, {});
+          else if (a == kHostLan) StartAfterResume(4, {});
           else if (a == kStop) {
             CoopStop();
             W32(base, kMenuRequested, kCoopId);  // build the tab again (Host / Join)
@@ -1612,9 +1623,10 @@ void sr::CoopMenuPoll(uint8_t* base) {
     const bool menu_open = R32(base, kActiveScreen) != 0;
     if ((!menu_open && ms >= 400) || ms >= 4000) {
       REXLOG_INFO("Co-op menu: {} ({} ms after leaving the menu, menu {})",
-                  g_resume_action == 1 ? "hosting" : g_resume_action == 2 ? "joining" : "photo mode", ms,
+                  g_resume_action == 1 ? "hosting" : g_resume_action == 4 ? "hosting on the LAN" : g_resume_action == 2 ? "joining" : "photo mode", ms,
                   menu_open ? "still open" : "closed");
       if (g_resume_action == 1) CoopHost();
+      else if (g_resume_action == 4) CoopHostLan();
       else if (g_resume_action == 2) CoopJoin(g_resume_code);
       else if (g_resume_action == 3) sr::photo::MenuGone();
       g_resume_action = 0;

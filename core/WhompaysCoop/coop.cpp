@@ -18169,6 +18169,29 @@ std::string LocalIp() {
   freeaddrinfo(result);
   return text[0] ? text : "127.0.0.1";
 }
+// A LAN host's addresses the others can type (this network's and the virtual
+// LAN apps', no loopback or link-local): "192.168.1.20 or 26.12.0.7".
+std::string LanIps() {
+  char name[256]{};
+  if (gethostname(name, sizeof(name)) != 0) return LocalIp();
+  addrinfo hints{};
+  hints.ai_family = AF_INET;
+  addrinfo* result = nullptr;
+  if (getaddrinfo(name, nullptr, &hints, &result) != 0 || !result) return LocalIp();
+  std::string out;
+  int count = 0;
+  for (addrinfo* r = result; r && count < 3; r = r->ai_next) {
+    const auto* a = reinterpret_cast<const sockaddr_in*>(r->ai_addr);
+    const uint32_t h = ntohl(a->sin_addr.s_addr);
+    if (!coopnet::LanAddress(a->sin_addr.s_addr) || h >> 24 == 127 || h >> 16 == 0xA9FE) continue;
+    char text[INET_ADDRSTRLEN]{};
+    inet_ntop(AF_INET, &a->sin_addr, text, sizeof(text));
+    if (out.find(text) != std::string::npos) continue;
+    out += (count++ ? " or " : "") + std::string(text);
+  }
+  freeaddrinfo(result);
+  return out.empty() ? LocalIp() : out;
+}
 
 void CloseSocket() {
   if (sock != INVALID_SOCKET) {
@@ -18189,6 +18212,12 @@ constexpr int kEosMaxPacket = 1170;
 // network thread starts.
 std::atomic<bool> use_eos{false};
 std::string eos_join_code;
+// LAN session (pause > CO-OP > Host Co-op (LAN), or joining an address on this
+// network): nothing is sent to, or read from, an address outside the local
+// network (coopnet::LanAddress), so the session can't be reached from the
+// internet even when the router lets the port through. Set by StartSession.
+std::atomic<bool> lan_only{false};
+std::atomic<uint32_t> lan_refused{0};   // packets from outside dropped this session
 std::string EosDisplayName();
 static_assert(sizeof(HudPacket) <= kEosMaxPacket && coopworld::kPoseInCar <= kEosMaxPacket &&
               sizeof(EventPacket) <= kEosMaxPacket && sizeof(CutscenePacket) <= kEosMaxPacket && sizeof(CarLookPacket) <= kEosMaxPacket &&
@@ -18210,14 +18239,19 @@ int NetSend(const void* data, int length, const sockaddr_in& to) {
 #ifdef WHOMPAYS_EOS
   if (use_eos.load()) return eos::Send(data, length, to);
 #endif
+  if (lan_only.load() && !coopnet::LanAddress(to.sin_addr.s_addr)) return length;
   return sendto(sock, reinterpret_cast<const char*>(data), length, 0, reinterpret_cast<const sockaddr*>(&to), sizeof(to));
 }
 int NetRecv(char* buffer, int capacity, sockaddr_in& from) {
 #ifdef WHOMPAYS_EOS
   if (use_eos.load()) return eos::Receive(buffer, capacity, from);
 #endif
-  int from_len = sizeof(from);
-  return recvfrom(sock, buffer, capacity, 0, reinterpret_cast<sockaddr*>(&from), &from_len);
+  for (;;) {
+    int from_len = sizeof(from);
+    const int n = recvfrom(sock, buffer, capacity, 0, reinterpret_cast<sockaddr*>(&from), &from_len);
+    if (n < 0 || !lan_only.load() || coopnet::LanAddress(from.sin_addr.s_addr)) return n;
+    if (lan_refused.fetch_add(1) == 0) ProbeLog("LAN only: a packet from outside this network was dropped (only this network is answered)");
+  }
 }
 
 // ---- Network thread (co-op v2) ----
@@ -27437,7 +27471,7 @@ void NetworkLoop(sockaddr_in host_address, bool start_host) {
       if (!host && !sess.Joined() && !told_slow_join && now-started>20000 && sess.DenyReason().empty()) {
         told_slow_join=true;
         ProbeLog("V2 no answer from the host after 20 s");
-        Notify("Co-op: no answer from the host yet. Every player needs co-op 3.0 of 2026-10-26 or newer (protocol 13; an earlier 3.0 can't join); still trying...");
+        Notify(std::string("Co-op: no answer from the host yet. ")+(use_eos.load() ? "" : "Check the host's IP, and that Windows Firewall on the host's PC lets Saints Reborn in. ")+"Every player needs co-op 3.0 of 2026-10-26 or newer (protocol 13; an earlier 3.0 can't join); still trying...");
       }
     }
     // (3.0 phase 4) The relay's state for the game thread (copies hold through
@@ -27585,8 +27619,9 @@ void StopSession() {
   if(!stop_quiet) Notify("Co-op ended.");
 }
 
-bool StartSession(bool host, bool online = false) {
-  ProbeLog(host ? (online ? "Host online pressed" : "Host pressed") : "Join pressed");
+// lan: host for this network only (pause > CO-OP > Host Co-op (LAN)).
+bool StartSession(bool host, bool online = false, bool lan = false) {
+  ProbeLog(host ? (online ? "Host online pressed" : lan ? "Host LAN pressed" : "Host pressed") : "Join pressed");
   // Co-op Car Guard's fixes are built in since 2.0; the test mod isn't needed.
   if (GetModuleHandleA("CoopCarGuard.dll")) {
     ProbeLog("Co-op Car Guard is installed: not needed with co-op 2.0 (its fixes are built in)");
@@ -27615,15 +27650,22 @@ bool StartSession(bool host, bool online = false) {
   // Joining: join_ip.txt holds an IP (direct; IP:port for a session host that
   // took over on another port, review_phase4 M5) or a join code (online).
   std::string join_text = host ? std::string() : ReadJoinIp();
+  while (!join_text.empty() && (join_text.back() == ' ' || join_text.back() == '\r' || join_text.back() == '\t')) join_text.pop_back();
+  while (!join_text.empty() && (join_text.front() == ' ' || join_text.front() == '\t')) join_text.erase(join_text.begin());
   std::string join_ip = join_text;
   uint16_t join_port = kPort;
   if (const size_t colon = join_text.rfind(':'); colon != std::string::npos) {
     const int port = std::atoi(join_text.c_str() + colon + 1);
     if (port > 0 && port < 65536) { join_ip = join_text.substr(0, colon); join_port = uint16_t(port); }
   }
+  // An IP always joins directly: text with a '.' or ':' is never a join code
+  // (a mistyped IP went online as the code of its digits before, issue #25).
   in_addr probe{};
-  if (!host && inet_pton(AF_INET, join_ip.c_str(), &probe) != 1 && JoinCodeFrom(join_text).size() >= 4) online = true;
+  if (!host && inet_pton(AF_INET, join_ip.c_str(), &probe) != 1 && join_text.find_first_of(".:") == std::string::npos &&
+      JoinCodeFrom(join_text).size() >= 4) online = true;
   use_eos.store(online);
+  lan_only.store(false);
+  lan_refused.store(0);
   if (online) {
 #ifdef WHOMPAYS_EOS
     eos_join_code = host ? std::string() : JoinCodeFrom(join_text);
@@ -27687,16 +27729,21 @@ bool StartSession(bool host, bool online = false) {
   if (inet_pton(AF_INET, address.c_str(), &peer.sin_addr) != 1) {
     CloseSocket();
     WSACleanup();
-    SetStatus("join_ip.txt must contain an IPv4 address (or IP:port).");
+    SetStatus(("Not an IP address (like 192.168.1.20) or a join code: " + join_text.substr(0, 40)).c_str());
     return false;
   }
+  // LAN: hosted for this network, or joining a host on it (its session holds
+  // only this network's players, and a client may become its session host).
+  lan_only.store(host ? lan : coopnet::LanAddress(peer.sin_addr.s_addr));
+  if (lan_only.load()) ProbeLog(host ? "LAN only: hosting for this network (packets from outside it are dropped)" : "LAN only: joining a host on this network (packets from outside it are dropped)");
   { std::lock_guard lock(status_mutex); host_ip = address; host_port = host ? kPort : join_port; }
   hosting.store(host);
   running.store(true);
   stop_thread.store(false);
-  SetStatus(host ? "Hosting on port 27015. Waiting for players..." : "Joining host...");
-  Notify(host ? "Co-op: hosting. Friends join with your IP " + address + " (up to " + std::to_string(max_players) + " players)."
-              : "Co-op: joining " + HostIpText(false) + "...");
+  SetStatus(host ? (lan ? "Hosting on this network (LAN), port 27015. Waiting for players..." : "Hosting on port 27015. Waiting for players...") : "Joining host...");
+  Notify(host && lan ? "Co-op: hosting on this network (LAN). Friends on it pick Join Co-op and type " + LanIps() + " (up to " + std::to_string(max_players) + " players)."
+         : host      ? "Co-op: hosting. Friends join with your IP " + address + " (up to " + std::to_string(max_players) + " players)."
+                     : "Co-op: joining " + HostIpText(false) + "...");
   net_thread = std::thread([peer, host] { NetworkLoop(peer, host); });
   ProbeLog(host ? "Starting host native probe" : "Starting client native probe");
   return true;
@@ -27705,7 +27752,7 @@ bool StartSession(bool host, bool online = false) {
 // Requests from the game's own menus (the exe's Co-op rows, through the
 // exported WhompaysCoop* functions below): handled here, on the frame thread,
 // like the overlay keys.
-std::atomic<int> menu_request{0};  // 1 host, 2 join, 3 stop
+std::atomic<int> menu_request{0};  // 1 host, 2 join, 3 stop, 4 host LAN
 
 void OnFrame(void*) {
   if (const int r = menu_request.exchange(0)) {
@@ -27719,6 +27766,7 @@ void OnFrame(void*) {
     if (r == 1 && !StartSession(true, online)) Notify("Co-op: " + GetStatus());
     if (r == 2 && !StartSession(false)) Notify("Co-op: " + GetStatus());
     if (r == 3) StopSession();
+    if (r == 4 && !StartSession(true, false, true)) Notify("Co-op: " + GetStatus());
   }
   // One toggle per press: the key state can bounce for a frame right after a
   // toggle, which reopened the overlay as soon as it was closed.
@@ -27778,7 +27826,7 @@ void OnFrame(void*) {
       text += "HOST (online)\nJoin code: " + (c.empty() ? std::string("...") : c) + "\n";
     } else
 #endif
-    text += hosting.load() ? "HOST\nIP: " + HostIpText(true) + "\n" : "CLIENT\n";
+    text += hosting.load() ? (lan_only.load() ? "HOST (LAN)\nIP: " : "HOST\nIP: ") + HostIpText(true) + "\n" : "CLIENT\n";
     text += connected.load() ? "CONNECTED\n" : "DISCONNECTED\n";
     if (connected.load()) {
       char world[120];
@@ -27828,6 +27876,8 @@ extern "C" WML_EXPORT int WhompaysCoopState() {
   return s;
 }
 extern "C" WML_EXPORT void WhompaysCoopHost() { menu_request.store(1); }
+// Host for this network only, by IP (the menu's Host Co-op (LAN); online builds).
+extern "C" WML_EXPORT void WhompaysCoopHostLan() { menu_request.store(4); }
 // Chat: a line typed in the game (sent to the other player when connected),
 // and the next received one as "name\ttext" (returns its length, 0 = none).
 extern "C" WML_EXPORT int WhompaysCoopChatSend(const char* text) {
@@ -27868,7 +27918,7 @@ extern "C" WML_EXPORT int WhompaysCoopInfo(char* out, int size) {
       s = "JOIN CODE: " + (c.empty() ? std::string("...") : c);
     } else
 #endif
-    s = hosting.load() ? "YOUR IP: " + HostIpText(false) : "HOST: " + HostIpText(false);
+    s = hosting.load() ? (lan_only.load() ? "LAN IP: " : "YOUR IP: ") + HostIpText(false) : "HOST: " + HostIpText(false);
     s += connected.load() ? "  (CONNECTED)" : "  (WAITING)";
   }
   for (char& ch : s) ch = char(std::toupper(static_cast<unsigned char>(ch)));

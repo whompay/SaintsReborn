@@ -1085,6 +1085,21 @@ int main(int argc, char** argv) {
     net.loss = loss; net.dup = dup;
   }
 
+  // LAN sessions: this network's (and the virtual LAN apps') addresses, not the internet's.
+  {
+    auto ip = [](const char* t) {   // dotted text -> s_addr
+      unsigned b[4] = {};
+      std::sscanf(t, "%u.%u.%u.%u", &b[0], &b[1], &b[2], &b[3]);
+      return uint32_t(htonl(b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3]));
+    };
+    bool lan = true, outside = false;
+    for (const char* t : {"192.168.1.20", "10.0.0.5", "172.16.0.1", "172.31.255.1", "127.0.0.1", "169.254.3.4", "100.100.3.4", "26.12.0.7", "25.1.2.3"})
+      lan &= coopnet::LanAddress(ip(t));
+    for (const char* t : {"172.32.0.1", "172.15.255.255", "8.8.8.8", "100.128.0.1", "192.169.0.1", "11.0.0.1", "24.255.0.1", "27.0.0.1"})
+      outside |= coopnet::LanAddress(ip(t));
+    Check(lan && !outside, "LanAddress tells this network's addresses from the internet's");
+  }
+
   const coopnet::Stats hs = host->s->TakeStats();
   std::printf("      host totals: %u packets out, %u in, %u resent, %u unreliable batches dropped\n", hs.packets_out, hs.packets_in, hs.resent, hs.dropped_unreliable);
   std::printf("%s: %d failure(s)\n", failures ? "FAILED" : "ALL PASSED", failures);

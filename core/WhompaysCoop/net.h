@@ -127,6 +127,16 @@ static_assert(sizeof(PacketHeader) == 16 && sizeof(MessageHeader) == 10, "wire f
 
 inline bool SeqNewer(uint16_t a, uint16_t b) { return int16_t(uint16_t(a - b)) > 0; }
 
+// A LAN session (Host Co-op (LAN)) answers only these: addresses of the local
+// network (10/8, 172.16/12, 192.168/16), this PC (127/8), link-local
+// (169.254/16), and the virtual LAN apps' (100.64/10 Tailscale and the like,
+// 25/8 Hamachi, 26/8 Radmin VPN). ip: sockaddr_in's s_addr.
+inline bool LanAddress(uint32_t ip) {
+  const uint32_t a = ntohl(ip);
+  return a >> 24 == 10 || a >> 20 == 0xAC1 || a >> 16 == 0xC0A8 || a >> 24 == 127 || a >> 16 == 0xA9FE ||
+         a >> 22 == (100u << 2 | 1) || a >> 24 == 25 || a >> 24 == 26;
+}
+
 // Join attempts of this game, each newer than the last (1..255, wrapping; the
 // host compares them as signed differences). A restarted game starts at a
 // random one; the host then waits for the old link to time out at worst.

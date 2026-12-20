@@ -11,9 +11,11 @@ Two players, each with their own Saints Reborn install.
 ## Playing over the internet (Radmin VPN)
 
 1. Both install Radmin VPN and join the same network.
-2. Host: load a save and press **F6** (the co-op overlay: text at the top
-   left of the screen), then **1** (direct host). (Pause >
-   Options > **Host Co-op** hosts online with a join code instead, see below.)
+2. Host: load a save, then pause > **CO-OP** > **Host Co-op (LAN)** (or
+   **F6**, the co-op overlay, then **1**). (**Host Co-op** hosts online with a
+   join code instead, see below.) A LAN host answers only addresses on your
+   network and the VPN apps' (Radmin 26.x, Hamachi 25.x, Tailscale 100.x),
+   never the internet.
 3. Joiner: on the main menu pick **Join Co-op**, type the host's Radmin IP
    (the 26.x.x.x address), pick a save to load; it joins once the save is in.
    (Or in game: pause > **CO-OP** > **Join Co-op**.) End or leave from the same
@@ -77,5 +79,5 @@ Each writes `Mission credit: ...` lines to the log.
 - Joiner: **Join Co-op** (main menu or pause > **CO-OP**) and type the code instead of an IP.
 - No port forwarding or VPN needed: it goes through Epic Online Services (free; no Epic account needed). The `eos` folder and `eos.ini` must be next to the DLL.
 - Your address stays private: every online connection goes through Epic's relay servers, so the other players never see your internet address (`online_direct = 0` in `mod.ini`, the default). `online_direct = 1` connects directly when it can (a little less delay, but each player sees the other's address).
-- If going online fails with a device ID error, co-op deletes Epic's device ID on this PC, makes a new one and tries once more; if that fails too, play by direct IP (host: F6, then **1**; the others type the host's IP in **Join Co-op**).
-- An IP address in `join_ip.txt` still joins directly like before (1 = host direct).
+- If going online fails with a device ID error, co-op deletes Epic's device ID on this PC, makes a new one and tries once more; if that fails too, play on the same network by IP (host: pause > **CO-OP** > **Host Co-op (LAN)**; the others type the host's IP in **Join Co-op**).
+- An IP address typed in **Join Co-op** (or in `join_ip.txt`) always joins directly, never online; it needs a host that hosted by IP (**Host Co-op (LAN)** or F6, then **1**), not an online one.
