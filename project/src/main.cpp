@@ -37,6 +37,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <filesystem>
 #include <string>
 #include <thread>
@@ -447,6 +448,55 @@ null_page_handler:
 }
 #endif  // _WIN32
 
+// Game language (#53): "language.txt" next to the exe holds en, de, fr, es or
+// it (or the Xbox language number 1, 3, 4, 5 or 6). The game asks the console
+// for its language (ExGetXConfigSetting(3, 9), the SDK's cvar user_language)
+// and loads misc\<US/DE/FR/ES/IT>_strings.txt to match; anything else is
+// English. Without the file the cvar is left alone (--user_language=N or the
+// environment variable REX_USER_LANGUAGE still set it).
+static void ApplyLanguageFile() {
+    struct Language {
+        const char* code;
+        const char* name;
+        const char* native;
+        const char* number;
+        const char* prefix;  // the game's string file prefix
+    };
+    static const Language kLanguages[] = {
+        {"en", "english", "us", "1", "US"},        {"de", "german", "deutsch", "3", "DE"},
+        {"fr", "french", "francais", "4", "FR"},   {"es", "spanish", "espanol", "5", "ES"},
+        {"it", "italian", "italiano", "6", "IT"},
+    };
+    FILE* lf = std::fopen("language.txt", "rb");
+    if (!lf) {
+        const std::string current = rex::cvar::GetFlagByName("user_language");
+        const char* prefix = "US";
+        for (const auto& l : kLanguages)
+            if (current == l.number) prefix = l.prefix;
+        REXLOG_INFO("Language: {} (user_language {}, no language.txt)", prefix, current);
+        return;
+    }
+    char buf[32] = {};
+    const size_t n = std::fread(buf, 1, sizeof(buf) - 1, lf);
+    std::fclose(lf);
+    // Notepad may start the file with a UTF-8 byte order mark.
+    size_t i = (n >= 3 && std::memcmp(buf, "\xEF\xBB\xBF", 3) == 0) ? 3 : 0;
+    std::string value;
+    for (; i < n && buf[i] != '\r' && buf[i] != '\n'; ++i) {
+        const unsigned char c = static_cast<unsigned char>(buf[i]);
+        if (c != ' ' && c != '\t') value += char(std::tolower(c));
+    }
+    for (const auto& l : kLanguages) {
+        if (value == l.code || value == l.name || value == l.native || value == l.number) {
+            rex::cvar::SetFlagByName("user_language", l.number);
+            REXLOG_INFO("Language: {} (language.txt \"{}\")", l.prefix, value);
+            return;
+        }
+    }
+    rex::cvar::SetFlagByName("user_language", "1");
+    REXLOG_INFO("Language: US (language.txt \"{}\" is not en, de, fr, es or it)", value);
+}
+
 class SaintsRowApp : public rex::ui::WindowedApp,
                      public rex::ui::WindowListener,
                      public rex::ui::WindowInputListener {
@@ -674,6 +724,7 @@ public:
                 REXLOG_INFO("Player name: {}", name.substr(0, 15));
             }
         }
+        ApplyLanguageFile();
         // V-Sync from the options menu: a file named "vsync" next to the exe.
         if (FILE* vf = std::fopen("vsync", "rb")) {
             std::fclose(vf);
