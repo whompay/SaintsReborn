@@ -39,6 +39,10 @@ enum ControlId : int {
   kIdPlay,
 };
 
+// Timer that watches the game's first seconds after Play.
+constexpr UINT_PTR kGameWatchTimer = 1;
+constexpr ULONGLONG kGameWatchMs = 15000;
+
 struct App {
   HINSTANCE instance = nullptr;
   HWND window = nullptr;
@@ -62,6 +66,9 @@ struct App {
   fs::path mods_dir;
   std::vector<wml::ModInfo> mods;
   bool updating_list = false;
+  HANDLE game = nullptr;  // saintsrow.exe while it is watched after Play
+  ULONGLONG game_started = 0;
+  fs::file_time_type game_start_time;
 };
 
 App g_app;
@@ -279,14 +286,104 @@ void Play() {
   std::wstring command = L"\"" + game.wstring() + L"\"";
   STARTUPINFOW startup = {sizeof(startup)};
   PROCESS_INFORMATION process = {};
+  g_app.game_start_time = fs::file_time_type::clock::now();
   if (!CreateProcessW(game.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr,
                       g_app.exe_dir.c_str(), &startup, &process)) {
     MessageBoxW(g_app.window, L"Could not start saintsrow.exe.", kTitle, MB_ICONERROR);
     return;
   }
   CloseHandle(process.hThread);
-  CloseHandle(process.hProcess);
-  DestroyWindow(g_app.window);
+  // A game that closes right away (game files not found, no Direct3D 12, a
+  // missing DLL) looked like "nothing happens after Play" (#91, #95). The
+  // loader hides and watches the game's first seconds: if it closes with an
+  // error code the loader comes back and says so; otherwise it quits.
+  g_app.game = process.hProcess;
+  g_app.game_started = GetTickCount64();
+  ShowWindow(g_app.window, SW_HIDE);
+  SetTimer(g_app.window, kGameWatchTimer, 250, nullptr);
+}
+
+// This run's part of saintsrow_sdk.log (the log keeps earlier runs), or ""
+// when the game wrote nothing this time.
+std::string ThisRunLog() {
+  const fs::path log = g_app.exe_dir / L"saintsrow_sdk.log";
+  std::error_code ec;
+  const auto written = fs::last_write_time(log, ec);
+  if (ec || written < g_app.game_start_time) return {};
+  std::string text;
+  if (FILE* f = _wfopen(log.c_str(), L"rb")) {
+    _fseeki64(f, 0, SEEK_END);
+    const long long size = _ftelli64(f);
+    const long long from = std::max(0LL, size - 65536);
+    _fseeki64(f, from, SEEK_SET);
+    text.resize(static_cast<size_t>(size - from));
+    text.resize(fread(text.data(), 1, text.size(), f));
+    fclose(f);
+  }
+  const size_t start = text.rfind("Saints Row starting");
+  return start == std::string::npos ? std::string() : text.substr(start);
+}
+
+void GameClosedEarly(DWORD code) {
+  ShowWindow(g_app.window, SW_SHOW);
+  SetForegroundWindow(g_app.window);
+  wchar_t status[128];
+  std::swprintf(status, 128, L"saintsrow.exe closed at start (exit code 0x%08lX)", code);
+  SetWindowTextW(g_app.status, status);
+  const std::string log = ThisRunLog();
+  // The game already told the player: its start failure message (main.cpp,
+  // StartFailed), or the processor check's message (cpu_gate.cpp: exit code 1
+  // before anything is logged).
+  if (log.find("Start failed: ") != std::string::npos || (code == 1 && log.empty())) return;
+
+  wchar_t text[160];
+  std::swprintf(text, 160, L"saintsrow.exe closed right after it started (exit code 0x%08lX).", code);
+  std::wstring message = text;
+  switch (code) {
+    case 0xC0000135:  // STATUS_DLL_NOT_FOUND
+      message += L"\n\nA DLL it needs is missing. Installing the Microsoft Visual C++ 2015-2022 "
+                 L"Redistributable (x64) usually fixes this.";
+      break;
+    case 0xC000001D:  // STATUS_ILLEGAL_INSTRUCTION
+      message += L"\n\nThis processor lacks an instruction the game was built for. Setup builds the "
+                 L"game for the PC it runs on, so run Setup again on this PC.";
+      break;
+    case 0xC0000005:  // STATUS_ACCESS_VIOLATION
+      message += L"\n\nThe game crashed. Try again with all mods turned off.";
+      break;
+  }
+  // The last error the game logged, if any.
+  const size_t error = log.rfind("] [error] ");
+  if (error != std::string::npos) {
+    std::string line = log.substr(error + 10);
+    line = line.substr(0, std::min(line.find_first_of("\r\n"), size_t(300)));
+    message += L"\n\nLast error in the log:\n" + Widen(line);
+  }
+  message += L"\n\nThe log may say more:\n" + (g_app.exe_dir / L"saintsrow_sdk.log").wstring();
+  MessageBoxW(g_app.window, message.c_str(), kTitle, MB_ICONERROR);
+}
+
+// Every 250 ms after Play until the game has run for kGameWatchMs.
+void WatchGame() {
+  if (!g_app.game) return;
+  if (WaitForSingleObject(g_app.game, 0) != WAIT_OBJECT_0) {
+    if (GetTickCount64() - g_app.game_started < kGameWatchMs) return;
+    KillTimer(g_app.window, kGameWatchTimer);
+    CloseHandle(g_app.game);
+    g_app.game = nullptr;
+    DestroyWindow(g_app.window);
+    return;
+  }
+  KillTimer(g_app.window, kGameWatchTimer);
+  DWORD code = 0;
+  GetExitCodeProcess(g_app.game, &code);
+  CloseHandle(g_app.game);
+  g_app.game = nullptr;
+  if (code == 0) {
+    DestroyWindow(g_app.window);
+    return;
+  }
+  GameClosedEarly(code);
 }
 
 void Layout() {
@@ -435,6 +532,12 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpara
           ShellExecuteW(hwnd, L"open", g_app.mods_dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
           return 0;
         case kIdPlay: Play(); return 0;
+      }
+      break;
+    case WM_TIMER:
+      if (wparam == kGameWatchTimer) {
+        WatchGame();
+        return 0;
       }
       break;
     case WM_DESTROY:

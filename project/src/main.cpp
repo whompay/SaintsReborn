@@ -41,6 +41,8 @@
 #include <string>
 #include <thread>
 
+#include <fmt/format.h>
+
 #ifdef SR_PGO_GEN
 // Instrumented (PGO "gen") build: the profile is written every 30 s and on
 // close (the shutdown watchdog may end the process before atexit runs).
@@ -492,6 +494,30 @@ public:
         AddPositionalOption("game_directory");
     }
 
+    // Start failures closed the game without a word (#91, #95): the reason
+    // was only in the log. Logs "Start failed: <reason>" (the mod loader looks
+    // for it) and tells the player what failed and where the log is.
+    bool StartFailed(const std::string& reason, const std::filesystem::path& game_dir = {}) {
+        REXLOG_ERROR("Start failed: {}", reason);
+        spdlog::default_logger()->flush();
+#ifdef _WIN32
+        if (window_) {
+            window_->SetFullscreen(false);
+            window_->SetCursorVisibility(rex::ui::Window::CursorVisibility::kVisible);
+        }
+        const std::string text = "Saints Reborn could not start.\n\n" + reason;
+        std::wstring message(text.size(), L'\0');
+        message.resize(MultiByteToWideChar(CP_UTF8, 0, text.data(), int(text.size()), message.data(),
+                                           int(message.size())));
+        if (!game_dir.empty()) message += L"\n\nGame folder: " + game_dir.wstring();
+        std::error_code ec;
+        const auto log = std::filesystem::absolute("saintsrow_sdk.log", ec);
+        message += L"\n\nThe log has the details:\n" + (ec ? std::wstring(L"saintsrow_sdk.log") : log.wstring());
+        MessageBoxW(nullptr, message.c_str(), L"Saints Reborn", MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND);
+#endif
+        return false;
+    }
+
     bool OnInitialize() override {
 #ifdef SR_PGO_GEN
         StartPgoWriter();
@@ -573,7 +599,7 @@ public:
         window_ = rex::ui::Window::Create(app_context(), "Saints Reborn", 1280, 720);
         if (!window_) {
             REXLOG_ERROR("Failed to create window");
-            return false;
+            return StartFailed("The game window could not be created.");
         }
         window_->AddListener(this);
         window_->AddInputListener(this, 0);
@@ -602,13 +628,17 @@ public:
         config.graphics = rex::system::LoadGpuPlugin("xenos");
         if (!config.graphics) {
             REXLOG_ERROR("Failed to load xenos GPU plugin");
-            return false;
+            return StartFailed("The graphics plugin (rexgpu-xenos.dll next to saintsrow.exe) could not be loaded. "
+                               "Reinstall the game, or check that antivirus software did not remove it.");
         }
         {
             auto status = config.graphics->SetupPresentation(&app_context());
             if (XFAILED(status)) {
                 REXLOG_ERROR("SetupPresentation failed: {:08X}", status);
-                return false;
+                return StartFailed(fmt::format("The graphics could not be set up (error {:08X}). The game needs a "
+                                               "graphics card and driver with Direct3D 12 (feature level 11_0); "
+                                               "updating the graphics driver often helps.",
+                                               status));
             }
         }
         config.audio_factory = REX_AUDIO_BACKEND(rex::audio::sdl::SDLAudioSystem);
@@ -806,7 +836,11 @@ public:
         auto status = runtime_->Setup(image_info, std::move(config));
         if (XFAILED(status)) {
             REXLOG_ERROR("Runtime setup failed: {:08X}", status);
-            return false;
+            return StartFailed(fmt::format("The game runtime could not be set up (error {:08X}). Usually the game "
+                                           "files were not found (the \"game\" folder next to saintsrow.exe must "
+                                           "hold the Saints Row files), or Direct3D 12 is not available.",
+                                           status),
+                               game_dir);
         }
         if (runtime_->input_system()) {
             auto* input_sys = static_cast<rex::input::InputSystem*>(runtime_->input_system());
@@ -823,7 +857,10 @@ public:
         status = runtime_->LoadXexImage("game:\\default.xex");
         if (XFAILED(status)) {
             REXLOG_ERROR("Failed to load XEX: {:08X}", status);
-            return false;
+            return StartFailed(fmt::format("The game (game\\default.xex) could not be loaded (error {:08X}). Check "
+                                           "that the \"game\" folder holds a complete copy of Saints Row.",
+                                           status),
+                               game_dir);
         }
         REXLOG_INFO("XEX image loaded");
 
@@ -962,6 +999,7 @@ public:
             }
             if (!main_thread) {
                 REXLOG_ERROR("Failed to launch module");
+                StartFailed("The game's main thread could not be started.");
                 app_context().QuitFromUIThread();
                 return;
             }
