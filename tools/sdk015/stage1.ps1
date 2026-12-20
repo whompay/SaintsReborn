@@ -1,0 +1,55 @@
+# SDK v0.15 port, stage 1: codegen with rexglue v0.15 and build the bare title.
+# Needs the SDK from build_sdk.ps1 and a game folder holding default.xex.
+# Usage: powershell -File tools\sdk015\stage1.ps1 -Game <folder with default.xex> [-CodegenOnly]
+#
+# Writes build\sdk015-bare\ (project copy, manifest, generated code) and
+# build\sdk015-bare\out\ (the build). Nothing outside build\ is changed.
+param(
+    [Parameter(Mandatory = $true)][string]$Game,
+    [switch]$CodegenOnly
+)
+
+. (Join-Path $PSScriptRoot "env.ps1")
+$ErrorActionPreference = "Continue"  # native tools write warnings to stderr
+$Root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+$Install = Join-Path $Root "build\rexglue-sdk-v015-install"
+$Proj = Join-Path $Root "build\sdk015-bare"
+$Rexglue = Join-Path $Install "bin\rexglue.exe"
+if (-not (Test-Path $Rexglue)) { throw "SDK not installed; run build_sdk.ps1 first" }
+$Xex = Join-Path (Resolve-Path $Game).Path "default.xex"
+if (-not (Test-Path $Xex)) { throw "default.xex not found in $Game" }
+
+# Project copy.
+New-Item -ItemType Directory -Force (Join-Path $Proj "src") | Out-Null
+Copy-Item -Force (Join-Path $PSScriptRoot "bare\CMakeLists.txt") $Proj
+Copy-Item -Force (Join-Path $PSScriptRoot "bare\src\*") (Join-Path $Proj "src")
+
+# Manifest: the project's own, with the v0.15 output layout and this game path.
+# The [entrypoint.functions] and [[entrypoint.midasm_hook]] tables are kept as
+# they are; v0.15 warns about keys it no longer knows (the *_14_address ones).
+$manifest = Get-Content -Raw (Join-Path $Root "config\saintsrow_manifest.toml")
+$xexToml = $Xex.Replace("\", "/")
+$manifest = $manifest -replace '(?m)^sdk_version = .*$', 'sdk_version = "0.15.0"'
+$manifest = $manifest -replace '(?m)^file_path = .*$', "file_path = `"$xexToml`""
+$manifest = $manifest -replace '(?m)^out_directory_path = .*$', 'out_directory_path = "generated/default"'
+[IO.File]::WriteAllText((Join-Path $Proj "saintsrow_manifest.toml"), $manifest)  # UTF-8, no BOM
+
+Push-Location $Proj
+try {
+    $t0 = Get-Date
+    & $Rexglue codegen (Join-Path $Proj "saintsrow_manifest.toml") 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath (Join-Path $Proj "codegen.log")
+    if ($LASTEXITCODE -ne 0) { throw "codegen failed (exit $LASTEXITCODE)" }
+    Write-Host ("codegen: {0:n0} s" -f ((Get-Date) - $t0).TotalSeconds)
+    if ($CodegenOnly) { return }
+
+    $env:CMAKE_PREFIX_PATH = $Install
+    cmake -S $Proj -B (Join-Path $Proj "out") -G Ninja -DCMAKE_BUILD_TYPE=Release `
+        -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ "-Drexglue_DIR=$Install\lib\cmake\rexglue"
+    if ($LASTEXITCODE -ne 0) { throw "configure failed" }
+    $t0 = Get-Date
+    cmake --build (Join-Path $Proj "out") -j $BuildJobs
+    if ($LASTEXITCODE -ne 0) { throw "build failed" }
+    Write-Host ("game build: {0:n0} min" -f ((Get-Date) - $t0).TotalMinutes)
+} finally {
+    Pop-Location
+}
