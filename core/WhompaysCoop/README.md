@@ -16,7 +16,7 @@ Two players, each with their own Saints Reborn install.
    Options > **Host Co-op** hosts online with a join code instead, see below.)
 3. Joiner: on the main menu pick **Join Co-op**, type the host's Radmin IP
    (the 26.x.x.x address), pick a save to load; it joins once the save is in.
-   (Or in game: pause > Options > **Join Co-op**.) End or leave from the same
+   (Or in game: pause > **CO-OP** > **Join Co-op**.) End or leave from the same
    place (**End Co-op** / **Leave Co-op**). F6 with 1/2/3 still works too:
    the number keys only act while the overlay is on screen (F6 closes it, and
    it closes by itself once connected).
@@ -69,7 +69,7 @@ Each writes `Mission credit: ...` lines to the log.
 
 ## Online (join code) - 1.50
 
-- Host: pause > Options > **Host Co-op** (or F6, then **4**). After a few seconds a message on screen (and the F6 overlay while it is open) shows a **join code** (6 letters/digits).
-- Joiner: **Join Co-op** (main menu or pause > Options) and type the code instead of an IP.
+- Host: pause > **CO-OP** > **Host Co-op** (or F6, then **4**). After a few seconds a message on screen (and the F6 overlay while it is open) shows a **join code** (6 letters/digits).
+- Joiner: **Join Co-op** (main menu or pause > **CO-OP**) and type the code instead of an IP.
 - No port forwarding or VPN needed: it goes through Epic Online Services (free; no Epic account needed). The `eos` folder and `eos.ini` must be next to the DLL.
 - An IP address in `join_ip.txt` still joins directly like before (1 = host direct).

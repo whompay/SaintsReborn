@@ -2786,6 +2786,7 @@ bool HandForwardHit(const struct Event& e,bool car,const HitBy& by);   // (with 
 bool HitFromNow(uint8_t origin,uint64_t now,uint32_t& attacker);
 extern bool world_spawner_off[];   // (with the spawn veto, further down)
 uint32_t mirror_failed_hash=0; uint64_t mirror_failed_at=0;   // game thread: the mission host's mission that failed, ended here (ApplyHostHud; UpdateMissionMirror)
+int host_left_said=-1; uint64_t host_left_said_at=0;   // network thread: the slot whose leaving "the host left. ..." has just announced
 uint64_t mirror_fail_tidy_since=0;   // game thread: a failure was ended here without its screen; the screen's "exit" answer is still owed (MissionFailTidy)
 bool mirror_fail_activity_text=false; // game thread: that failure was an activity's with a reason text (the mission host's game shows its screen)
 bool mission_return=true;            // mod.ini mission_return: a mirroring player is put back where it stood before the mission when it fails or its host leaves
@@ -15536,6 +15537,10 @@ uint32_t notice_handle=0;                   // game thread: the game's handle of
 std::string notice_text;                    // game thread: its text
 uint64_t notice_up_ms=0;                    // game thread: how long the box has drawn it (first in its list, world and HUD on screen)
 uint64_t notice_given_ms=0;                 // game thread: the time it was given
+uint64_t notice_behind_ms=0;                // game thread: how long it has waited behind a text of the game's own
+bool notice_first=false;                    // game thread: it is the first of its list, and the log has said "shown"
+bool notice_seen=false;                     // game thread: it has been the first of its list (the box has played its sound)
+unsigned notice_moves=0;                    // game thread: times it was put in front of a prompt of the game's (at most 3 a message)
 // Our message's entry while the box still holds it, 0 once it is gone (its
 // time ran out, or the table was set up again by a load).
 uint32_t NoticeEntry() {
@@ -15544,11 +15549,15 @@ uint32_t NoticeEntry() {
   const uint32_t e=kHelpEntries+i*556;
   return api->read_u32(e+544)==notice_handle ? e : 0;
 }
+// The first entry of a list, the one drawn (0 = the list is empty).
+uint32_t HelpHead(uint32_t list) {
+  if(list>=5) return 0;
+  const uint32_t e=api->read_u32(kHelpLists+list*28);
+  return e>=kHelpEntries && e<kHelpEntries+60*556 ? e : 0;
+}
 // How many of the box's entries are in front of `entry` in its list (0 = it is the one drawn).
 unsigned NoticeAhead(uint32_t entry) {
-  const uint32_t list=api->read_u32(entry+540);
-  if(list>=5) return 0;
-  const uint32_t head=api->read_u32(kHelpLists+list*28);
+  const uint32_t head=HelpHead(api->read_u32(entry+540));
   unsigned n=0;
   for(uint32_t e=head;e && e!=entry && n<60;++n) {
     if(e<kHelpEntries || e>=kHelpEntries+60*556) break;
@@ -15557,32 +15566,132 @@ unsigned NoticeAhead(uint32_t entry) {
   }
   return n;
 }
+// Server test 3: hosting at a save point, "Co-op is online. Join code: ..."
+// was never drawn: "Press E to save." stayed in front of it for as long as the
+// player stood there. That prompt is the HUD's own (822E1508: each frame
+// 82169CE0 asks its "Press %s to ..." sources, 13 slots: the trigger's, the
+// car door's, the pick-up's; while one answers, the text is set again through
+// one kept handle with priority 4 and FLT_MAX for its time, and taken down
+// with 822E6838 when none does). 822E6660 sorts a higher priority in front, so the
+// prompt sits before every timed text (the game's defaults: priority 1; "Press
+// %s to answer cell" 2, the party's 3, some activity lines 4) and its time
+// never runs out: the game's own help waits behind it too.
+// A text with no end is such a prompt (the confessional's is the other one,
+// priority 0): it asks nothing of the player and comes back by itself. With
+// one of them first in the list, our message goes in with one more than its
+// priority, so in front of it, for our message's time; the prompt stays in the
+// list behind it (the game keeps setting it) and is drawn again afterwards.
+// A text of the game's with a time (mission help, a tutorial line, the phone's
+// "answer") is never passed: ours waits behind it, at the game's priority 1 as
+// before, and the log says so.
+bool HelpEndless(uint32_t e) { return e && api->read_f32(e+524)>3.0e38f; }
+std::string HelpText(uint32_t e) {
+  uint16_t w[48];
+  const unsigned n=e ? ReadWide(e+8,w,48) : 0;
+  std::string t;
+  for(unsigned i=0;i<n;++i) t+=w[i]>=32 && w[i]<127 ? char(w[i]) : '?';
+  return t;
+}
+// The list 822E52C8 puts a message in (its own choice, redone here).
+uint32_t HelpListNow() { return api->read_u8(0x8370E9F6) ? api->read_u32(0x8370F1F4) : api->read_u32(0x82820C4C+12); }
 void NoticeDown(GuestScratch& scratch) {
   scratch.ctx.r3.u64=notice_handle; scratch.ctx.r4.u64=0;
   scratch.Call(0x822E6838);
   notice_handle=0;
 }
+// Hands `line` to the box for `seconds`: in front of `prompt` (an endless
+// text of the game's, first in the list) when given, else at the game's own
+// priority. Returns our entry, 0 when the box took none.
+uint32_t NoticePut(GuestScratch& scratch,const std::string& line,float seconds,uint32_t prompt,bool sound) {
+  const uint32_t text=scratch.data()+2048, params=scratch.data()+3200, out=scratch.data()+3300;
+  const size_t n=std::min<size_t>(line.size(),299);
+  for(size_t i=0;i<n;++i) api->write_u16(text+uint32_t(i)*2,uint16_t(uint8_t(line[i])));
+  api->write_u16(text+uint32_t(n)*2,0);
+  for(unsigned i=0;i<8;++i) api->write_u32(params+i*4,api->read_u32(0x82820C4C+i*4));
+  api->write_f32(params,seconds);
+  if(prompt) api->write_u32(params+8,api->read_u32(prompt+548)+1);
+  if(!sound) api->write_u8(params+28,0);
+  api->write_u32(out,0);
+  showing_notice=true; ++applying_remote;
+  scratch.ctx.r3.u64=out; scratch.ctx.r4.u64=text; scratch.ctx.r5.u64=params;
+  scratch.Call(0x822E52C8);
+  --applying_remote; showing_notice=false;
+  notice_handle=api->read_u32(out);
+  const uint32_t entry=NoticeEntry();
+  if(!entry) {   // (822E6660 gives no handle when all 60 entries are in use)
+    notice_handle=0;
+    ProbeLog(("Message not shown (the game's help box took none: no free entry): "+line).c_str());
+    std::lock_guard lock(notice_mutex);
+    if(notice_last==line) notice_last.clear();
+  }
+  return entry;
+}
 // Game thread, player in the world: one message at a time, the newest (one on
 // screen has kNoticeMinMs first, unless what it announced is over), never over
-// a cutscene or a menu.
+// a cutscene or a menu. "Message shown" is logged only for a message that is
+// the first of its list, the one the box draws.
 void ShowNotices(GuestScratch& scratch) {
   static uint64_t last=0;
   const uint64_t now=GetTickCount64();
   const uint64_t step=std::min<uint64_t>(now-last,250);
   last=now;
   if(CutscenePlaying() || api->read_u32(0x839E0DF8)) return;
-  char l[200];
+  char l[360];
   uint32_t entry=NoticeEntry();
   if(notice_handle && !entry) {   // the box's own clock took it off
     // (Well before its time: the game cleared its help box, as a mission's end does.)
-    std::snprintf(l,sizeof(l),notice_up_ms+500<notice_given_ms ? "Message taken off by the game after %llu ms on screen (given %.1f s): " : "Message off screen by itself after %llu ms on screen (given %.1f s): ",
-                  static_cast<unsigned long long>(notice_up_ms),double(notice_given_ms)/1000.0);
+    if(!notice_seen) std::snprintf(l,sizeof(l),"Message taken off by the game before it was drawn (%llu ms behind the game's own text): ",static_cast<unsigned long long>(notice_behind_ms));
+    else std::snprintf(l,sizeof(l),notice_up_ms+500<notice_given_ms ? "Message taken off by the game after %llu ms on screen (given %.1f s): " : "Message off screen by itself after %llu ms on screen (given %.1f s): ",
+                       static_cast<unsigned long long>(notice_up_ms),double(notice_given_ms)/1000.0);
     ProbeLog((l+notice_text).c_str());
     notice_handle=0;
     std::lock_guard lock(notice_mutex);
     if(notice_last==notice_text) notice_last.clear();
   }
-  const bool drawn=entry && !NoticeAhead(entry) && api->read_u8(0x827AEDF2) && !PauseMenuOpen();   // (0x827AEDF2: the HUD is on, as the list's own test 822E4EA0 reads it)
+  unsigned ahead=entry ? NoticeAhead(entry) : 0;
+  if(entry && ahead) {
+    notice_behind_ms+=step;
+    const uint32_t head=HelpHead(api->read_u32(entry+540));
+    if(HelpEndless(head) && notice_moves<3) {
+      // A prompt with no end is first (it came after our message, or the timed text ours waited behind is over): ours goes in front of it for the rest of its time.
+      const float rest=std::max(notice_given_ms>notice_up_ms ? float(notice_given_ms-notice_up_ms)/1000.0f : 0.0f,1.0f);
+      const std::string prompt=HelpText(head);
+      NoticeDown(scratch);
+      ++notice_moves;
+      entry=NoticePut(scratch,notice_text,rest,head,!notice_seen);
+      ahead=entry ? NoticeAhead(entry) : 0;
+      if(entry && !ahead) {
+        if(notice_seen) {
+          std::snprintf(l,sizeof(l),"Message moved back in front of the game's prompt \"%s\" (%.1f s left of its time): ",prompt.c_str(),rest);
+          ProbeLog((l+notice_text).c_str());
+        } else {
+          std::snprintf(l,sizeof(l)," (moved in front of the game's prompt \"%s\", which has no end, after %llu ms behind the game's own text; for %.1f s)",prompt.c_str(),static_cast<unsigned long long>(notice_behind_ms),rest);
+          ProbeLog(("Message shown: "+notice_text+l).c_str());
+        }
+        notice_first=notice_seen=true;
+      }
+    }
+  }
+  // Its place changed without us (the game's text in front of it is over, or
+  // a timed one came in front): said once it has held 250 ms (a text the game
+  // sets again every frame with no time to speak of may swap places with ours
+  // inside a frame).
+  static uint64_t turned_ms=0;
+  if(entry && (ahead==0)!=notice_first) turned_ms+=step; else turned_ms=0;
+  if(entry && turned_ms>=250) {
+    if(!ahead) notice_up_ms+=turned_ms;   // (drawn since its place changed)
+    turned_ms=0;
+    if(!ahead) {
+      std::snprintf(l,sizeof(l)," (its turn came after %llu ms behind the game's own text; %.1f s left of its time)",static_cast<unsigned long long>(notice_behind_ms),api->read_f32(entry+524));
+      ProbeLog((std::string(notice_seen ? "Message shown again: " : "Message shown: ")+notice_text+l).c_str());
+      notice_first=notice_seen=true;
+    } else {
+      std::snprintf(l,sizeof(l),"Message behind the game's own text \"%s\" after %llu ms on screen: ",HelpText(HelpHead(api->read_u32(entry+540))).c_str(),static_cast<unsigned long long>(notice_up_ms));
+      ProbeLog((l+notice_text).c_str());
+      notice_first=false;
+    }
+  }
+  const bool drawn=entry && !ahead && notice_first && api->read_u8(0x827AEDF2) && !PauseMenuOpen();   // (0x827AEDF2: the HUD is on, as the list's own test 822E4EA0 reads it)
   if(drawn) notice_up_ms+=step;
   bool over=false;
   std::string line;
@@ -15613,40 +15722,33 @@ void ShowNotices(GuestScratch& scratch) {
     return;
   }
   for(const std::string& s : skipped) ProbeLog(("Message not shown (a newer one came first): "+s).c_str());
-  const bool quiet=entry && notice_up_ms<kNoticeMinMs;   // (the one it replaces has just played the box's sound)
+  const bool quiet=entry && notice_seen && notice_up_ms<kNoticeMinMs;   // (the one it replaces has just played the box's sound)
   if(entry) {
-    std::snprintf(l,sizeof(l),"Message replaced by a newer one after %llu ms on screen%s (the game's help box had %.1f s left for it): ",
-                  static_cast<unsigned long long>(notice_up_ms),drawn ? "" : ", not drawn at the end",left);
+    if(!notice_seen) std::snprintf(l,sizeof(l),"Message replaced by a newer one before it was drawn (%llu ms behind the game's own text): ",static_cast<unsigned long long>(notice_behind_ms));
+    else std::snprintf(l,sizeof(l),"Message replaced by a newer one after %llu ms on screen%s (the game's help box had %.1f s left for it): ",
+                       static_cast<unsigned long long>(notice_up_ms),drawn ? "" : ", not drawn at the end",left);
     ProbeLog((l+notice_text).c_str());
     NoticeDown(scratch);
   }
-  const uint32_t text=scratch.data()+2048, params=scratch.data()+3200, out=scratch.data()+3300;
-  const size_t n=std::min<size_t>(line.size(),299);
-  for(size_t i=0;i<n;++i) api->write_u16(text+uint32_t(i)*2,uint16_t(uint8_t(line[i])));
-  api->write_u16(text+uint32_t(n)*2,0);
-  for(unsigned i=0;i<8;++i) api->write_u32(params+i*4,api->read_u32(0x82820C4C+i*4));
   // Its time: notice_seconds, a long text 1 s more per 30 characters past 60.
-  const float seconds=std::min(notice_seconds+(n>60 ? float(n-60)/30.0f : 0.0f),20.0f);
-  api->write_f32(params,seconds);
-  if(quiet) api->write_u8(params+28,0);
-  api->write_u32(out,0);
-  showing_notice=true; ++applying_remote;
-  scratch.ctx.r3.u64=out; scratch.ctx.r4.u64=text; scratch.ctx.r5.u64=params;
-  scratch.Call(0x822E52C8);
-  --applying_remote; showing_notice=false;
-  notice_handle=api->read_u32(out); notice_text=line; notice_up_ms=0; notice_given_ms=uint64_t(seconds*1000.0f);
-  entry=NoticeEntry();
-  if(!entry) {   // (822E6660 gives no handle when all 60 entries are in use)
-    notice_handle=0;
-    ProbeLog(("Message not shown (the game's help box took none: no free entry): "+line).c_str());
-    std::lock_guard lock(notice_mutex);
-    if(notice_last==line) notice_last.clear();
-    return;
+  const float seconds=std::min(notice_seconds+(line.size()>60 ? float(std::min<size_t>(line.size(),299)-60)/30.0f : 0.0f),20.0f);
+  const uint32_t head=HelpHead(HelpListNow()), prompt=HelpEndless(head) ? head : 0;
+  const std::string front=HelpText(head);
+  notice_text=line; notice_up_ms=0; notice_behind_ms=0; notice_given_ms=uint64_t(seconds*1000.0f);
+  notice_first=notice_seen=false; notice_moves=prompt ? 1 : 0;
+  entry=NoticePut(scratch,line,seconds,prompt,!quiet);
+  if(!entry) return;
+  if(!NoticeAhead(entry)) {
+    if(prompt) std::snprintf(l,sizeof(l)," (for %.1f s, in front of the game's prompt \"%s\", which has no end)",seconds,front.c_str());
+    else std::snprintf(l,sizeof(l)," (for %.1f s)",seconds);
+    ProbeLog(("Message shown: "+line+l).c_str());
+    notice_first=notice_seen=true;
+  } else {
+    const uint32_t first=HelpHead(api->read_u32(entry+540));
+    if(HelpEndless(first)) std::snprintf(l,sizeof(l)," (for %.1f s once its turn comes; first in the box: \"%s\", no end)",seconds,HelpText(first).c_str());
+    else std::snprintf(l,sizeof(l)," (for %.1f s once its turn comes; first in the box: \"%s\", %.1f s left)",seconds,HelpText(first).c_str(),first ? api->read_f32(first+524) : 0.0f);
+    ProbeLog(("Message queued behind the game's own text: "+line+l).c_str());
   }
-  const unsigned ahead=NoticeAhead(entry);
-  if(ahead) std::snprintf(l,sizeof(l)," (for %.1f s, once the %u of the game's own help texts in front of it are over)",seconds,ahead);
-  else std::snprintf(l,sizeof(l)," (for %.1f s)",seconds);
-  ProbeLog(("Message shown: "+line+l).c_str());
 }
 void ObjectiveHook(WmlContext* c,uint8_t* b) {
   if(connected.load() && IsMissionHost() && share_missions) {
@@ -26285,7 +26387,10 @@ void OnSessionMessage(coopnet::Session& sess,const coopnet::Received& m,bool hos
       else std::snprintf(line,sizeof(line),"Session: host left (slot %d), successor slot %d (%s), %d players; the others link to it again%s%s",old,o,here ? "this game: the session host now, the relay, the clock, the weather and the mission lock" : SlotName(o).c_str(),sess.PlayerCount(),join_at.empty() ? "" : "; at ",join_at.c_str());
       ProbeLog(line);
       if(old==int(sess.MySlot())) Notify("Co-op: "+SlotName(o)+" is the session host now.");
-      else Notify(here ? "Co-op: the host left. You're the session host now."+(join_at.empty() ? std::string() : " Friends join at "+join_at+".") : "Co-op: the host left. "+SlotName(o)+" is the session host now.");
+      else {
+        Notify(here ? "Co-op: the host left. You're the session host now."+(join_at.empty() ? std::string() : " Friends join at "+join_at+".") : "Co-op: the host left. "+SlotName(o)+" is the session host now.");
+        host_left_said=old; host_left_said_at=MonoMs();   // (its kPeerLeft follows: "<name> left." would replace this one a second later, or before it was drawn)
+      }
       return;
     }
     case coopnet::kRejoined: {
@@ -26345,7 +26450,8 @@ void OnSessionMessage(coopnet::Session& sess,const coopnet::Received& m,bool hos
       } else {
         char line[120]; std::snprintf(line,sizeof(line),"V2 player left: %s (slot %d)",name.c_str(),o);
         ProbeLog(line);
-        Notify("Co-op: "+name+" left.");
+        if(o==host_left_said && MonoMs()-host_left_said_at<10000) host_left_said=-1;   // ("the host left. ..." said it)
+        else Notify("Co-op: "+name+" left.");
       }
       return;
     }
@@ -26895,7 +27001,7 @@ void NetworkLoop(sockaddr_in host_address, bool start_host) {
         eos_shown = t;
         if (!t.empty()) SetStatus(t.c_str());
         if (t.rfind("Online. Join code: ", 0) == 0)
-          Notify("Co-op is online. Join code: " + eos::Code() + " (also under Pause > Options). Friends pick Join Co-op and type it (up to " + std::to_string(max_players) + " players).");
+          Notify("Co-op is online. Join code: " + eos::Code() + " (also under Pause > CO-OP). Friends pick Join Co-op and type it (up to " + std::to_string(max_players) + " players).");
         else if (t.rfind("Online failed: ", 0) == 0)
           Notify("Co-op couldn't go online: " + t.substr(15));
       }
