@@ -1,12 +1,19 @@
 # SDK v0.15 port: build and install the rexglue SDK (v0.15.0 + our patch series
 # in sdk-patches/, as branch saints-reborn/v0.15) with LLVM 22.
-# Usage: powershell -File tools\sdk015\build_sdk.ps1 [-Tests]
-param([switch]$Tests)
+# Usage: powershell -File tools\sdk015\build_sdk.ps1 [-Tests] [-Rebuild]
+param([switch]$Tests, [switch]$Rebuild)
 
 . (Join-Path $PSScriptRoot "env.ps1")
 $ErrorActionPreference = "Continue"  # native tools write warnings to stderr
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $Sdk = Join-Path $Root "build\rexglue-sdk-v015"
+if (-not (Test-Path (Join-Path $Sdk ".git"))) {
+    # Fresh worktree: clone v0.15.0 with shallow submodules.
+    git clone -q -c core.autocrlf=false https://github.com/rexglue/rexglue-sdk.git $Sdk
+    git -C $Sdk -c advice.detachedHead=false checkout -q v0.15.0
+    git -C $Sdk submodule update --init --recursive --force --depth 1
+    if ($LASTEXITCODE -ne 0) { throw "SDK clone failed" }
+}
 $Install = Join-Path $Root "build\rexglue-sdk-v015-install"
 
 # Git on Windows checks libmspack's symlinked sources out as small text files
@@ -24,15 +31,20 @@ if (Test-Path $mspack) {
 
 Push-Location $Sdk
 try {
-    # Our SDK changes are a series of commits on the local branch
-    # saints-reborn/v0.15, kept in the repo as tools/sdk015/sdk-patches/*.patch.
-    # A fresh v0.15.0 checkout gets the branch made from them.
+    # Our SDK changes are commits on the local branch saints-reborn/v0.15, kept
+    # in the repo as patch series, one folder per topic, applied in folder order:
+    #   tools/sdk015/sdk-patches/00-core, 10-small, 20-gpu, 30-online, 40-perf, ...
+    # (git format-patch output). -Rebuild makes the branch again from the folders.
     & git rev-parse --verify --quiet saints-reborn/v0.15 *> $null
-    if ($LASTEXITCODE -ne 0) {
-        git switch -c saints-reborn/v0.15 v0.15.0
-        $series = Get-ChildItem (Join-Path $PSScriptRoot "sdk-patches\*.patch") | Sort-Object Name
+    if ($LASTEXITCODE -ne 0 -or $Rebuild) {
+        git -c advice.detachedHead=false checkout -q --force v0.15.0
+        git branch -f saints-reborn/v0.15 v0.15.0
+        git switch -q saints-reborn/v0.15
+        $series = Get-ChildItem (Join-Path $PSScriptRoot "sdk-patches") -Directory | Sort-Object Name | ForEach-Object {
+            Get-ChildItem (Join-Path $_.FullName "*.patch") | Sort-Object Name
+        }
         if ($series) { git am --keep-cr @($series.FullName) }
-        if ($LASTEXITCODE -ne 0) { throw "SDK patch series does not apply" }
+        if ($LASTEXITCODE -ne 0) { throw "SDK patch series does not apply (git am --abort to clean up)" }
     }
     cmake --preset win-amd64 "-DCMAKE_INSTALL_PREFIX=$Install"
     if ($LASTEXITCODE -ne 0) { throw "SDK configure failed" }
