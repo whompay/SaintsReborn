@@ -45,6 +45,20 @@ restvmx_64_address = 0x8275B47C
 0x8221EC48 = { name = "sub_8221EC48", size = 8 }
 0x8221EC50 = { name = "sub_8221EC50", size = 32 }
 0x8221ECF8 = { name = "sub_8221ECF8", size = 24 }
+# this-adjust thunks (addi r3,r3,-N; b target) in the vtables at
+# 0x82087430-0x820875DC, and two entries inside other code. SDK v0.10's analysis
+# found the first eight by itself, v0.15's does not (an indirect call to
+# 0x82608CA0 aborts during a new game); neither finds 0x82608C88/C90/CD8.
+0x82608C98 = { name = "sub_82608C98", size = 8 }
+0x82608CA0 = { name = "sub_82608CA0", size = 8 }
+0x82608CA8 = { name = "sub_82608CA8", size = 8 }
+0x82608CB0 = { name = "sub_82608CB0", size = 8 }
+0x82608CB8 = { name = "sub_82608CB8", size = 8 }
+0x822A1BD4 = { name = "sub_822A1BD4", size = 8 }
+0x826983D0 = { name = "sub_826983D0", size = 80 }
+0x82608C88 = { name = "sub_82608C88", size = 8 }
+0x82608C90 = { name = "sub_82608C90", size = 8 }
+0x82608CD8 = { name = "sub_82608CD8", size = 16 }
 
 # Mid-function hooks, implemented in project/src/stubs.cpp.
 [[entrypoint.midasm_hook]]

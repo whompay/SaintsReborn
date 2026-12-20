@@ -1,5 +1,5 @@
-# SDK v0.15 port, stage 0: build and install the rexglue SDK (stock v0.15.0
-# unless the checkout has local commits) with LLVM 22.
+# SDK v0.15 port: build and install the rexglue SDK (v0.15.0 + our patch series
+# in sdk-patches/, as branch saints-reborn/v0.15) with LLVM 22.
 # Usage: powershell -File tools\sdk015\build_sdk.ps1 [-Tests]
 param([switch]$Tests)
 
@@ -24,6 +24,16 @@ if (Test-Path $mspack) {
 
 Push-Location $Sdk
 try {
+    # Our SDK changes are a series of commits on the local branch
+    # saints-reborn/v0.15, kept in the repo as tools/sdk015/sdk-patches/*.patch.
+    # A fresh v0.15.0 checkout gets the branch made from them.
+    & git rev-parse --verify --quiet saints-reborn/v0.15 *> $null
+    if ($LASTEXITCODE -ne 0) {
+        git switch -c saints-reborn/v0.15 v0.15.0
+        $series = Get-ChildItem (Join-Path $PSScriptRoot "sdk-patches\*.patch") | Sort-Object Name
+        if ($series) { git am --keep-cr @($series.FullName) }
+        if ($LASTEXITCODE -ne 0) { throw "SDK patch series does not apply" }
+    }
     cmake --preset win-amd64 "-DCMAKE_INSTALL_PREFIX=$Install"
     if ($LASTEXITCODE -ne 0) { throw "SDK configure failed" }
     cmake --build out/build/win-amd64 --target install --config Release -j $BuildJobs

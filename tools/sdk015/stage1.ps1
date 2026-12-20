@@ -32,6 +32,8 @@ $xexToml = $Xex.Replace("\", "/")
 $manifest = $manifest -replace '(?m)^sdk_version = .*$', 'sdk_version = "0.15.0"'
 $manifest = $manifest -replace '(?m)^file_path = .*$', "file_path = `"$xexToml`""
 $manifest = $manifest -replace '(?m)^out_directory_path = .*$', 'out_directory_path = "generated/default"'
+# v0.15 finds the save/restore millicode by pattern and warns about these keys.
+$manifest = $manifest -replace '(?m)^(# ABI register save/restore helpers|(save|rest)(gprlr|fpr|vmx)_(14|64)_address = .*)\r?\n', ''
 [IO.File]::WriteAllText((Join-Path $Proj "saintsrow_manifest.toml"), $manifest)  # UTF-8, no BOM
 
 Push-Location $Proj
