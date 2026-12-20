@@ -17,6 +17,7 @@
 #include "perf_monitor.h"
 #include "profiler.h"
 #include "wml/mod_loader.h"
+#include "wml/wml_internal.h"
 
 #include <rex/cvar.h>
 #include <rex/filesystem.h>
@@ -30,6 +31,7 @@
 #include <rex/system/gpu_plugin.h>
 #endif
 #include <rex/audio/sdl/sdl_audio_system.h>
+#include <rex/audio/downmix.h>
 #include <rex/input/input_system.h>
 #include <rex/ui/window.h>
 #include <rex/ui/window_listener.h>
@@ -57,6 +59,42 @@ void StartPgoWriter() {
     }).detach();
     REXLOG_INFO("PGO: instrumented build, profile -> pgo_saintsrow.profraw every 30 s");
 }
+}  // namespace
+#endif
+
+// Under Wine (macOS / Linux) SDL's WASAPI output leaves sub-millisecond gaps in
+// the sound, about ten a second (heard as crackle, worst in the menu music).
+// DirectSound output has none. SDL reads its environment once, at its first
+// use, so this runs before main(). File "audio_wasapi" next to the exe = SDL's
+// default output.
+static bool g_wine = false;   // running under Wine (macOS, Linux)
+static bool g_wine_directsound = false;
+#ifdef _WIN32
+#include <windows.h>
+namespace {
+struct WineAudioSetup {
+    WineAudioSetup() {
+        if (!GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version")) return;
+        g_wine = true;
+        if (GetFileAttributesW(L"audio_wasapi") != INVALID_FILE_ATTRIBUTES) return;
+        if (GetEnvironmentVariableA("SDL_AUDIO_DRIVER", nullptr, 0)) {
+            g_wine_directsound = true;
+            return;
+        }
+        // The audio library lives in rexruntime.dll, which has already read
+        // the environment by now: start the game again with the variable set
+        // and hand over to that copy.
+        SetEnvironmentVariableA("SDL_AUDIO_DRIVER", "directsound");
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        if (!CreateProcessW(nullptr, GetCommandLineW(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) return;
+        // Leave at once instead of waiting for that copy: a second process
+        // named saintsrow.exe counts as "another copy of the game on this PC",
+        // which holds the game at 30 fps whenever its window is not in front.
+        ExitProcess(0);
+    }
+} g_wine_audio_setup;
 }  // namespace
 #endif
 
@@ -452,19 +490,23 @@ class SaintsRowApp : public rex::ui::WindowedApp,
                      public rex::ui::WindowInputListener {
 public:
     // F11 toggles between fullscreen and windowed, F1 shows the frame rate,
-    // F10 cycles the frame rate cap (30/60/90/120/off).
+    // F10 cycles the frame rate cap (30/60/90/120/off). On a Mac keyboard the
+    // function keys need fn, so under Wine the same things are also on Alt+Enter, ` and P.
     void OnKeyDown(rex::ui::KeyEvent& e) override {
-        if (e.virtual_key() == rex::ui::VirtualKey::kF11 && !e.prev_state() && window_) {
+        using rex::ui::VirtualKey;
+        const VirtualKey key = e.virtual_key();
+        if (e.prev_state()) return;
+        if ((key == VirtualKey::kF11 || (g_wine && key == VirtualKey::kReturn && e.is_alt_pressed())) && window_) {
             window_->SetFullscreen(!window_->IsFullscreen());
             fullscreen_ = window_->IsFullscreen();
             e.set_handled(true);
         }
-        if (e.virtual_key() == rex::ui::VirtualKey::kF1 && !e.prev_state()) {
+        if (key == VirtualKey::kF1 || (g_wine && key == VirtualKey::kOem3)) {
             fps_overlay_.Toggle();
             fps_shown_ = fps_overlay_.IsVisible();
             e.set_handled(true);
         }
-        if (e.virtual_key() == rex::ui::VirtualKey::kF10 && !e.prev_state()) {
+        if (key == VirtualKey::kF10 || (g_wine && key == VirtualKey::kP)) {
             fps_overlay_.ShowNotice(sr::CycleFpsCap());
             e.set_handled(true);
         }
@@ -526,6 +568,7 @@ public:
         rex::InitLogging(log_config);
         rex::RegisterLogLevelCallback();
         REXLOG_INFO("Saints Row starting");
+        if (g_wine_directsound) REXLOG_INFO("Audio: running under Wine, using DirectSound output");
         REXLOG_INFO("  Game directory: {}", game_dir.string());
         if (FILE* ff = std::fopen("fma_crt", "rb")) {
             std::fclose(ff);
@@ -545,7 +588,7 @@ public:
             REXLOG_INFO("Hardware: CPU {} cores / {} threads, RAM {} MB | GPU '{}' (vendor {:04X}), {} MB VRAM, "
                         "{} MB shared{} | {} Direct3D 12 adapter(s)",
                         hw.physical_cores, hw.logical_cpus, hw.total_ram_mb, hw.adapter_name, hw.vendor_id,
-                        hw.dedicated_vram_mb, hw.shared_mem_mb, hw.integrated ? " (integrated)" : "",
+                        hw.dedicated_vram_mb, hw.shared_mem_mb, hw.integrated ? " (integrated)" : hw.unified_memory ? " (unified)" : "",
                         hw.adapter_count);
             // Two GPUs (hybrid laptop): render on the one with the most VRAM,
             // not simply the first one DXGI lists (usually the integrated one).
@@ -634,6 +677,36 @@ public:
             }
             sr::SetMouseSensitivity(sensitivity);
         }
+        {
+            // Output volume from "audio_gain.txt" next to the exe (1.0 = as the
+            // game mixes it). The stereo fold clamps at full scale, so a mix
+            // that runs hot distorts; a gain below 1 leaves headroom.
+            double gain = 1.0;
+            if (FILE* gf = std::fopen("audio_gain.txt", "rb")) {
+                double v = 0;
+                if (std::fscanf(gf, "%lf", &v) == 1 && v >= 0.05 && v <= 2.0) gain = v;
+                std::fclose(gf);
+            }
+            rex::audio::SetOutputGain(float(gain));
+            // Stereo fold weights from "audio_fold.txt": centre surround lfe
+            // (defaults 0.707 0.707 0). The game's menu music is spread over
+            // the centre and surround channels; folding those onto the fronts
+            // can colour the sound on stereo speakers.
+            if (FILE* ff = std::fopen("audio_fold.txt", "rb")) {
+                double c = 0, sr_w = 0, l = 0;
+                if (std::fscanf(ff, "%lf %lf %lf", &c, &sr_w, &l) == 3 && c >= 0 && c <= 2 && sr_w >= 0 && sr_w <= 2 &&
+                    l >= 0 && l <= 2) {
+                    rex::audio::StereoFold fold;
+                    fold.center = float(c);
+                    fold.surround = float(sr_w);
+                    fold.lfe = float(l);
+                    rex::audio::SetStereoFold(fold);
+                    REXLOG_INFO("Audio stereo fold: centre {:.2f} surround {:.2f} lfe {:.2f}", c, sr_w, l);
+                }
+                std::fclose(ff);
+            }
+            REXLOG_INFO("Audio output gain: {:.2f}", gain);
+        }
         // Xbox Live sign-in: the game's Xbox Live menus (Quick / Custom Match,
         // party, leaderboards) run over Epic Online Services, so the profile
         // counts as signed in whenever online play (the Epic DLL from the
@@ -685,7 +758,8 @@ public:
             // Without the file: 1x on weak GPUs (less than 3 GB VRAM or
             // integrated), 2x otherwise.
             const sr::HwProfile& hw = sr::GetHwProfile();
-            int scale = hw.weak_gpu() ? 1 : 2;
+            // 1x on Apple silicon too: measured on an M2 Pro, 2x is GPU-bound at ~40 fps.
+            int scale = hw.weak_gpu() || hw.unified_memory ? 1 : 2;
             bool scale_from_file = false;
             if (FILE* rf = std::fopen("res_scale.txt", "rb")) {
                 int v = 0;
@@ -719,6 +793,21 @@ public:
                 REXLOG_INFO("Texture cache limits: {} / {} MB (GPU budget {} MB)", soft, hard, budget);
             }
             rex::cvar::SetFlagByName("d3d12_tiled_shared_memory", "false");
+            // Anti-aliasing of the finished frame. The 2x draw resolution smooths
+            // edges on PCs; on Apple silicon the game draws at 1x (see above), so
+            // the GPU backend's FXAA pass is on there instead. "aa.txt" next to
+            // the exe: none, fxaa or fxaa_extreme.
+            {
+                std::string aa = hw.unified_memory ? "fxaa" : "none";
+                if (FILE* af = std::fopen("aa.txt", "rb")) {
+                    char buf[32] = {};
+                    if (std::fscanf(af, "%31s", buf) == 1) aa = buf;
+                    std::fclose(af);
+                }
+                if (aa != "none" && aa != "fxaa" && aa != "fxaa_extreme") aa = "none";
+                rex::cvar::SetFlagByName("swap_post_effect", aa);
+                REXLOG_INFO("Anti-aliasing: {}", aa);
+            }
             // Host RAM cache for repeated immutable packfile reads. Grow on
             // demand, keeping the Xbox guest address space and GPU budgets intact.
             int ram_cache_mb = 256;
@@ -860,6 +949,32 @@ public:
 #endif
         // Code and script mods start once the executable is in memory.
         wml::Start(runtime_->memory()->virtual_membase());
+        // Picture (the GPU backend's Modern Look pass, as mods use with
+        // set_look). On Apple silicon the game draws at 1x with FXAA, so a
+        // little sharpening and contrast are on by default there. "look.txt"
+        // next to the exe sets the 14 values (see wml.h set_look), "off" = none.
+        {
+            const sr::HwProfile& hw = sr::GetHwProfile();
+            std::vector<float> look;
+            if (hw.unified_memory) look = {0.5f, 0.0f, 0.7f, 0.0f, 1.04f, 1.0f, 0.12f, 0.15f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 8.0f};
+            if (FILE* lf = std::fopen("look.txt", "rb")) {
+                char word[16] = {};
+                if (std::fscanf(lf, "%15s", word) == 1 && std::strcmp(word, "off") == 0) {
+                    look.clear();
+                } else {
+                    std::rewind(lf);
+                    std::vector<float> values;
+                    float v = 0.0f;
+                    while (values.size() < 14 && std::fscanf(lf, "%f", &v) == 1) values.push_back(v);
+                    if (values.size() >= 13) look = values;
+                }
+                std::fclose(lf);
+            }
+            if (!look.empty()) {
+                wml::SetLook(look.data(), int(look.size()));
+                REXLOG_INFO("Picture: sharpen {:.2f} contrast {:.2f} vibrance {:.2f}", look[0], look[4], look[6]);
+            }
+        }
         // Online fair play: modded or not, cheat-tool watch, online notices.
         sr::StartOnlineIntegrity(exe_dir);
         // Discord status ("Playing Saints Reborn", what and how long).

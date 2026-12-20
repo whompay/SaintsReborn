@@ -1,0 +1,65 @@
+# Saints Reborn on a Mac
+
+Saints Reborn runs on an Apple silicon Mac through Apple's free Game Porting Toolkit (Wine with D3DMetal). The setup
+builds the same Windows game as on a PC, on your own Mac from your own disc, and adds a **Saints Reborn** app that
+opens the mod loader.
+
+## What you need
+
+- A Mac with Apple silicon (M1 or newer), macOS 14 or newer
+- Your own Saints Row (Xbox 360) disc image (`.iso`)
+- About 15 GB of free disk space
+
+## Install
+
+1. Download **SaintsReborn-Mac-Setup.zip** from the
+   [latest release](https://github.com/whompay/SaintsReborn/releases/latest) and unpack it.
+2. Right-click **Install Saints Reborn** and choose **Open**. If macOS says it cannot be opened, go to
+   **System Settings > Privacy & Security**, scroll down and click **Open Anyway**.
+3. Choose your disc image when asked, then let it work. It installs Rosetta 2 and Homebrew if they are missing,
+   downloads the build tools and builds the game. That takes about an hour, and it may ask for your Mac password once.
+4. Open **Saints Reborn** in the `SaintsReborn` folder in your home folder, tick your mods and press **Play**.
+
+### With Terminal
+
+```bash
+git clone https://github.com/whompay/SaintsReborn.git ~/SaintsReborn
+~/SaintsReborn/scripts/setup-mac.sh --iso "/path/to/Saints Row.iso" --accept-license
+```
+
+`--accept-license` accepts Microsoft's license for the C++ files the build uses.
+[Homebrew](https://brew.sh) must be installed first.
+
+## Update
+
+Double-click **Update Saints Reborn** in `~/SaintsReborn`. Only what changed is rebuilt; saves and the mod list are
+kept.
+
+## Playing
+
+Controls, mods and co-op are as on Windows. Keys that need no fn: **Option+Enter** fullscreen / window, **`** (under
+Esc) frame rate counter, **P** frame rate cap (30 / 60 / 90 / 120 / off), **V** first person view. F11, F1 and F10 do
+the same as on Windows.
+
+Saves are in `~/SaintsReborn/dist/game`.
+
+On a Mac the game draws at 1x resolution with FXAA and a little sharpening by default. To change that, put files next
+to `saintsrow.exe` in `dist`: `aa.txt` containing `none`, `fxaa` or `fxaa_extreme`, and `look.txt` containing `off`
+(or the 14 picture values mods use with `set_look`).
+
+Co-op by direct IP needs macOS's Local Network permission for the app; join codes work without it.
+
+## What is Mac-specific
+
+| Part | What |
+|---|---|
+| `scripts/setup-mac.sh` | The setup: tools, the SDK with `patches/rexglue-sdk.patch` then `patches/mac/*.patch`, the game, the online pack, the app |
+| `scripts/mac/` | The app's launcher, the app builder, the release ZIP, the online pack's stamp and install, a performance summary of a session's log |
+| `patches/mac/` | SDK changes only the Mac build applies: a texture copy fix, and the picture passes as pixel shaders (Wine's shader compiler) |
+| `project/src/kbm.cpp` | Raw mouse input with the cursor pinned, under Wine only |
+| `project/src/main.cpp` | DirectSound audio under Wine, the Mac keys, FXAA and 1x draw resolution on Apple silicon |
+| `project/src/hw_profile.cpp` | The GPU memory budget on Apple silicon (one pool for CPU and GPU) |
+
+The source changes are chosen at run time (Wine, Apple silicon), so the Windows game is the same build as before.
+
+The release ZIP is made with `scripts/mac/make_release.sh` (it holds only `Install Saints Reborn.command`).
