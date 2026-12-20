@@ -108,10 +108,8 @@ bool CoopConnected() {
 
 std::string MyName() {
   std::string n = rex::cvar::GetFlagByName("xam_player_name");
-  if (n.empty()) {
-    const char* env = std::getenv("USERNAME");
-    n = env && *env ? env : "Player";
-  }
+  // (Not the Windows account name: it is often a real name, and the whole session reads it.)
+  if (n.empty()) n = "Player";
   return n.substr(0, 15);
 }
 

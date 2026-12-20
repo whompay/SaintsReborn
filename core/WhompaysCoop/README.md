@@ -11,12 +11,15 @@ Two players, each with their own Saints Reborn install.
 ## Playing over the internet (Radmin VPN)
 
 1. Both install Radmin VPN and join the same network.
-2. Host: load a save and press **F6**, then **1** (direct host). (Pause >
+2. Host: load a save and press **F6** (the co-op overlay: text at the top
+   left of the screen), then **1** (direct host). (Pause >
    Options > **Host Co-op** hosts online with a join code instead, see below.)
 3. Joiner: on the main menu pick **Join Co-op**, type the host's Radmin IP
    (the 26.x.x.x address), pick a save to load; it joins once the save is in.
    (Or in game: pause > Options > **Join Co-op**.) End or leave from the same
-   place (**End Co-op** / **Leave Co-op**). F6 with 1/2/3 still works too.
+   place (**End Co-op** / **Leave Co-op**). F6 with 1/2/3 still works too:
+   the number keys only act while the overlay is on screen (F6 closes it, and
+   it closes by itself once connected).
    If Windows Firewall asks about saintsrow.exe, allow it on private and public
    networks. UDP port 27015 is used.
 
@@ -53,9 +56,20 @@ Two players, each with their own Saints Reborn install.
 Settings are in `mod.ini`. Each game writes `coop-<number>.log` here; send
 those along when reporting a problem.
 
+## Missions and activities count for every player
+
+- `mission_credit = 1`: another player's hits land on the people a mission makes invulnerable "except to the player"
+  (the kill targets of the first Vice Kings and Los Carnales missions). Before, only the host could kill them.
+- `activity_scores = 1`: in Insurance Fraud and Mayhem every player's points go to the host's score, and every game
+  shows that score.
+- `mission_crew_cars = 1` (experimental, off): a mission car with one of the mission's people in it shows on the other
+  games, which hide their own copy of it, so a joiner gets into the host's car and no second car appears.
+
+Each writes `Mission credit: ...` lines to the log.
+
 ## Online (join code) - 1.50
 
-- Host: pause > Options > **Host Co-op** (or F6, then **4**). After a few seconds the overlay shows a **join code** (6 letters/digits).
+- Host: pause > Options > **Host Co-op** (or F6, then **4**). After a few seconds a message on screen (and the F6 overlay while it is open) shows a **join code** (6 letters/digits).
 - Joiner: **Join Co-op** (main menu or pause > Options) and type the code instead of an IP.
 - No port forwarding or VPN needed: it goes through Epic Online Services (free; no Epic account needed). The `eos` folder and `eos.ini` must be next to the DLL.
 - An IP address in `join_ip.txt` still joins directly like before (1 = host direct).
