@@ -2323,6 +2323,15 @@ PPC_FUNC(sub_8211D940) {
 //    becomes an ordinary one. A stale extra chunk (far behind) is unloaded
 //    for the next. Air view only, not in multiplayer, one request at a time.
 //    File "chunk_prefetch_off" = off.
+//    Interiors (#21, falling into limbo entering the Fox Drive steel mill):
+//    an interior chunk (flag 0x40, e.g. sr_chunk18_steelmill) streams by its
+//    trigger box or a script's load_chunks into its own pool, and our 56 MB
+//    request queued in front of it or an unload of ours can make it late, so
+//    its floor is not there when the player walks in. So the prefetch stands
+//    down (no request, no adoption, no unload of ours; a hidden extra chunk
+//    stays hidden) while an interior is loading or loaded, for 10 s after the
+//    game asked for any chunk that is not a main city chunk, and while a
+//    mission runs (0x82B3106C, the current mission slot).
 namespace chunk_prefetch {
 constexpr uint32_t kList = 0x829A97E8;  // +0 count, +8 main count, +16 chunk pointers
 bool MainChunkName(const std::string& n) {
@@ -2388,11 +2397,38 @@ extern "C" void __imp__sub_8211D060(PPCContext& ctx, uint8_t* base);
 namespace chunk_prefetch {
 bool own_call = false;
 std::chrono::steady_clock::time_point last_game_request{};
+std::chrono::steady_clock::time_point last_interior_request{};  // the game asked for a chunk that is not sr_chunkNN[x]
+std::string interior_request;
+constexpr uint32_t kMissionSlot = 0x82B3106C;  // current mission slot, 0 in free roam
+bool stood_down = false;
+int stand_down_lines = 0;
+// Why the prefetch stands down now ("" = it doesn't).
+std::string StandDownReason(uint8_t* base) {
+    const uint32_t n = std::min<uint32_t>(Rd32(base, kList), 64);
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t c = Rd32(base, kList + 16 + i * 4);
+        if (c && (base[c + 20] & 0x40))
+            return "interior " + air_flicker::ChunkName(base, c) + ((base[c + 20] & 0x20) ? " loading" : " loaded");
+    }
+    if (std::chrono::steady_clock::now() - last_interior_request < std::chrono::seconds(10))
+        return "the game asked for " + interior_request;
+    if (Rd32(base, kMissionSlot) != 0) return "a mission is running";
+    return {};
 }
+}  // namespace chunk_prefetch
 PPC_FUNC(sub_82512C30) {
     const bool game = !chunk_prefetch::own_call;
+    // r3 = the chunk's name. Anything but a main city chunk or its low-detail
+    // copy is an interior (or a script's chunk): noted for the prefetch.
+    std::string name;
+    if (game) name = chunk_prefetch::GuestString(base, ctx.r3.u32);
     __imp__sub_82512C30(ctx, base);
     if (game && int32_t(ctx.r3.u32) >= 0) chunk_prefetch::last_game_request = std::chrono::steady_clock::now();
+    if (game && !name.empty() && !chunk_prefetch::MainChunkName(name) &&
+        !(name.size() > 3 && name.compare(name.size() - 3, 3, "_al") == 0)) {
+        chunk_prefetch::last_interior_request = std::chrono::steady_clock::now();
+        chunk_prefetch::interior_request = name;
+    }
 }
 extern "C" void __imp__sub_82510A58(PPCContext& ctx, uint8_t* base);
 PPC_FUNC(sub_82510A58) {
@@ -2462,6 +2498,20 @@ PPC_FUNC(sub_82510A58) {
         }
     }
     if (std::chrono::steady_clock::now() - last_game_request < std::chrono::seconds(4)) streaming = true;
+    // Interiors and missions: see the section comment. Only looked at while the
+    // prefetch can act (air view, or a chunk of ours requested or loaded).
+    bool stand_down = false;
+    if (far_clip::g_air_view || extra_chunk || !pending.empty()) {
+        const std::string why = StandDownReason(base);
+        stand_down = !why.empty();
+        if (stand_down != stood_down) {
+            stood_down = stand_down;
+            if (stand_down_lines++ < 200) {
+                if (stand_down) REXLOG_INFO("Chunk prefetch: standing down ({})", why);
+                else REXLOG_INFO("Chunk prefetch: back on");
+            }
+        }
+    }
     auto run_unload = [&](int32_t index, const char* why, const std::string& name) {
         PPCContext saved = ctx;
         ctx.r3.u64 = uint32_t(index);
@@ -2500,7 +2550,7 @@ PPC_FUNC(sub_82510A58) {
     }
     // The third pool is free again once nothing of ours is in it.
     if (!extra_chunk && pending.empty()) chunk_pool::reserved = 0;
-    if (extra_chunk && !streaming) {
+    if (extra_chunk && !streaming && !stand_down) {
         const bool wanted = BoxDistance(base, extra_name, cx, cy, cz, true) == 0.0f ||
                             BoxDistance(base, extra_name, px, py, pz, true) == 0.0f;
         if (wanted) {
@@ -2539,7 +2589,7 @@ PPC_FUNC(sub_82510A58) {
         base[extra_chunk + 20] = uint8_t((base[extra_chunk + 20] & ~0x80) | (saved_flags & 0x80));
         Wr32(base, kList + 8, Rd32(base, kList + 8) + 1);
     }
-    if (!far_clip::g_air_view) return;
+    if (!far_clip::g_air_view || stand_down) return;
     // Camera velocity (sampled every 250 ms).
     static float lx = 0, lz = 0, vx = 0, vz = 0;
     static auto lt = std::chrono::steady_clock::time_point{};
