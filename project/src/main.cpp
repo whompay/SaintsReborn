@@ -67,14 +67,22 @@ void StartPgoWriter() {
 // DirectSound output has none. SDL reads its environment once, at its first
 // use, so this runs before main(). File "audio_wasapi" next to the exe = SDL's
 // default output.
-static bool g_wine = false;   // running under Wine (macOS, Linux)
+static bool g_wine = false;   // running under Wine on a Mac (not Proton or Wine on Linux)
 static bool g_wine_directsound = false;
 #ifdef _WIN32
 #include <windows.h>
 namespace {
 struct WineAudioSetup {
     WineAudioSetup() {
-        if (!GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version")) return;
+        // Mac hosts only: Proton and Wine on Linux report wine_get_version too, and
+        // keep SDL's own audio output and their function keys.
+        typedef void(__cdecl * WineGetHostVersion)(const char** sysname, const char** release);
+        auto host_version = reinterpret_cast<WineGetHostVersion>(
+            GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_host_version"));
+        const char* sysname = nullptr;
+        const char* release = nullptr;
+        if (host_version) host_version(&sysname, &release);
+        if (!sysname || std::strcmp(sysname, "Darwin") != 0) return;
         g_wine = true;
         if (GetFileAttributesW(L"audio_wasapi") != INVALID_FILE_ATTRIBUTES) return;
         if (GetEnvironmentVariableA("SDL_AUDIO_DRIVER", nullptr, 0)) {

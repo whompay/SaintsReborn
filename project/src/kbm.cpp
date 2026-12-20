@@ -198,9 +198,19 @@ LRESULT CALLBACK RawMouseProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+// Wine on a Mac host only: Proton and Wine on Linux have wine_get_version too, and
+// their cursor warps don't drop movement, so they keep the normal path.
 bool UnderWine() {
-  static const bool wine = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr;
-  return wine;
+  static const bool mac = [] {
+    typedef void(__cdecl * WineGetHostVersion)(const char** sysname, const char** release);
+    auto host_version = reinterpret_cast<WineGetHostVersion>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_host_version"));
+    const char* sysname = nullptr;
+    const char* release = nullptr;
+    if (host_version) host_version(&sysname, &release);
+    return sysname && std::strcmp(sysname, "Darwin") == 0;
+  }();
+  return mac;
 }
 
 void StartRawMouse() {
