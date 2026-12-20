@@ -54,7 +54,7 @@ Downloaded by CMake when the game is built (`build/game/_deps`):
 | Project | License |
 |---|---|
 | [Lua](https://www.lua.org) 5.4 | MIT |
-| [MinHook](https://github.com/TsudaKageyu/minhook) | BSD-2-Clause |
+| [MinHook](https://github.com/TsudaKageyu/minhook) | BSD-2-Clause (with `patches/minhook-trampoline.patch` applied) |
 
 ## ReXGlue SDK dependencies
 

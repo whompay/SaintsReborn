@@ -1,0 +1,28 @@
+diff --git a/src/trampoline.c b/src/trampoline.c
+index d4d6f99..3155f88 100644
+--- a/src/trampoline.c
++++ b/src/trampoline.c
+@@ -125,9 +125,20 @@ BOOL CreateTrampolineFunction(PTRAMPOLINE ct)
+         ULONG_PTR pOldInst = (ULONG_PTR)ct->pTarget     + oldPos;
+         ULONG_PTR pNewInst = (ULONG_PTR)ct->pTrampoline + newPos;
+ 
+-        copySize = HDE_DISASM((LPVOID)pOldInst, &hs);
+-        if (hs.flags & F_ERROR)
+-            return FALSE;
++        // Saints Reborn: once 5 bytes are copied, only the jump back to the target
++        // is left to write, so don't decode the next instruction. HDE64 doesn't know
++        // AVX (VEX) instructions, and many recompiled functions have one right after
++        // a short prologue; decoding it first made those functions unhookable.
++        if (oldPos >= sizeof(JMP_REL))
++        {
++            hs.len = 0;
++        }
++        else
++        {
++            copySize = HDE_DISASM((LPVOID)pOldInst, &hs);
++            if (hs.flags & F_ERROR)
++                return FALSE;
++        }
+ 
+         pCopySrc = (LPVOID)pOldInst;
+         if (oldPos >= sizeof(JMP_REL))

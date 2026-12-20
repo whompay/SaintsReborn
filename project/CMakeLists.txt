@@ -28,10 +28,18 @@ FetchContent_Declare(lua
     GIT_TAG v5.4.7
     GIT_SHALLOW TRUE
     SOURCE_SUBDIR no-cmake)
+# patches/minhook-trampoline.patch: MinHook decodes the instruction after the
+# bytes it moves to the trampoline before it checks it has enough of them. Its
+# decoder doesn't know AVX, so it refused hundreds of recompiled functions whose
+# short prologue is followed by an AVX instruction (camera manager 82109608).
+find_package(Git REQUIRED)
 FetchContent_Declare(minhook
     GIT_REPOSITORY https://github.com/TsudaKageyu/minhook.git
     GIT_TAG v1.3.4
     GIT_SHALLOW TRUE
+    PATCH_COMMAND ${CMAKE_COMMAND} -DGIT=${GIT_EXECUTABLE}
+        -DPATCH=${CMAKE_CURRENT_SOURCE_DIR}/../patches/minhook-trampoline.patch
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/apply_patch.cmake
     SOURCE_SUBDIR no-cmake)
 FetchContent_Declare(zlib
     GIT_REPOSITORY https://github.com/madler/zlib.git
