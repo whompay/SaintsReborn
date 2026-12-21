@@ -661,6 +661,8 @@ protected:
             if (FileExists("sync_gpu")) depth = 0;
             sr::SetSetting("gpu.xenos.sr_async_max_lag_us", std::to_string(max_lag_us));
             sr::SetSetting("gpu.xenos.sr_async_depth", std::to_string(depth));
+            gpu_queue_depth_ = depth;
+            gpu_max_lag_us_ = max_lag_us;
         }
 
 #ifdef _WIN32
@@ -702,6 +704,11 @@ protected:
         if (!sr::PlayerName().empty()) REXLOG_INFO("Player name: {}", sr::PlayerName());
         REXLOG_INFO("Texture cache limits: {} / {} MB", texture_soft_mb_, texture_hard_mb_);
         REXLOG_INFO("Draw resolution scale: {}x", res_scale_);
+#if SR_GPU_DIRECT_SUBMIT
+        REXLOG_INFO("GPU command queue depth: {}, max lag {} us", gpu_queue_depth_, gpu_max_lag_us_);
+#else
+        REXLOG_INFO("GPU: the SDK executes the game's ring buffer (SR_GPU_DIRECT_SUBMIT off)");
+#endif
         if (FileExists("test_high_base"))
             REXLOG_INFO("test_high_base: usual guest memory address {}", high_base_taken_ ? "taken" : "was already in use");
 #ifdef _WIN32
@@ -894,6 +901,7 @@ private:
     int gpu_adapter_ = -1;
     const char* live_reason_ = nullptr;
     int res_scale_ = 1;
+    int gpu_queue_depth_ = 0, gpu_max_lag_us_ = 0;
     uint64_t texture_soft_mb_ = 0, texture_hard_mb_ = 0;
     bool high_base_taken_ = false;
 #ifdef _WIN32

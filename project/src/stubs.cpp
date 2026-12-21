@@ -15,6 +15,11 @@
 #include "sr_runtime.h"
 
 #include <rex/logging/log_category.h>
+#if SR_GPU_DIRECT_SUBMIT
+#include <rex/gpu/graphics_system.h>
+#include <rex/kernel/heap.h>
+#include <rex/kernel/thread_state.h>
+#endif
 
 #include <intrin.h>
 #include <atomic>
@@ -224,7 +229,7 @@ PPC_FUNC(sub_825E54A8) {
 #if SR_GPU_DIRECT_SUBMIT
     // Command buffers run on the GPU thread while the game carries on; keep
     // at most one frame of them queued.
-    REX_KERNEL_STATE()->emulator()->graphics_system()->SubmitCommandStream(nullptr, 1);
+    if (auto* graphics = REX_GRAPHICS()) graphics->SubmitCommandStream(nullptr, 1);
 #endif
     sr::PerfFrameEnd();
 }
@@ -554,10 +559,21 @@ PPC_FUNC(sub_82604C10) {
 // buffer while the GPU thread executes this one. The frame-boundary and
 // read-back waits below keep the GPU from falling further behind.
 
+// The guest memory of the calling thread (a game thread here).
+static rex::kernel::GuestAddressSpace* AddressSpace() {
+    auto* state = rex::kernel::ThreadState::Get();
+    return state ? state->GetAddressSpace() : nullptr;
+}
+
 // Ring buffer / render-state init. The main loop re-enters it every frame,
 // but it must run once: later calls return the first call's result. After the
-// real init, copy the primary ring's ME_INIT header to its physical backing,
-// zero the rest, and register the ring and read-pointer write-back with the GPU.
+// real init, give the GPU a primary ring of its own holding only D3D's
+// ME_INIT header (the rest zero), and register it and the read-pointer
+// write-back. Every command buffer reaches the GPU through
+// SubmitCommandStream, so whatever D3D still writes into its own ring (the
+// tile selects forwarded below) must not run a second time. (On v0.10 the GPU
+// read a physical copy of the ring that D3D's writes never reached; on v0.15
+// both views are the same memory.)
 extern "C" void __imp__sub_825D3DA8(PPCContext& ctx, uint8_t* base);
 PPC_FUNC(sub_825D3DA8) {
     static bool init_done = false;
@@ -577,25 +593,27 @@ PPC_FUNC(sub_825D3DA8) {
     if (ring == 0) {
         return;
     }
-    auto* ks = REX_KERNEL_STATE();
-    auto* gs = ks->emulator()->graphics_system();
-    const uint32_t ring_phys = ks->memory()->GetPhysicalAddress(ring);
-    if (ring_phys == UINT32_MAX) {
+    auto* memory = AddressSpace();
+    auto* graphics = REX_GRAPHICS();
+    if (!memory || !graphics) {
         return;
     }
     constexpr uint32_t kRingBytes = 0x8000;
     constexpr uint32_t kMeInitBytes = 31 * 4;
-    uint8_t* ring_virt_host = ks->memory()->TranslateVirtual(ring);
-    uint8_t* ring_phys_host = ks->memory()->TranslatePhysical(ring_phys);
-    if (ring_virt_host && ring_phys_host) {
-        memcpy(ring_phys_host, ring_virt_host, kMeInitBytes);
-        memset(ring_phys_host + kMeInitBytes, 0, kRingBytes - kMeInitBytes);
+    const uint32_t gpu_ring = memory->SystemHeapAlloc(kRingBytes, 0x1000, rex::kernel::kSystemHeapPhysical);
+    const uint32_t gpu_ring_phys = gpu_ring ? memory->GetPhysicalAddress(gpu_ring) : UINT32_MAX;
+    if (gpu_ring_phys == UINT32_MAX) {
+        REXLOG_ERROR("GPU ring: no physical memory for it; the GPU runs D3D's ring");
+        return;
     }
-    gs->InitializeRingBuffer(ring_phys, 12);
+    uint8_t* gpu_ring_host = memory->TranslateVirtual(gpu_ring);
+    std::memcpy(gpu_ring_host, memory->TranslateVirtual(ring), kMeInitBytes);
+    std::memset(gpu_ring_host + kMeInitBytes, 0, kRingBytes - kMeInitBytes);
+    graphics->InitializeRingBuffer(gpu_ring_phys, 12);
     if (rptr_writeback) {
-        const uint32_t wb_phys = ks->memory()->GetPhysicalAddress(rptr_writeback);
+        const uint32_t wb_phys = memory->GetPhysicalAddress(rptr_writeback);
         if (wb_phys != UINT32_MAX) {
-            gs->EnableReadPointerWriteBack(wb_phys, 6);
+            graphics->EnableReadPointerWriteBack(wb_phys, 6);
         }
     }
 }
@@ -635,10 +653,11 @@ PPC_FUNC(sub_825D3218) {
         if (bridge_lock) native_renderer_bridge::LockSubmit();  // walk + submit in one order (verification only)
         native_renderer_bridge::OnKick(base, ctx.r3.u32, gpu_addr, dwords);
     }
-    auto* ks = REX_KERNEL_STATE();
-    if (dwords && dwords < 0x400000u) {
-        const uint8_t* host = ks->memory()->TranslatePhysical(gpu_addr & 0x1FFFFFFFu);
-        ks->emulator()->graphics_system()->SubmitCommandStream(host, dwords * 4u);
+    auto* memory = AddressSpace();
+    auto* graphics = REX_GRAPHICS();
+    if (dwords && dwords < 0x400000u && memory && graphics) {
+        // gpu_addr is the GPU (physical) address D3D put in the descriptor.
+        graphics->SubmitCommandStream(memory->TranslatePhysical<const uint8_t*>(gpu_addr), dwords * 4u, gpu_addr);
     }
     if (bridge_lock) [[unlikely]] native_renderer_bridge::UnlockSubmit();
     g_submitted_ibs.fetch_add(1);
@@ -673,8 +692,9 @@ PPC_FUNC(sub_825DF0B8) {
         native_renderer_bridge::OnTileSelect(words, n);
     }
     if (bridge_on) [[unlikely]] native_renderer_bridge::OnTileSubmit();  // right before the submission
-    REX_KERNEL_STATE()->emulator()->graphics_system()->SubmitCommandStream(
-        reinterpret_cast<const uint8_t*>(words), n * 4u);
+    if (auto* graphics = REX_GRAPHICS()) {
+        graphics->SubmitCommandStream(reinterpret_cast<const uint8_t*>(words), n * 4u);
+    }
     if (bridge) [[unlikely]] native_renderer_bridge::UnlockSubmit();
 }
 
@@ -793,16 +813,15 @@ PPC_FUNC(sub_825DF2C0) {
 }
 
 // Tile-bounds consumer: walks a chain of screen-bound record blocks (r4)
-// terminated by 0xC0000000.
-//  1. Validate the chain first and cut it at the first bad link, since a
-//     broken link would make the walk run forever; skip the call entirely if
-//     the first block is bad.
-//  2. Copy completed extent results from each record's physical (GPU-written)
-//     view to its virtual view, which is what the CPU code reads.
+// terminated by 0xC0000000. Validate the chain first and cut it at the first
+// bad link, since a broken link would make the walk run forever; skip the call
+// entirely if the first block is bad. (v0.10 also copied the GPU-written
+// extents from the physical to the virtual view; on v0.15 both views are the
+// same memory.)
 extern "C" void __imp__sub_825DF608(PPCContext& ctx, uint8_t* base);
 PPC_FUNC(sub_825DF608) {
     // Reads results the GPU writes: let queued command buffers finish first.
-    REX_KERNEL_STATE()->emulator()->graphics_system()->SubmitCommandStream(nullptr, 0);
+    if (auto* graphics = REX_GRAPHICS()) graphics->SubmitCommandStream(nullptr, 0);
     auto IsBadBlock = [](uint32_t block, uint32_t end) {
         return end < block + 4 || end - block > 0x100000 || ((end - block - 4) & 15);
     };
@@ -820,29 +839,6 @@ PPC_FUNC(sub_825DF608) {
         }
         link = end;
         b = GRd32(base, end);
-    }
-
-    auto* memory = REX_KERNEL_STATE()->memory();
-    uint32_t block = ctx.r4.u32;
-    for (uint32_t blocks = 0; block && block != 0xC0000000u && blocks < 256; ++blocks) {
-        const uint32_t end = GRd32(base, block);
-        if (IsBadBlock(block, end)) break;
-        for (uint32_t record = block + 4; record < end; record += 16) {
-            const uint32_t va = record + 4;
-            const uint32_t pa = memory->GetPhysicalAddress(va);
-            if (pa == UINT32_MAX) continue;
-            auto* cpu = memory->TranslateVirtual<uint8_t*>(va);
-            const auto* gpu = memory->TranslatePhysical<const uint8_t*>(pa);
-            // Completed extent result: minX=0/maxX=1024/minY=0/maxY=1024 (BE halfwords).
-            const uint8_t expected[12] = {0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 0, 1};
-            if (!std::memcmp(gpu, expected, sizeof(expected)) &&
-                std::memcmp(cpu, gpu, sizeof(expected))) {
-                std::memcpy(cpu, gpu, sizeof(expected));
-            }
-        }
-        const uint32_t next = GRd32(base, end);
-        if (next == block) break;
-        block = next;
     }
     __imp__sub_825DF608(ctx, base);
 }

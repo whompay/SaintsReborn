@@ -1,0 +1,77 @@
+From 9fd48f9e5cffc41ff6af2f003f287d2686edd777 Mon Sep 17 00:00:00 2001
+From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 00:22:16 -0700
+Subject: [PATCH 20/21] Saints Reborn: unit tests build and pass with the GPU
+ patches
+
+The test drivers implement SubmitCommandStream, and the test shared memory
+turns the content check off: its tests count the stock upload path, which
+the content check shortens for pages whose contents did not change.
+---
+ tests/unit/app/reload_test.cpp          | 1 +
+ tests/unit/gpu/gpu_test_double.h        | 4 ++++
+ tests/unit/gpu/graphics_system_test.cpp | 1 +
+ tests/unit/kernel/title_fakes.h         | 1 +
+ 4 files changed, 7 insertions(+)
+
+diff --git a/tests/unit/app/reload_test.cpp b/tests/unit/app/reload_test.cpp
+index a01bc889..84b96636 100644
+--- a/tests/unit/app/reload_test.cpp
++++ b/tests/unit/app/reload_test.cpp
+@@ -471,6 +471,7 @@ class SyncGraphics final : public rex::gpu::IXenosGraphicsDriver {
+   void EnableReadPointerWriteBack(rex::u32, rex::u32) override {}
+   rex::u32 ReadRegister(rex::u32) override { return 0; }
+   void WriteRegister(rex::u32, rex::u32) override {}
++  bool SubmitCommandStream(const rex::u8*, rex::u32, rex::u32) override { return false; }
+ };
+ 
+ std::unique_ptr<rex::IDriver> CreateSyncGraphics() {
+diff --git a/tests/unit/gpu/gpu_test_double.h b/tests/unit/gpu/gpu_test_double.h
+index d0799494..1fcc9e7a 100644
+--- a/tests/unit/gpu/gpu_test_double.h
++++ b/tests/unit/gpu/gpu_test_double.h
+@@ -65,6 +65,9 @@ class TestSharedMemory final : public rex::gpu::SharedMemory {
+   explicit TestSharedMemory(FakeTitleContext& title, rex::u32 sparse_granularity_log2 = UINT32_MAX)
+       : SharedMemory(title, title) {
+     InitializeCommon();
++    // Saints Reborn: the tests count the stock upload path; the content check skips uploads of
++    // pages whose contents did not change.
++    content_check_ = false;
+     if (sparse_granularity_log2 != UINT32_MAX) {
+       InitializeSparseHostGPUMemory(sparse_granularity_log2);
+     }
+@@ -73,6 +76,7 @@ class TestSharedMemory final : public rex::gpu::SharedMemory {
+   TestSharedMemory(rex::IPhysicalMemory& memory, rex::IPhysicalWriteWatch& watch)
+       : SharedMemory(memory, watch) {
+     InitializeCommon();
++    content_check_ = false;
+   }
+ 
+   rex::u32 PageSizeLog2() const { return GetPageSizeLog2(); }
+diff --git a/tests/unit/gpu/graphics_system_test.cpp b/tests/unit/gpu/graphics_system_test.cpp
+index c4606c12..5bbe2622 100644
+--- a/tests/unit/gpu/graphics_system_test.cpp
++++ b/tests/unit/gpu/graphics_system_test.cpp
+@@ -145,6 +145,7 @@ class FakeDriver final : public rex::gpu::IXenosGraphicsDriver {
+     g_fake.last_write_index = index;
+     g_fake.last_write_value = value;
+   }
++  bool SubmitCommandStream(const rex::u8*, rex::u32, rex::u32) override { return false; }
+ };
+ 
+ std::unique_ptr<rex::IDriver> CreateFake() {
+diff --git a/tests/unit/kernel/title_fakes.h b/tests/unit/kernel/title_fakes.h
+index bedf6311..b21a6087 100644
+--- a/tests/unit/kernel/title_fakes.h
++++ b/tests/unit/kernel/title_fakes.h
+@@ -121,6 +121,7 @@ class CountingGraphics final : public rex::gpu::IXenosGraphicsDriver {
+   void EnableReadPointerWriteBack(rex::u32, rex::u32) override {}
+   rex::u32 ReadRegister(rex::u32) override { return 0; }
+   void WriteRegister(rex::u32, rex::u32) override {}
++  bool SubmitCommandStream(const rex::u8*, rex::u32, rex::u32) override { return false; }
+ };
+ 
+ inline std::unique_ptr<rex::IDriver> CreateUI() {
+-- 
+2.55.0.windows.5
+

@@ -209,10 +209,10 @@ else()
     list(APPEND SAINTSROW_SOURCES src/online/eos_lan_off.cpp)
 endif()
 # The port's own GPU front end (stubs.cpp): each command buffer goes to the
-# GPU from the game's D3D layer instead of through the ring buffer. It needs
-# the command stream calls of the GPU patches to the SDK (stage 4 of the v0.15
-# port); without them the SDK executes the game's ring buffer.
-option(SR_GPU_DIRECT_SUBMIT "Hand command buffers to the GPU directly (needs the SDK's GPU patches)" OFF)
+# GPU from the game's D3D layer instead of through the ring buffer, as on
+# v0.10. It needs the command stream calls of the GPU patches to the SDK
+# (sdk-patches/20-gpu); OFF lets the SDK execute the game's ring buffer.
+option(SR_GPU_DIRECT_SUBMIT "Hand command buffers to the GPU directly (needs the SDK's GPU patches)" ON)
 add_library(saintsrow_common OBJECT ${SAINTSROW_SOURCES})
 rexglue_setup_host_library(saintsrow_common)
 target_include_directories(saintsrow_common PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../modding/include)
@@ -243,7 +243,8 @@ if(TARGET saintsrow_recompiled)
     endif()
 endif()
 target_include_directories(saintsrow PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../modding/include)
-target_compile_definitions(saintsrow PRIVATE _CRT_SECURE_NO_WARNINGS)
+target_compile_definitions(saintsrow PRIVATE _CRT_SECURE_NO_WARNINGS
+    SR_GPU_DIRECT_SUBMIT=$<BOOL:${SR_GPU_DIRECT_SUBMIT}>)
 target_compile_options(saintsrow PRIVATE ${SR_CODE_OPTIONS})
 target_link_libraries(saintsrow PRIVATE saintsrow_common winmm winhttp wml_lua wml_minhook wml_zlib)
 if(SR_PGO STREQUAL "gen")
