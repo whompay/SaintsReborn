@@ -1,0 +1,104 @@
+From 337cdb1c5e42649cf880f7a626b4167fb65801ee Mon Sep 17 00:00:00 2001
+From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:46:26 -0700
+Subject: [PATCH] Saints Reborn: present V-Sync apart from guest vblank pacing
+
+gpu.vsync drives both the guest's vertical blanks (gpu.vblank_rate, or a
+vblank every 1 ms when off) and whether presents wait for the display. The
+port keeps guest vblanks on (its frame-rate caps are vblank rates) and
+needs presents that do not wait, so the 90/120 caps work on a 60 Hz
+monitor. New setting gpu.xenos.sr_present_vsync (default true = stock
+behaviour); XenosGraphicsDriverBase::IsPresentVSyncEnabled() =
+gpu.vsync && sr_present_vsync is what the presenter's connection and stale
+checks read (D3D12 and Vulkan), so a change reconnects painting as a
+gpu.vsync change does. The vblank thread keeps reading gpu.vsync.
+---
+ src/gpu/xenos/host/presenter.cpp             | 6 +++---
+ src/gpu/xenos/xenos_graphics_driver_base.cpp | 4 ++++
+ src/gpu/xenos/xenos_graphics_driver_base.h   | 9 +++++++++
+ src/gpu/xenos/xenos_settings.h               | 3 +++
+ 4 files changed, 19 insertions(+), 3 deletions(-)
+
+diff --git a/src/gpu/xenos/host/presenter.cpp b/src/gpu/xenos/host/presenter.cpp
+index 6c478aa7..5c3a6ba9 100644
+--- a/src/gpu/xenos/host/presenter.cpp
++++ b/src/gpu/xenos/host/presenter.cpp
+@@ -165,7 +165,7 @@ void Presenter::PaintFromUIThread(bool force_paint) {
+       SetPaintModeFromUIThread(PaintMode::kUIThreadOnRequest);
+     }
+     if (surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedPaintable &&
+-        IsPaintConnectionVsyncStale(surface_paint_connection_vsync_, driver_.IsVSyncEnabled())) {
++        IsPaintConnectionVsyncStale(surface_paint_connection_vsync_, driver_.IsPresentVSyncEnabled())) {
+       surface_paint_connection_state_ = SurfacePaintConnectionState::kConnectedOutdated;
+     }
+     if (surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedOutdated) {
+@@ -623,7 +623,7 @@ void Presenter::UpdateSurfacePaintConnectionFromUIThread(bool* repaint_needed_ou
+     } else {
+       bool is_reconnect = IsConnectedSurfacePaintConnectionState(surface_paint_connection_state_);
+       bool is_vsync_implicit = false;
+-      surface_paint_connection_vsync_ = driver_.IsVSyncEnabled();
++      surface_paint_connection_vsync_ = driver_.IsPresentVSyncEnabled();
+       SurfacePaintConnectResult connect_result = ConnectOrReconnectPaintingToSurfaceFromUIThread(
+           *surface_, surface_width, surface_height,
+           surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedPaintable,
+@@ -738,7 +738,7 @@ bool Presenter::IsSurfaceOnMonitorFromUIThread() const {
+ Presenter::PaintResult Presenter::PaintAndPresent(bool execute_ui_drawers) {
+   REX_ASSERT(!(execute_ui_drawers && !is_in_ui_thread_paint_));
+   REX_ASSERT(surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedPaintable);
+-  if (IsPaintConnectionVsyncStale(surface_paint_connection_vsync_, driver_.IsVSyncEnabled())) {
++  if (IsPaintConnectionVsyncStale(surface_paint_connection_vsync_, driver_.IsPresentVSyncEnabled())) {
+     surface_paint_connection_state_ = SurfacePaintConnectionState::kConnectedOutdated;
+     return PaintResult::kNotPresentedConnectionOutdated;
+   }
+diff --git a/src/gpu/xenos/xenos_graphics_driver_base.cpp b/src/gpu/xenos/xenos_graphics_driver_base.cpp
+index 83ab9687..c9b497f6 100644
+--- a/src/gpu/xenos/xenos_graphics_driver_base.cpp
++++ b/src/gpu/xenos/xenos_graphics_driver_base.cpp
+@@ -117,6 +117,10 @@ bool XenosGraphicsDriverBase::IsVSyncEnabled() const {
+   return graphics_settings_ != nullptr ? graphics_settings_->vsync.Get() : true;
+ }
+ 
++bool XenosGraphicsDriverBase::IsPresentVSyncEnabled() const {
++  return IsVSyncEnabled() && sr_present_vsync.Get();
++}
++
+ u32 XenosGraphicsDriverBase::GetResolutionScaleX() const {
+   return static_cast<u32>(std::max<i32>(
+       1, graphics_settings_ != nullptr ? graphics_settings_->resolution_scale_x.Get() : 1));
+diff --git a/src/gpu/xenos/xenos_graphics_driver_base.h b/src/gpu/xenos/xenos_graphics_driver_base.h
+index b55cc45a..27125f32 100644
+--- a/src/gpu/xenos/xenos_graphics_driver_base.h
++++ b/src/gpu/xenos/xenos_graphics_driver_base.h
+@@ -113,6 +113,15 @@ class REX_GPU_XENOS_API XenosGraphicsDriverBase : public IXenosGraphicsDriver,
+    */
+   bool IsVSyncEnabled() const;
+ 
++  /**
++   * Reads gpu.vsync and gpu.xenos.sr_present_vsync.
++   *
++   * @return True when presents wait for the display refresh. The guest's vertical blanks follow
++   *         IsVSyncEnabled alone, so a title can keep its vblank pacing (gpu.vblank_rate) while
++   *         presents do not wait.
++   */
++  bool IsPresentVSyncEnabled() const;
++
+   /**
+    * Reads gpu.resolution_scale_x.
+    *
+diff --git a/src/gpu/xenos/xenos_settings.h b/src/gpu/xenos/xenos_settings.h
+index 283aea85..ae172387 100644
+--- a/src/gpu/xenos/xenos_settings.h
++++ b/src/gpu/xenos/xenos_settings.h
+@@ -21,6 +21,9 @@ namespace rex::gpu {
+ class XenosSettings : public SettingOwner {
+  public:
+   REX_SETTING(bool, present_letterbox, true, "Keep the title's aspect ratio when presenting");
++  REX_SETTING(bool, sr_present_vsync, true,
++              "Wait for the display refresh when presenting. Only applies while gpu.vsync is on; "
++              "the guest's vertical blanks keep following gpu.vsync and gpu.vblank_rate");
+   REX_SETTING(std::string, present_aspect, "",
+               "Aspect ratio to present at as W:H, such as 16:9. When empty, the image has the "
+               "ratio of the video mode. "
+-- 
+2.55.0.windows.5
+
