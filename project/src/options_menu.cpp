@@ -10,9 +10,10 @@
 // Right after the game adds the Mini Map View row, our rows are added with
 // selectors of our own in guest memory (so they sit above Restore to
 // Defaults). Left / right change a row's choice; most rows apply it at once
-// (polled from the input hook). Resolution applies with A / Enter: the
-// draw_resolution_scale cvars change and the D3D12 command processor rebuilds
-// its context with the new scale at the end of the frame (IssueSwap).
+// (polled from the input hook). Resolution applies with A / Enter: the D3D12
+// driver's RexSetDrawResolutionScale export has the command processor rebuild
+// its context with the new scale at the end of the frame (IssueSwap); the
+// gpu.resolution_scale settings themselves apply only at start-up.
 //
 // Settings are saved next to the exe and read at start-up:
 //   res_scale.txt (1-3), start_windowed (file = windowed), vsync (file = on),
@@ -27,6 +28,7 @@
 
 #include "coop_menu.h"
 #include "kbm.h"
+#include "native_renderer_bridge.h"
 #include "perf_monitor.h"
 #include "saintsrow_config.h"
 #include "saintsrow_init.h"
@@ -39,6 +41,8 @@
 #include <vector>
 
 #include <rex/logging/log_category.h>
+
+#include <windows.h>
 
 namespace {
 
@@ -209,6 +213,13 @@ std::vector<Row>& Rows() {
          g_running_scale = scale;
          sr::SetSetting("gpu.resolution_scale_x", std::to_string(scale));
          sr::SetSetting("gpu.resolution_scale_y", std::to_string(scale));
+         using SetScaleFn = void (*)(uint32_t, uint32_t);
+         if (HMODULE gpu = GetModuleHandleW(native_renderer_bridge::kGpuModule)) {
+           if (auto set_scale = reinterpret_cast<SetScaleFn>(
+                   reinterpret_cast<void*>(GetProcAddress(gpu, "RexSetDrawResolutionScale")))) {
+             set_scale(uint32_t(scale), uint32_t(scale));
+           }
+         }
        },
        true},
       {"Display Mode", {"Fullscreen", "Windowed"},
