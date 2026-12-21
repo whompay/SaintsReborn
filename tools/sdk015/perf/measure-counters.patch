@@ -1,0 +1,219 @@
+From e7e0c16138619a911261437c10ddb42f744e011e Mon Sep 17 00:00:00 2001
+From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:55:22 -0700
+Subject: [PATCH] MEASURE ONLY: host commit and packfile read counters (stage
+ 6, never exported)
+
+---
+ src/filesystem/host_layer.cpp | 52 ++++++++++++++++++++++++
+ src/kernel/memory.cpp         | 76 ++++++++++++++++++++++++++++++++---
+ 2 files changed, 122 insertions(+), 6 deletions(-)
+
+diff --git a/src/filesystem/host_layer.cpp b/src/filesystem/host_layer.cpp
+index 025c4b39..aff29bc8 100644
+--- a/src/filesystem/host_layer.cpp
++++ b/src/filesystem/host_layer.cpp
+@@ -1,6 +1,10 @@
+ #include "filesystem/host_layer.h"
+ 
+ #include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <mutex>
++#include <unordered_set>
+ #include <format>
+ #include <fstream>
+ #include <system_error>
+@@ -15,6 +19,7 @@
+ #include <rex/platform/file.h>
+ #include <rex/string/text.h>
+ #include <rex/string/path.h>
++#include <rex/logging/log_category.h>
+ 
+ namespace rex::filesystem {
+ 
+@@ -30,6 +35,46 @@ bool IsHostName(std::string_view name) {
+          std::ranges::none_of(name, [](char c) { return static_cast<u8>(c) < 0x20; });
+ }
+ 
++// MEASURE ONLY (stage 6): packfile reads and how many repeat an exact earlier read (what the v0.10
++// read cache could serve), logged every 10 s.
++struct MeasureReads {
++  std::mutex mutex;
++  std::unordered_set<u64> seen;
++  u64 reads = 0, bytes = 0, ns = 0, repeats = 0, repeat_bytes = 0, repeat_ns = 0;
++  std::chrono::steady_clock::time_point last{};
++};
++MeasureReads g_measure_reads;
++void MeasureNoteRead(const std::filesystem::path& path, u64 offset, u64 size, u64 ns) {
++  auto& m = g_measure_reads;
++  const u64 key = std::hash<std::wstring>{}(path.native()) ^ (offset * 0x9E3779B97F4A7C15ull) ^
++                  (size << 40);
++  std::lock_guard lock(m.mutex);
++  ++m.reads;
++  m.bytes += size;
++  m.ns += ns;
++  if (!m.seen.insert(key).second) {
++    ++m.repeats;
++    m.repeat_bytes += size;
++    m.repeat_ns += ns;
++  }
++  const auto now = std::chrono::steady_clock::now();
++  if (m.last == std::chrono::steady_clock::time_point{}) {
++    m.last = now;
++    return;
++  }
++  const double secs = std::chrono::duration<double>(now - m.last).count();
++  if (secs < 10.0) {
++    return;
++  }
++  REXFS_INFO(
++      "MEASURE packfile reads: {:.0f}/s ({:.2f} MB/s, {:.0f} us/s in ReadFile); exact repeats "
++      "{:.0f}/s ({:.2f} MB/s, {:.0f} us/s); {} distinct",
++      m.reads / secs, m.bytes / secs / 1048576.0, m.ns / secs / 1000.0, m.repeats / secs,
++      m.repeat_bytes / secs / 1048576.0, m.repeat_ns / secs / 1000.0, m.seen.size());
++  m.reads = m.bytes = m.ns = m.repeats = m.repeat_bytes = m.repeat_ns = 0;
++  m.last = now;
++}
++
+ class HostStream final : public NodeStream {
+  public:
+   HostStream(Access access, std::unique_ptr<HostFile> file)
+@@ -40,7 +85,14 @@ class HostStream final : public NodeStream {
+       return Err<size_t>(
+           BuildError(FileSystemError::kAccessDenied, "the file was opened without read"));
+     }
++    const auto measure_t0 = std::chrono::steady_clock::now();
+     REX_TRY(const size_t count, file_->Read(offset, buffer));
++    if (!CanWrite(access_) && file_->GetPath().extension() == ".vpp_xbox2") {
++      MeasureNoteRead(file_->GetPath(), offset, buffer.size(),
++                      static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                           std::chrono::steady_clock::now() - measure_t0)
++                                           .count()));
++    }
+     if (count == 0 && !buffer.empty()) {
+       return Err<size_t>(
+           BuildError(FileSystemError::kEndOfFile, "read starts at or past the end of the file"));
+diff --git a/src/kernel/memory.cpp b/src/kernel/memory.cpp
+index 05745444..5bc0a54d 100644
+--- a/src/kernel/memory.cpp
++++ b/src/kernel/memory.cpp
+@@ -13,6 +13,7 @@
+ #include <array>
+ #include <atomic>
+ #include <bit>
++#include <chrono>
+ #include <cstring>
+ #include <optional>
+ #include <span>
+@@ -949,6 +950,47 @@ static bool IsHostReadWrite(std::span<const PageEntry> pages) {
+ 
+ // The entry of a released page. The host memory stays committed with its protection, unless
+ // protect_on_release took the access away.
++// MEASURE ONLY (stage 6): host commit calls made and skipped, logged every 10 s.
++struct MeasureCommit {
++  std::atomic<u64> made{0}, skipped{0}, made_bytes{0}, skipped_bytes{0}, made_ns{0};
++  std::atomic<i64> last_ns{0};
++};
++MeasureCommit g_measure_commit;
++static i64 MeasureNowNs() {
++  return std::chrono::duration_cast<std::chrono::nanoseconds>(
++             std::chrono::steady_clock::now().time_since_epoch())
++      .count();
++}
++static void MeasureNoteCommit(bool skipped, u64 bytes, u64 ns) {
++  auto& m = g_measure_commit;
++  if (skipped) {
++    m.skipped.fetch_add(1, std::memory_order_relaxed);
++    m.skipped_bytes.fetch_add(bytes, std::memory_order_relaxed);
++  } else {
++    m.made.fetch_add(1, std::memory_order_relaxed);
++    m.made_bytes.fetch_add(bytes, std::memory_order_relaxed);
++    m.made_ns.fetch_add(ns, std::memory_order_relaxed);
++  }
++  const i64 now = MeasureNowNs();
++  i64 last = m.last_ns.load(std::memory_order_relaxed);
++  if (last == 0) {
++    m.last_ns.compare_exchange_strong(last, now);
++    return;
++  }
++  if (now - last < 10'000'000'000 || !m.last_ns.compare_exchange_strong(last, now)) {
++    return;
++  }
++  const double secs = double(now - last) / 1e9;
++  const u64 n_made = m.made.exchange(0), n_skipped = m.skipped.exchange(0);
++  const u64 made_bytes = m.made_bytes.exchange(0), skipped_bytes = m.skipped_bytes.exchange(0);
++  const u64 made_ns = m.made_ns.exchange(0);
++  DeferLog(rex::log::Level::kInfo,
++           "MEASURE host commit: made {:.0f}/s ({:.1f} MB/s, {:.0f} us/s in VirtualAlloc), skipped "
++           "{:.0f}/s ({:.1f} MB/s)",
++           n_made / secs, made_bytes / secs / 1048576.0, made_ns / secs / 1000.0, n_skipped / secs,
++           skipped_bytes / secs / 1048576.0);
++}
++
+ static PageEntry ReleasedPageEntry(PageEntry page_entry) {
+   PageEntry released{};
+   released.host_read_write =
+@@ -1282,15 +1324,26 @@ bool BaseHeap::AllocFixedLocked(u32 base_address, u32 size, u32 alignment, u32 a
+   const rex::memory::PageAccess host_access = HostAccessFor(*this, protect);
+   const bool tracks_host =
+       (allocation_type & kernel::kMemoryAllocationCommit) && TracksHostReadWrite(*this);
++  const bool measure_skip =
++      allocation_type != kernel::kMemoryAllocationReserve &&
++      page_size_ >= memory_->system_page_size_ &&
++      (tracks_host && host_access == rex::memory::PageAccess::kReadWrite &&
++       IsHostReadWrite(std::span(page_table_).subspan(start_page_number, page_count)));
++  if (measure_skip) {
++    MeasureNoteCommit(true, u64{page_count} << page_size_shift_, 0);
++  }
+   if (allocation_type == kernel::kMemoryAllocationReserve) {
+-  } else if (page_size_ >= memory_->system_page_size_ &&
+-             !(tracks_host && host_access == rex::memory::PageAccess::kReadWrite &&
+-               IsHostReadWrite(std::span(page_table_).subspan(start_page_number, page_count)))) {
++  } else if (page_size_ >= memory_->system_page_size_ && !measure_skip) {
+     auto alloc_type = (allocation_type & kernel::kMemoryAllocationCommit)
+                           ? rex::memory::AllocationType::kCommit
+                           : rex::memory::AllocationType::kReserve;
++    const i64 measure_t0 = MeasureNowNs();
+     void* result = rex::memory::AllocFixed(TranslateRelative(start_page_number << page_size_shift_),
+                                            page_count << page_size_shift_, alloc_type, host_access);
++    if (alloc_type == rex::memory::AllocationType::kCommit) {
++      MeasureNoteCommit(false, u64{page_count} << page_size_shift_,
++                        static_cast<u64>(MeasureNowNs() - measure_t0));
++    }
+     if (!result) {
+       memory_->ReleaseBudgetPages(title_pages);
+       DeferLog(rex::log::Level::kError, "BaseHeap::AllocFixed failed to alloc range from host");
+@@ -1449,15 +1502,26 @@ bool BaseHeap::AllocRangeLocked(u32 low_address, u32 high_address, u32 size, u32
+   const rex::memory::PageAccess host_access = HostAccessFor(*this, protect);
+   const bool tracks_host =
+       (allocation_type & kernel::kMemoryAllocationCommit) && TracksHostReadWrite(*this);
++  const bool measure_skip =
++      allocation_type != kernel::kMemoryAllocationReserve &&
++      page_size_ >= memory_->system_page_size_ &&
++      (tracks_host && host_access == rex::memory::PageAccess::kReadWrite &&
++       IsHostReadWrite(std::span(page_table_).subspan(start_page_number, page_count)));
++  if (measure_skip) {
++    MeasureNoteCommit(true, u64{page_count} << page_size_shift_, 0);
++  }
+   if (allocation_type == kernel::kMemoryAllocationReserve) {
+-  } else if (page_size_ >= memory_->system_page_size_ &&
+-             !(tracks_host && host_access == rex::memory::PageAccess::kReadWrite &&
+-               IsHostReadWrite(std::span(page_table_).subspan(start_page_number, page_count)))) {
++  } else if (page_size_ >= memory_->system_page_size_ && !measure_skip) {
+     auto alloc_type = (allocation_type & kernel::kMemoryAllocationCommit)
+                           ? rex::memory::AllocationType::kCommit
+                           : rex::memory::AllocationType::kReserve;
++    const i64 measure_t0 = MeasureNowNs();
+     void* result = rex::memory::AllocFixed(TranslateRelative(start_page_number << page_size_shift_),
+                                            page_count << page_size_shift_, alloc_type, host_access);
++    if (alloc_type == rex::memory::AllocationType::kCommit) {
++      MeasureNoteCommit(false, u64{page_count} << page_size_shift_,
++                        static_cast<u64>(MeasureNowNs() - measure_t0));
++    }
+     if (!result) {
+       memory_->ReleaseBudgetPages(title_pages);
+       DeferLog(rex::log::Level::kError, "BaseHeap::Alloc failed to alloc range from host");
+-- 
+2.55.0.windows.5
+
