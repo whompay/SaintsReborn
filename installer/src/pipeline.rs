@@ -10,6 +10,7 @@ use crate::online;
 use crate::platform::{self, EXE};
 use crate::report::{Reporter, capture, ninja_progress, run};
 use crate::tools::{self, Toolchain};
+use crate::update;
 use anyhow::{Context, Result, bail};
 use sha1::{Digest, Sha1};
 use std::fs;
@@ -37,6 +38,12 @@ pub struct Options {
     pub force: bool,
     /// Optional Epic Online Services folder (developers only).
     pub eos: Option<PathBuf>,
+    /// The repository branch to build (--branch); None keeps the install's
+    /// own choice (setup-branch.txt) or main.
+    pub branch: Option<String>,
+    /// Run from the command line: a newer Setup it fetches for itself runs in
+    /// its place and this one waits for it.
+    pub cli: bool,
 }
 
 pub fn is_install_folder(d: &Path) -> bool {
@@ -145,7 +152,10 @@ pub fn run_all(r: &Reporter, o: &Options) -> Result<String> {
     #[cfg(windows)]
     platform::ensure_vc_runtime(r, &downloads)?;
 
-    let updated = get_source(r, &tc, &dir)?;
+    let branch = update::branch(&dir, o.branch.as_deref())?;
+    let updated = get_source(r, &tc, &dir, &branch)?;
+    update::remember_branch(&dir, &branch);
+    update::ensure_current_setup(r, &dir, &downloads, o.cli)?;
     let dist = dir.join("dist");
     let build = dir.join("build");
     let ready = dist.join("saintsrow.exe").exists() && dist.join("WhompaysModLoader.exe").exists();
@@ -214,7 +224,7 @@ fn finish(r: &Reporter, o: &Options, dir: &Path) {
 }
 
 /// Returns true when the source changed (new install or new patches).
-fn get_source(r: &Reporter, tc: &Toolchain, dir: &Path) -> Result<bool> {
+fn get_source(r: &Reporter, tc: &Toolchain, dir: &Path, branch: &str) -> Result<bool> {
     let git = |args: &[&str]| {
         let mut c = tc.env.command(&tc.git);
         c.arg("-C").arg(dir).args(args);
@@ -222,6 +232,11 @@ fn get_source(r: &Reporter, tc: &Toolchain, dir: &Path) -> Result<bool> {
     };
     if is_install_folder(dir) {
         r.status("Downloading the latest Saints Reborn patches");
+        if branch != config::BRANCH {
+            r.log(format!(
+                "Following the branch {branch} (--branch main goes back)."
+            ));
+        }
         let is_repo = dir.join(".git").is_dir();
         if is_repo {
             clear_git_locks(r, dir);
@@ -241,7 +256,7 @@ fn get_source(r: &Reporter, tc: &Toolchain, dir: &Path) -> Result<bool> {
         }
         run(
             r,
-            git(&["fetch", "--depth", "1", config::REPO_URL, config::BRANCH]),
+            git(&["fetch", "--depth", "1", config::REPO_URL, branch]),
             "Downloading the update",
             |_| {},
         )
@@ -257,7 +272,7 @@ fn get_source(r: &Reporter, tc: &Toolchain, dir: &Path) -> Result<bool> {
         }
         run(
             r,
-            git(&["checkout", "-f", "-B", config::BRANCH, "FETCH_HEAD"]),
+            git(&["checkout", "-f", "-B", branch, "FETCH_HEAD"]),
             "Applying the update",
             |_| {},
         )?;
@@ -285,7 +300,7 @@ fn get_source(r: &Reporter, tc: &Toolchain, dir: &Path) -> Result<bool> {
         "--depth",
         "1",
         "--branch",
-        config::BRANCH,
+        branch,
         config::REPO_URL,
     ])
     .arg(&tmp);
@@ -423,9 +438,12 @@ fn build_game(
         c.arg("-DSR_PGO=use")
             .arg(format!("-DSR_PGO_PROFILE={}", cm(&game_pgo)));
     }
-    if let Some(e) = &eos {
-        c.arg(format!("-DSR_EOS={}", cm(e)));
-    }
+    // Always set: a build folder configured with an Epic SDK once would
+    // otherwise keep it.
+    c.arg(format!(
+        "-DSR_EOS={}",
+        eos.as_deref().map(cm).unwrap_or_default()
+    ));
     c.env("REXSDK", &sdk_install);
     run(r, c, "Configuring the game build", |_| {})?;
     let mut c = tc.env.command(&tc.cmake);
@@ -434,6 +452,7 @@ fn build_game(
     run(r, c, "Building the game", |l| progress_line(r, l))?;
 
     // ---- dist
+    keep_v010(r, root, &dist);
     r.status("Copying the game to dist");
     copy_to_dist(r, root, &game_build, &sdk_install, &dist, eos.as_deref())
         .context("Could not copy the game to dist. If Saints Reborn is running, close it and press Install again")?;
@@ -1131,6 +1150,73 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     match (fs::canonicalize(a), fs::canonicalize(b)) {
         (Ok(x), Ok(y)) => x == y,
         _ => false,
+    }
+}
+
+/// The first update from the ReXGlue SDK v0.10 build keeps that game in
+/// dist-v0.10, so a player whose PC has trouble with the new build can still
+/// play the old one. Its programs, core parts, mods and settings are copied;
+/// the game files and map packs are hard links to dist's (no second 6 GB, and
+/// deleting dist-v0.10 never touches dist). v0.10 keeps its saves in
+/// dist\game, and small files such as those are copies, so the two games'
+/// saves stay apart (the new build copies them into dist\user once).
+fn keep_v010(r: &Reporter, root: &Path, dist: &Path) {
+    let keep = root.join("dist-v0.10");
+    let v010 = dist.join("rexruntime.dll").exists() && !dist.join("rexkernel.dll").exists();
+    if !v010 || keep.exists() {
+        return;
+    }
+    r.status("Keeping the v0.10 game in dist-v0.10");
+    let linked =
+        |name: &str| name.eq_ignore_ascii_case("game") || name.eq_ignore_ascii_case("maps");
+    let skipped = |name: &str, dir: bool| {
+        let n = name.to_lowercase();
+        (dir && (n == "user" || n == "logs")) || (!dir && n.ends_with(".log"))
+    };
+    let result = (|| -> Result<u64> {
+        let mut copied = 0;
+        let mut files = 0;
+        fs::create_dir_all(&keep)?;
+        for e in fs::read_dir(dist)? {
+            let e = e?;
+            let name = e.file_name().to_string_lossy().into_owned();
+            let ty = e.file_type()?;
+            if ty.is_symlink() || skipped(&name, ty.is_dir()) {
+                continue;
+            }
+            let dest = keep.join(&name);
+            if ty.is_dir() && linked(&name) {
+                copied += fsx::link_tree(r, &e.path(), &dest, 4 << 20)?;
+            } else if ty.is_dir() {
+                fsx::copy_tree(r, &e.path(), &dest, &|n, d| skipped(n, d), &mut files)?;
+            } else {
+                copied += fs::copy(e.path(), &dest)?;
+            }
+        }
+        Ok(copied)
+    })();
+    match result {
+        Ok(_) => {
+            let _ = fsx::write_text(
+                &keep.join("README-v0.10.txt"),
+                "Saints Reborn as it was before the update to ReXGlue SDK v0.15, kept by Setup.\n\
+                 Play it with WhompaysModLoader.exe (or saintsrow.exe) in this folder if the new \
+                 build has trouble on your PC. It uses its own saves (game\\B13EBABEBABEBABE here).\n\
+                 Delete this folder when you no longer need it: the game files in it are links \
+                 to dist\\game, so deleting it frees about 1 GB and leaves dist as it is.\n",
+            );
+            r.log(format!(
+                "The v0.10 game is kept in {} (Start menu: Saints Reborn (v0.10)); \
+                 delete that folder when you no longer need it.",
+                keep.display()
+            ));
+        }
+        Err(e) => {
+            r.log(format!(
+                "Could not keep the v0.10 game ({e:#}); the update goes on without it."
+            ));
+            let _ = fsx::remove_dir(&keep);
+        }
     }
 }
 

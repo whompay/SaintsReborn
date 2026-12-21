@@ -4,6 +4,13 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const REPO_URL: &str = "https://github.com/whompay/SaintsReborn.git";
 pub const REPO_PAGE: &str = "https://github.com/whompay/SaintsReborn";
 pub const BRANCH: &str = "main";
+/// The newest released Setup, for an update that needs a newer one (update.rs).
+#[cfg(windows)]
+pub const SETUP_DOWNLOAD_URL: &str =
+    "https://github.com/whompay/SaintsReborn/releases/latest/download/SaintsReborn-Setup.exe";
+#[cfg(not(windows))]
+pub const SETUP_DOWNLOAD_URL: &str =
+    "https://github.com/whompay/SaintsReborn/releases/latest/download/SaintsReborn-Setup-linux-x64";
 
 pub const SDK_REPO: &str = "https://github.com/rexglue/rexglue-sdk.git";
 /// Used when the downloaded source does not name an SDK commit itself (v0.15.0).

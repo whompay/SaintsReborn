@@ -407,7 +407,8 @@ $gameArgs = @("-S", (Join-Path $Root "project"), "-B", $GameBuild, "-G", "Ninja"
 # SR_CPU_LEVEL=auto (the default): built for this PC's CPU, so older CPUs
 # (no AVX2, e.g. 2012 laptops) get a build that runs on them.
 if ($PgoOn -and (Test-Path $GamePgo)) { $gameArgs += @("-DSR_PGO=use", "-DSR_PGO_PROFILE=$(CMakePath $GamePgo)") }
-if ($EosOn) { $gameArgs += "-DSR_EOS=$(CMakePath $Eos)" }
+# Always set: a build folder configured with -Eos once would otherwise keep it.
+if ($EosOn) { $gameArgs += "-DSR_EOS=$(CMakePath $Eos)" } else { $gameArgs += "-DSR_EOS=" }
 Run "cmake" $gameArgs
 Run "cmake" @("--build", $GameBuild, "-j", "$BuildJobs")
 
