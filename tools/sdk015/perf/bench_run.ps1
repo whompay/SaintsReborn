@@ -74,6 +74,8 @@ using System; using System.Runtime.InteropServices;
 public class BenchNative {
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  public static uint ForegroundPid() { uint pid = 0; GetWindowThreadProcessId(GetForegroundWindow(), out pid); return pid; }
   [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
   [DllImport("kernel32.dll")] public static extern IntPtr OpenThread(uint access, bool inherit, uint id);
   [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
@@ -134,7 +136,7 @@ function Measure-Window($name, $seconds, $proc) {
     $samples = 0; $front = 0
     while (((Get-Date) - $w0).TotalSeconds -lt $seconds -and -not $proc.HasExited) {
         $samples++
-        if ([BenchNative]::GetForegroundWindow() -eq $h) { $front++ }
+        if ([BenchNative]::ForegroundPid() -eq $proc.Id) { $front++ }
         if (-not $midShot -and ((Get-Date) - $w0).TotalSeconds -ge $seconds / 2) {
             & (Join-Path $PSScriptRoot "..\shot.ps1") -ProcessId $proc.Id -Out (Join-Path $Out "$name.mid.png") | Out-Null
             $midShot = $true
@@ -183,7 +185,7 @@ function Measure-Window($name, $seconds, $proc) {
         GpuBusyMs = [math]::Round(($gpu | Measure-Object -Average).Average, 2)
     }
     return [pscustomobject]@{
-        Window = $name; Seconds = [math]::Round($secs, 1); Foreground = [math]::Round($front / [math]::Max(1, $samples), 2)
+        Window = $name; Seconds = [math]::Round($secs, 1); InFront = [math]::Round($front / [math]::Max(1, $samples), 2)
         OtherWork = (($busySeen.Keys | Sort-Object | ForEach-Object { "$_ x$($busySeen[$_])" }) -join ", ")
         ProcessCpuMsPerS = [math]::Round(($cpu1 - $cpu0) / $secs, 1)
         WorkingSetMB = [math]::Round($proc.WorkingSet64 / 1MB); PrivateMB = [math]::Round($proc.PrivateMemorySize64 / 1MB)

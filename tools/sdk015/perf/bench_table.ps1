@@ -1,7 +1,8 @@
 # SDK v0.15 port benchmark: markdown tables from bench_run.ps1 results, one row per run and one per side (the mean
 # of its runs). A window with other work on the PC, whose frames cover less than 90 % of it (the capture lost
-# frames), with the game in the foreground less than 90 % of it, or held at the game's own 30 FPS with the cap off
-# (fps_cap.txt 0), is listed but left out of the mean.
+# frames), or held at the game's own 30 FPS with the cap off (fps_cap.txt 0), is listed but left out of the mean.
+# The share of a window the game was in front is noted when under 90 % (Windows may keep another window in front;
+# compare runs in the same state).
 #   bench_table.ps1 -Sides "v0.10=v010_1,v010_2,v010_3;v0.15 PGO=v015pgo_1,v015pgo_2,v015pgo_3"
 param(
     [Parameter(Mandatory = $true)][string]$Sides,
@@ -38,9 +39,11 @@ foreach ($window in "idle", "turn", "turn2") {
             $why = @()
             if ($w.OtherWork) { $why += $w.OtherWork }
             if ($covered -lt 0.9 * $w.Seconds) { $why += "frames cover $covered of $($w.Seconds) s" }
-            if ($null -ne $w.Foreground -and $w.Foreground -lt 0.9) { $why += "in front $([math]::Round(100 * $w.Foreground)) %" }
             if ($run.FpsCap -eq "0" -and $w.Frames.Fps -lt 35) { $why += "held at 30 with the cap off" }
-            "| $label | " + ($r -join " | ") + " | " + $(if ($why) { ($why -join "; ") + " (left out)" } else { "-" }) + " |"
+            $note = @()
+            if ($null -ne $w.InFront -and $w.InFront -lt 0.9) { $note += "in front $([math]::Round(100 * $w.InFront)) %" }
+            if ($why) { $note += ($why -join "; ") + " (left out)" }
+            "| $label | " + ($r -join " | ") + " | " + $(if ($note) { $note -join "; " } else { "-" }) + " |"
             if (-not $why) { $rows += , $r }
         }
         if ($rows.Count) {
