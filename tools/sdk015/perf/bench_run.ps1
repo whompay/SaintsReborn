@@ -25,32 +25,40 @@ param(
 )
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "bench_guard.ps1")
-Assert-BenchFolder $Dist
-$Root = (Resolve-Path (Join-Path $PSScriptRoot "..\..\..")).Path
-$Dist = (Resolve-Path $Dist).Path
+# Every path is resolved once and checked; only the resolved strings are used, with -LiteralPath.
+if ($Label -notmatch '^[A-Za-z0-9_][A-Za-z0-9_.-]*$' -or $Label.Contains("..")) { throw "refused: -Label $Label (letters, digits, _ . - only)" }
+$Dist = Assert-BenchFolder $Dist
+$Root = Resolve-BenchPath (Join-Path $PSScriptRoot "..\..\..")
+$benchRoot = Join-Path $Root "build\bench"
 if (-not $PresentMon) {
     $onPath = Get-Command "PresentMon*.exe" -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($onPath) { $PresentMon = $onPath.Source }
-    elseif (Test-Path "C:\Program Files\AMD\CNext\CNext\PresentMon-x64.exe") { $PresentMon = "C:\Program Files\AMD\CNext\CNext\PresentMon-x64.exe" }
+    elseif (Test-Path -LiteralPath "C:\Program Files\AMD\CNext\CNext\PresentMon-x64.exe") { $PresentMon = "C:\Program Files\AMD\CNext\CNext\PresentMon-x64.exe" }
 }
 if (-not $PresentMon -or -not (Test-Path -LiteralPath $PresentMon)) {
     throw "PresentMon not found: pass -PresentMon <exe> or put PresentMon*.exe on PATH (no frame data without it)"
 }
-if (-not $Exe) { $Exe = Join-Path $Dist "saintsrow.exe" }
-if (-not $WmlLog) { $WmlLog = Join-Path $Dist "mods\wml.log" }
-if (-not $Out) { $Out = Join-Path $Root "build\bench\$Label" }
-Assert-NotInstalledGame $Out
-Assert-NotInstalledGame $WmlLog
-if (Test-Path $Out) { Remove-Item -Recurse -Force $Out }
-New-Item -ItemType Directory -Force $Out | Out-Null
-$Out = (Resolve-Path $Out).Path
+$Exe = if ($Exe) { Resolve-BenchPath $Exe } else { Join-Path $Dist "saintsrow.exe" }
+# The mod log is deleted before the run: only one inside the benchmark folder.
+$WmlLog = if ($WmlLog) { Assert-NotInstalledGame $WmlLog } else { Join-Path $Dist "mods\wml.log" }
+if (-not (Test-BenchUnder (Get-BenchCanonicalPath $WmlLog) (Get-BenchCanonicalPath $Dist))) { throw "refused: -WmlLog $WmlLog is outside $Dist" }
+# Results only under build\bench, in a new folder or one this script made (its marker).
+$Out = if ($Out) { Resolve-BenchPath $Out } else { Join-Path $benchRoot $Label }
+if (-not (Test-BenchUnder (Get-BenchCanonicalPath $Out) (Get-BenchCanonicalPath $benchRoot)) -or
+    (Get-BenchCanonicalPath $Out) -ieq (Get-BenchCanonicalPath $benchRoot)) {
+    throw "refused: -Out $Out is not a folder under $benchRoot"
+}
+$Out = Assert-BenchTarget $Out $BenchResultsMarker
+Remove-BenchTree $Out
+New-Item -ItemType Directory -Force -Path $Out | Out-Null
+Set-Content -LiteralPath (Join-Path $Out $BenchResultsMarker) -Encoding ascii "Benchmark results written by tools/sdk015/perf/bench_run.ps1 ($Label)."
 
 # BenchRoute is the only mod; a fresh mod log.
 $mods = Join-Path $Dist "mods"
-New-Item -ItemType Directory -Force $mods | Out-Null
+New-Item -ItemType Directory -Force -Path $mods | Out-Null
 robocopy (Join-Path $PSScriptRoot "BenchRoute") (Join-Path $mods "BenchRoute") /MIR /NFL /NDL /NJH /NJS /NP | Out-Null
-Set-Content -Encoding ascii (Join-Path $mods "modlist.ini") "; benchmark: BenchRoute only`r`n+ BenchRoute"
-Remove-Item -Force $WmlLog -ErrorAction SilentlyContinue
+Set-Content -LiteralPath (Join-Path $mods "modlist.ini") -Encoding ascii "; benchmark: BenchRoute only`r`n+ BenchRoute"
+Remove-Item -LiteralPath $WmlLog -Force -ErrorAction SilentlyContinue
 
 Add-Type @'
 using System; using System.Runtime.InteropServices;
@@ -95,7 +103,7 @@ function Get-VideoMemoryMB($id) {
 function Wait-Marker($pattern, $proc) {
     $deadline = (Get-Date).AddSeconds($Timeout)
     while ((Get-Date) -lt $deadline -and -not $proc.HasExited) {
-        if ((Test-Path $WmlLog) -and (Select-String -Path $WmlLog -Pattern $pattern -Quiet)) { return $true }
+        if ((Test-Path -LiteralPath $WmlLog) -and (Select-String -LiteralPath $WmlLog -Pattern $pattern -Quiet)) { return $true }
         Start-Sleep -Milliseconds 250
     }
     return $false
@@ -141,8 +149,8 @@ function Measure-Window($name, $seconds, $proc) {
         [pscustomobject]@{ Name = $_.Name; Count = $_.Count; MsPerS = [math]::Round(($_.Group | Measure-Object MsPerS -Sum).Sum, 1) }
     } | Sort-Object MsPerS -Descending
     # No frame data is a failed run, never an empty result.
-    if (-not (Test-Path $csv)) { throw "PresentMon wrote no $name.csv (see $name.pm_err.txt)" }
-    $rows = Import-Csv $csv | Where-Object { $_.FrameTime -ne "NA" }
+    if (-not (Test-Path -LiteralPath $csv)) { throw "PresentMon wrote no $name.csv (see $name.pm_err.txt)" }
+    $rows = Import-Csv -LiteralPath $csv | Where-Object { $_.FrameTime -ne "NA" }
     $ft = @($rows | ForEach-Object { [double]$_.FrameTime } | Sort-Object)
     if ($ft.Count -le 10) { throw "PresentMon recorded $($ft.Count) frames in the $name window (see $name.pm_err.txt)" }
     $pct = { param($q) $ft[[math]::Min($ft.Count - 1, [int][math]::Floor($q * $ft.Count))] }
@@ -175,7 +183,7 @@ $names = "saintsrow", "saintsrow_compat", "ninja", "clang", "clang++", "lld-link
 while (Get-Process -Name $names -ErrorAction SilentlyContinue) { Start-Sleep -Seconds 5 }
 
 $argList = @($GameArgs -split "," | Where-Object { $_ })
-"$Exe $($argList -join ' ')" | Set-Content (Join-Path $Out "command.txt")
+"$Exe $($argList -join ' ')" | Set-Content -LiteralPath (Join-Path $Out "command.txt")
 $start = @{ FilePath = $Exe; WorkingDirectory = $Dist; PassThru = $true
     RedirectStandardOutput = (Join-Path $Out "stdout.txt"); RedirectStandardError = (Join-Path $Out "stderr.txt") }
 if ($argList) { $start.ArgumentList = $argList }
@@ -192,11 +200,11 @@ try {
     $windows += Measure-Window "turn" $TurnSeconds $p
 } finally {
     if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
-    if (Test-Path $WmlLog) { Copy-Item $WmlLog (Join-Path $Out "wml.log") }
+    if (Test-Path -LiteralPath $WmlLog) { Copy-Item -LiteralPath $WmlLog -Destination (Join-Path $Out "wml.log") }
 }
 $summary = [pscustomobject]@{
     Label = $Label; Exe = $Exe; GameArgs = $GameArgs; Started = $t0.ToString("s"); IdleAtSeconds = [math]::Round($idleAt, 1)
     Windows = $windows
 }
-$summary | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $Out "summary.json")
+$summary | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $Out "summary.json")
 $summary | ConvertTo-Json -Depth 5
