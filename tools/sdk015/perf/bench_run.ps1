@@ -1,8 +1,10 @@
 # SDK v0.15 port benchmark: one run of a build in a test folder made by bench_setup.ps1.
 # Puts BenchRoute in as the only mod (the core parts stay), starts the game in the folder (autobench loads the newest
-# save), and measures two windows that start on BenchRoute's log lines, so load times do not move them:
+# save), and measures three windows that start on BenchRoute's log lines, so load times do not move them:
 #   idle  -IdleSeconds from "BENCH idle" (the save's spot)
-#   turn  -TurnSeconds from "BENCH turn" (a street, the camera turning at a fixed rate)
+#   turn  -TurnSeconds from "BENCH turn" (a street downtown, the camera turning at a fixed rate)
+#   turn2 -TurnSeconds from "BENCH turn2" (a street in the Barrio, reached by the game's script teleport; the scene
+#         the PGO training runs leave out)
 # Each window: frame times from PresentMon (mean, p50, p95, p99, 1% low, CPU and GPU busy), the process's CPU time
 # and its busiest threads, RAM, and dedicated / shared video memory. Results in -Out\summary.json; nothing is written
 # outside the test folder and -Out.
@@ -10,7 +12,7 @@
 # PresentMon: -PresentMon, else the first PresentMon*.exe on PATH, else the copy AMD's driver installs; without one
 # the run stops before the game starts.
 #   bench_run.ps1 -Label v010_1 -Dist C:\Games\SaintsReborn-bench010\dist [-Exe ...] [-GameArgs "a,b"]
-#                 [-WmlLog <dist>\mods\wml.log] [-PresentMon <exe>]
+#                 [-WmlLog <dist>\mods\wml.log] [-PresentMon <exe>] [-Mods SixtyFPS]
 param(
     [Parameter(Mandatory = $true)][string]$Label,
     [Parameter(Mandatory = $true)][string]$Dist,
@@ -21,7 +23,8 @@ param(
     [int]$IdleSeconds = 25,
     [int]$TurnSeconds = 55,
     [int]$Timeout = 300,
-    [string]$PresentMon = ""
+    [string]$PresentMon = "",
+    [string]$Mods = ""
 )
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "bench_guard.ps1")
@@ -54,16 +57,23 @@ New-Item -ItemType Directory -Force -Path $Out | Out-Null
 Set-Content -LiteralPath (Join-Path $Out $BenchResultsMarker) -Encoding ascii "Benchmark results written by tools/sdk015/perf/bench_run.ps1 ($Label)."
 
 # BenchRoute is the only mod; a fresh mod log.
-$mods = Join-Path $Dist "mods"
-New-Item -ItemType Directory -Force -Path $mods | Out-Null
-robocopy (Join-Path $PSScriptRoot "BenchRoute") (Join-Path $mods "BenchRoute") /MIR /NFL /NDL /NJH /NJS /NP | Out-Null
-Set-Content -LiteralPath (Join-Path $mods "modlist.ini") -Encoding ascii "; benchmark: BenchRoute only`r`n+ BenchRoute"
+$modsDir = Join-Path $Dist "mods"
+New-Item -ItemType Directory -Force -Path $modsDir | Out-Null
+robocopy (Join-Path $PSScriptRoot "BenchRoute") (Join-Path $modsDir "BenchRoute") /MIR /NFL /NDL /NJH /NJS /NP | Out-Null
+# -Mods: mods bench_setup.ps1 copied in (a player's default: SixtyFPS), enabled before BenchRoute.
+$enabled = @()
+foreach ($mod in @($Mods -split "," | Where-Object { $_ })) {
+    if ($mod -notmatch '^[A-Za-z0-9_][A-Za-z0-9_.-]*$' -or -not (Test-Path -LiteralPath (Join-Path $modsDir $mod))) { throw "no mod $mod in $modsDir" }
+    $enabled += "+ $mod"
+}
+Set-Content -LiteralPath (Join-Path $modsDir "modlist.ini") -Encoding ascii ((@("; benchmark") + $enabled + "+ BenchRoute") -join "`r`n")
 Remove-Item -LiteralPath $WmlLog -Force -ErrorAction SilentlyContinue
 
 Add-Type @'
 using System; using System.Runtime.InteropServices;
 public class BenchNative {
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
   [DllImport("kernel32.dll")] public static extern IntPtr OpenThread(uint access, bool inherit, uint id);
   [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
@@ -120,7 +130,11 @@ function Measure-Window($name, $seconds, $proc) {
     $cpu0 = $proc.TotalProcessorTime.TotalMilliseconds
     $th0 = Get-ThreadTimes $proc; $w0 = Get-Date
     $busySeen = @{}; $nextCheck = Get-Date; $midShot = $false
+    # Windows may refuse the game the foreground: the share of samples it had it.
+    $samples = 0; $front = 0
     while (((Get-Date) - $w0).TotalSeconds -lt $seconds -and -not $proc.HasExited) {
+        $samples++
+        if ([BenchNative]::GetForegroundWindow() -eq $h) { $front++ }
         if (-not $midShot -and ((Get-Date) - $w0).TotalSeconds -ge $seconds / 2) {
             & (Join-Path $PSScriptRoot "..\shot.ps1") -ProcessId $proc.Id -Out (Join-Path $Out "$name.mid.png") | Out-Null
             $midShot = $true
@@ -169,7 +183,7 @@ function Measure-Window($name, $seconds, $proc) {
         GpuBusyMs = [math]::Round(($gpu | Measure-Object -Average).Average, 2)
     }
     return [pscustomobject]@{
-        Window = $name; Seconds = [math]::Round($secs, 1)
+        Window = $name; Seconds = [math]::Round($secs, 1); Foreground = [math]::Round($front / [math]::Max(1, $samples), 2)
         OtherWork = (($busySeen.Keys | Sort-Object | ForEach-Object { "$_ x$($busySeen[$_])" }) -join ", ")
         ProcessCpuMsPerS = [math]::Round(($cpu1 - $cpu0) / $secs, 1)
         WorkingSetMB = [math]::Round($proc.WorkingSet64 / 1MB); PrivateMB = [math]::Round($proc.PrivateMemorySize64 / 1MB)
@@ -198,12 +212,23 @@ try {
     $windows += Measure-Window "idle" $IdleSeconds $p
     if (-not (Wait-Marker "BENCH turn" $p)) { throw "no BENCH turn line in $Timeout s" }
     $windows += Measure-Window "turn" $TurnSeconds $p
+    if (-not (Wait-Marker "BENCH turn2" $p)) { throw "no BENCH turn2 line in $Timeout s" }
+    if (-not (Select-String -LiteralPath $WmlLog -Pattern "BENCH teleported2 .*\(ok\)" -Quiet)) { throw "the second scene's teleport failed (see the mod log)" }
+    $windows += Measure-Window "turn2" $TurnSeconds $p
 } finally {
     if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
     if (Test-Path -LiteralPath $WmlLog) { Copy-Item -LiteralPath $WmlLog -Destination (Join-Path $Out "wml.log") }
 }
+# The cap the folder asks for (fps_cap.txt) and, on v0.15, the one the game logged it applied.
+$capFile = Join-Path $Dist "fps_cap.txt"
+$fpsCap = if (Test-Path -LiteralPath $capFile) { (Get-Content -Raw -LiteralPath $capFile).Trim() } else { "" }
+$gameLog = Get-ChildItem -LiteralPath (Join-Path $Dist "logs") -Filter "saintsrow_sdk*.log" -ErrorAction SilentlyContinue |
+    Where-Object { $_.LastWriteTime -ge $t0 } | Sort-Object LastWriteTime | Select-Object -Last 1
+if ($gameLog) { Copy-Item -LiteralPath $gameLog.FullName -Destination (Join-Path $Out "game.log") }
+$capLogged = if ($gameLog) { (Select-String -LiteralPath $gameLog.FullName -Pattern "Frame rate cap: (\S+)" | Select-Object -First 1).Matches.Groups[1].Value } else { "" }
 $summary = [pscustomobject]@{
     Label = $Label; Exe = $Exe; GameArgs = $GameArgs; Started = $t0.ToString("s"); IdleAtSeconds = [math]::Round($idleAt, 1)
+    FpsCap = $fpsCap; CapLogged = $capLogged; Mods = $Mods
     Windows = $windows
 }
 $summary | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $Out "summary.json")
