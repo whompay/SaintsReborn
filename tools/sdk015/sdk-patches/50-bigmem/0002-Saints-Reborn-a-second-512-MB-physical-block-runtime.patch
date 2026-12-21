@@ -1,4 +1,4 @@
-From 017ca9a648b89e5cfec6b301bd845f1e2c978bf3 Mon Sep 17 00:00:00 2001
+From e54d4aadb6264f100949c83601b6231321c5ddc2 Mon Sep 17 00:00:00 2001
 From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 23:41:59 -0700
 Subject: [PATCH 2/2] Saints Reborn: a second 512 MB physical block
@@ -25,7 +25,10 @@ shared memory reports what it covers (IPhysicalMemory::
 SetCoveredPhysicalSize), then turns on or off once, so no allocation can
 land in it before that; an allocation that wants it waits for the report.
 Without a graphics system, or one without a driver, the runtime reports
-512 MB at attach.
+512 MB at attach. A driver that sets up again while the block is on (a
+resolution scale change) must cover it again: the Direct3D 12 shared
+memory fails rather than fall back to 512 MB (IPhysicalMemory::
+GetCoveredPhysicalSize).
 The runtime refuses runtime.physical_ext on code generated without the
 [physical_ext] table (the PPCImage codegen flag).
 
@@ -39,10 +42,12 @@ off. One log line says which. LOAD_ALU_CONSTANT no longer masks addresses
 to 30 bits.
 
 On top of 20-gpu: its content-check tables (page hashes, volatile
-regions, upload segments) are sized from kMaxBufferSize, the command
-processor's stream address and write-back invalidations go through
-GPUPhysicalAddress, the native bridge's address helpers keep second-block
-addresses, and its draw-resolution clamp gets the physical size.
+regions, upload segments) are sized from kMaxBufferSize and the per-frame
+revalidation walks what the buffer covers; the command processor's stream
+address, write-back invalidations, indirect-buffer snapshot keys and
+ALU-constant source keys go through GPUPhysicalAddress, as execution looks
+them up; the native bridge's address helpers keep second-block addresses;
+the draw-resolution clamp gets the physical size.
 
 Unit tests: tests/unit/kernel/physical_ext_test.cpp (range, page sizes,
 the reservation, no graphics system) and a graphics system case without a
@@ -52,15 +57,15 @@ the block.
 ---
  docs/site/pages/reference/cvars.md            |   2 +
  docs/site/pages/runtime/memory.md             |  18 ++
- include/rex/guest.h                           |  22 +-
- include/rex/kernel/heap.h                     |  83 +++++++-
+ include/rex/guest.h                           |  29 ++-
+ include/rex/kernel/heap.h                     |  99 ++++++++-
  include/rex/kernel/runtime_settings.h         |   4 +
  include/rex/xenos/texture.h                   |   4 +-
  src/gpu/graphics_system.cpp                   |   1 +
- src/gpu/xenos/command_processor.cpp           |  27 +--
+ src/gpu/xenos/command_processor.cpp           |  37 ++--
  src/gpu/xenos/d3d12/command_processor.cpp     |  10 +-
  .../d3d12/native_frame_bridge_verify.inc      |   7 +-
- src/gpu/xenos/d3d12/shared_memory.cpp         | 106 ++++++----
+ src/gpu/xenos/d3d12/shared_memory.cpp         | 110 ++++++----
  src/gpu/xenos/d3d12/texture_cache.cpp         |  20 +-
  src/gpu/xenos/d3d12/texture_cache.h           |  11 +-
  src/gpu/xenos/host/d3d12/d3d12_provider.cpp   |   1 +
@@ -72,21 +77,21 @@ the block.
  src/gpu/xenos/pipeline/texture/cache.h        |  17 +-
  src/gpu/xenos/primitive_processor.cpp         |  12 +-
  src/gpu/xenos/primitive_processor.h           |   2 +-
- src/gpu/xenos/shared_memory.cpp               |  44 ++--
+ src/gpu/xenos/shared_memory.cpp               |  51 ++---
  src/gpu/xenos/shared_memory.h                 |  11 +-
  src/gpu/xenos/vulkan/command_processor.cpp    |   8 +-
  src/gpu/xenos/vulkan/shared_memory.cpp        |  19 +-
  src/gpu/xenos/vulkan/texture_cache.cpp        |  18 +-
  src/kernel/memory.cpp                         | 188 +++++++++++++++---
- src/kernel/title_context.cpp                  |  44 ++--
- src/kernel/title_context.h                    |   2 +
+ src/kernel/title_context.cpp                  |  48 +++--
+ src/kernel/title_context.h                    |   3 +
  src/kernel/title_state.cpp                    |  10 +
  src/kernel/xboxkrnl/xboxkrnl_memory.cpp       |  29 ++-
  src/xenos/texture_layout.cpp                  |  23 ++-
  tests/unit/CMakeLists.txt                     |   1 +
  tests/unit/gpu/graphics_system_test.cpp       |  18 ++
- tests/unit/kernel/physical_ext_test.cpp       |  92 +++++++++
- 36 files changed, 714 insertions(+), 204 deletions(-)
+ tests/unit/kernel/physical_ext_test.cpp       |  96 +++++++++
+ 36 files changed, 761 insertions(+), 210 deletions(-)
  create mode 100644 tests/unit/kernel/physical_ext_test.cpp
 
 diff --git a/docs/site/pages/reference/cvars.md b/docs/site/pages/reference/cvars.md
@@ -139,10 +144,10 @@ index d51db1d5..280c4460 100644
  
  A write watch makes the next write to a physical page call the write listeners. Graphics drivers use it to detect when the game changes memory that they copied to the GPU. `IPhysicalWriteWatch` from `rex/guest.h` sets watches. See [Writing a Driver](../devices/driver-context.md#write-watches) for its calls, the listener rules and the writes that call the listeners.
 diff --git a/include/rex/guest.h b/include/rex/guest.h
-index ce786b56..b5c3a22a 100644
+index ce786b56..2039b77b 100644
 --- a/include/rex/guest.h
 +++ b/include/rex/guest.h
-@@ -44,13 +44,31 @@ class IPhysicalWriteListener {
+@@ -44,13 +44,38 @@ class IPhysicalWriteListener {
  };
  
  /**
@@ -173,11 +178,18 @@ index ce786b56..b5c3a22a 100644
 +  virtual void SetCoveredPhysicalSize([[maybe_unused]] u32 size,
 +                                      [[maybe_unused]] std::string_view reason) {}
 +
++  /**
++   * Returns the size of physical memory a graphics driver reported with SetCoveredPhysicalSize, 0
++   * while the second physical block waits for the report, 512 MiB without the block. A driver
++   * that sets up again must cover at least this much.
++   */
++  [[nodiscard]] virtual u32 GetCoveredPhysicalSize() const { return 0x20000000; }
++
    /**
     * Copies guest physical memory into a buffer.
     *
 diff --git a/include/rex/kernel/heap.h b/include/rex/kernel/heap.h
-index 7e017635..eb9e0e2d 100644
+index 7e017635..ff42d167 100644
 --- a/include/rex/kernel/heap.h
 +++ b/include/rex/kernel/heap.h
 @@ -16,10 +16,12 @@
@@ -213,7 +225,7 @@ index 7e017635..eb9e0e2d 100644
  
    u32 system_page_size_;
    /** Number of host pages that cover the heap including host_address_offset_. */
-@@ -738,7 +742,66 @@ class REX_KERNEL_API GuestAddressSpace : public ISystemHeap {
+@@ -738,7 +742,82 @@ class REX_KERNEL_API GuestAddressSpace : public ISystemHeap {
    /** Translates a guest physical address to a host pointer. The contents are big endian. */
    template <typename T = u8*>
    T TranslatePhysical(u32 guest_address) const {
@@ -275,13 +287,29 @@ index 7e017635..eb9e0e2d 100644
 +   */
 +  void SetCoveredPhysicalSize(u32 size, std::string_view reason);
 +
++  /**
++   * Returns the size of physical memory the graphics driver reported: 1 GiB once the second
++   * physical block is on, 512 MiB when it is off or not mapped, 0 while the report is pending.
++   */
++  u32 GetCoveredPhysicalSize() const {
++    switch (physical_ext_state_.load(std::memory_order_acquire)) {
++      case PhysicalExtState::kPending:
++        return 0;
++      case PhysicalExtState::kOn:
++        return GetPhysicalSize();
++      case PhysicalExtState::kOff:
++        break;
++    }
++    return 0x20000000;
++  }
++
 +  /** Returns the heap of the second physical block, null when it is not mapped. */
 +  PhysicalHeap* GetExtendedPhysicalHeap() {
 +    return physical_ext_layout_ ? &heaps_.vc0000000 : nullptr;
    }
  
    /**
-@@ -925,6 +988,22 @@ class REX_KERNEL_API GuestAddressSpace : public ISystemHeap {
+@@ -925,6 +1004,22 @@ class REX_KERNEL_API GuestAddressSpace : public ISystemHeap {
    u32 system_allocation_granularity_ = 0;
    u8* virtual_membase_ = nullptr;
    u8* physical_membase_ = nullptr;
@@ -351,7 +379,7 @@ index 99073b9e..d5d4332a 100644
    }
    return state_->driver->AttachTitle(info, memory, watch, interrupts);
 diff --git a/src/gpu/xenos/command_processor.cpp b/src/gpu/xenos/command_processor.cpp
-index ab8f206d..68dd8623 100644
+index ab8f206d..bda372b1 100644
 --- a/src/gpu/xenos/command_processor.cpp
 +++ b/src/gpu/xenos/command_processor.cpp
 @@ -336,7 +336,7 @@ ReadbackResolveMode ParseReadbackResolveMode(std::string_view value) {
@@ -381,7 +409,26 @@ index ab8f206d..68dd8623 100644
    // EXEC9: the draw metadata batch the game exported for exactly this stream (same thread, right
    // before the call).
    std::shared_ptr<NativeMetaBatch> meta;
-@@ -936,7 +936,7 @@ void CommandProcessor::PublishReadPointer(u32 index) {
+@@ -672,7 +672,7 @@ bool CommandProcessor::SubmitCommandStream(const u8* data, u32 size_bytes, u32 g
+             }
+           }
+           if (alu_hashes && opcode == PM4_LOAD_ALU_CONSTANT && count >= 3 && i + 3 < n) {
+-            const u32 address = rex::byte_swap(dwords[i + 1]) & 0x3FFFFFFFu;
++            const u32 address = GPUPhysicalAddress(rex::byte_swap(dwords[i + 1]));
+             const u32 size = rex::byte_swap(dwords[i + 3]) & 0xFFFu;
+             if (size) {
+               if (const u32* source =
+@@ -684,7 +684,8 @@ bool CommandProcessor::SubmitCommandStream(const u8* data, u32 size_bytes, u32 g
+           }
+           if ((opcode == PM4_INDIRECT_BUFFER || opcode == PM4_INDIRECT_BUFFER_PFD) && count >= 2 &&
+               i + 2 < n && level < 5) {
+-            const u32 ptr = GPUToCPU(CPUToGPU(rex::byte_swap(dwords[i + 1])));
++            // Keyed as ExecutePacketType3_INDIRECT_BUFFER looks it up.
++            const u32 ptr = GPUPhysicalAddress(rex::byte_swap(dwords[i + 1]));
+             const u32 length = rex::byte_swap(dwords[i + 2]) & 0xFFFFFu;
+             const u64 key = IbKey(ptr, length);
+             if (length && total + length * 4u < (64u << 20) && !snapshots->count(key)) {
+@@ -936,7 +937,7 @@ void CommandProcessor::PublishReadPointer(u32 index) {
      return;
    }
    StoreReleaseHost(physical_memory_, read_ptr_writeback_ptr_, index);
@@ -390,7 +437,7 @@ index ab8f206d..68dd8623 100644
    read_ptr_published_ = index;
    REX_PERF_INC("pm4_read_ptr_writebacks");
  }
-@@ -987,7 +987,7 @@ void CommandProcessor::WriteRegister(u32 index, u32 value) {
+@@ -987,7 +988,7 @@ void CommandProcessor::WriteRegister(u32 index, u32 value) {
        u32 scratch_addr = regs.values[std::to_underlying(xenos::Register::SCRATCH_ADDR)];
        u32 mem_addr = scratch_addr + (scratch_reg * 4);
        StoreReleaseHost(physical_memory_, mem_addr, value);
@@ -399,7 +446,7 @@ index ab8f206d..68dd8623 100644
      }
    } else {
      switch (index) {
-@@ -1796,7 +1796,7 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader,
+@@ -1796,7 +1797,7 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader,
  bool CommandProcessor::ExecutePacketType3_INDIRECT_BUFFER(memory::RingBuffer* reader,
                                                            [[maybe_unused]] u32 packet,
                                                            [[maybe_unused]] u32 count) {
@@ -408,7 +455,7 @@ index ab8f206d..68dd8623 100644
    u32 list_length = reader->ReadAndSwap<u32>();
    REX_ASSERT((list_length & ~0xFFFFF) == 0);
    list_length &= 0xFFFFF;
-@@ -1946,7 +1946,7 @@ bool CommandProcessor::ExecutePacketType3_REG_TO_MEM(memory::RingBuffer* reader,
+@@ -1946,7 +1947,7 @@ bool CommandProcessor::ExecutePacketType3_REG_TO_MEM(memory::RingBuffer* reader,
    mem_addr &= ~0x3;
    reg_val = GPUSwap(reg_val, endianness);
    StoreRelease(physical_memory_, mem_addr, reg_val);
@@ -417,7 +464,7 @@ index ab8f206d..68dd8623 100644
  
    return true;
  }
-@@ -1961,7 +1961,7 @@ bool CommandProcessor::ExecutePacketType3_MEM_WRITE(memory::RingBuffer* reader,
+@@ -1961,7 +1962,7 @@ bool CommandProcessor::ExecutePacketType3_MEM_WRITE(memory::RingBuffer* reader,
      auto addr = write_addr & ~0x3;
      write_data = GPUSwap(write_data, endianness);
      StoreRelease(physical_memory_, addr, write_data);
@@ -426,7 +473,7 @@ index ab8f206d..68dd8623 100644
      write_addr += 4;
    }
  
-@@ -2023,7 +2023,7 @@ bool CommandProcessor::ExecutePacketType3_COND_WRITE(memory::RingBuffer* reader,
+@@ -2023,7 +2024,7 @@ bool CommandProcessor::ExecutePacketType3_COND_WRITE(memory::RingBuffer* reader,
        write_reg_addr &= ~0x3;
        write_data = GPUSwap(write_data, endianness);
        StoreRelease(physical_memory_, write_reg_addr, write_data);
@@ -435,7 +482,7 @@ index ab8f206d..68dd8623 100644
      } else {
        WriteRegister(write_reg_addr, write_data);
      }
-@@ -2061,7 +2061,7 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_SHD(memory::RingBuffer* re
+@@ -2061,7 +2062,7 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_SHD(memory::RingBuffer* re
    address &= ~0x3;
    data_value = GPUSwap(data_value, endianness);
    StoreRelease(physical_memory_, address, data_value);
@@ -444,7 +491,7 @@ index ab8f206d..68dd8623 100644
    return true;
  }
  
-@@ -2127,8 +2127,8 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* re
+@@ -2127,8 +2128,8 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* re
                                            ? static_cast<u32>(fake_sample_count)
                                            : 0);
      OnHostWroteGuestMemory(
@@ -455,7 +502,7 @@ index ab8f206d..68dd8623 100644
          sizeof(DepthSampleCounts));
    }
  
-@@ -2296,8 +2296,9 @@ bool CommandProcessor::ExecutePacketType3_SET_CONSTANT2(memory::RingBuffer* read
+@@ -2296,8 +2297,9 @@ bool CommandProcessor::ExecutePacketType3_SET_CONSTANT2(memory::RingBuffer* read
  bool CommandProcessor::ExecutePacketType3_LOAD_ALU_CONSTANT(memory::RingBuffer* reader,
                                                              [[maybe_unused]] u32 packet,
                                                              [[maybe_unused]] u32 count) {
@@ -466,6 +513,18 @@ index ab8f206d..68dd8623 100644
    u32 offset_type = reader->ReadAndSwap<u32>();
    u32 index = offset_type & 0x7FF;
    u32 size_dwords = reader->ReadAndSwap<u32>();
+@@ -2312,8 +2314,9 @@ bool CommandProcessor::ExecutePacketType3_LOAD_ALU_CONSTANT(memory::RingBuffer*
+     // Native-frame verification: did the source words change between the submit-time scan and
+     // now?
+     const AluSourceHashes* hashes = ib_alu_hashes;
+-    const auto it = hashes ? hashes->find((static_cast<u64>(address) << 12) | size_dwords)
+-                           : AluSourceHashes::const_iterator{};
++    const auto it =
++        hashes ? hashes->find((static_cast<u64>(GPUPhysicalAddress(address)) << 12) | size_dwords)
++               : AluSourceHashes::const_iterator{};
+     if (!hashes || it == hashes->end()) {
+       g_native_alu_src_unknown.fetch_add(1, std::memory_order_relaxed);
+     } else {
 diff --git a/src/gpu/xenos/d3d12/command_processor.cpp b/src/gpu/xenos/d3d12/command_processor.cpp
 index 9e88f406..d3b37cf7 100644
 --- a/src/gpu/xenos/d3d12/command_processor.cpp
@@ -537,10 +596,10 @@ index 066669be..92dd03e6 100644
                                       const uint32_t* fu = nullptr) {
    uint32_t i = NativeBridgeMaskHash(vs, ps, decl);
 diff --git a/src/gpu/xenos/d3d12/shared_memory.cpp b/src/gpu/xenos/d3d12/shared_memory.cpp
-index 5abff98b..2ad5b25e 100644
+index 5abff98b..4508913d 100644
 --- a/src/gpu/xenos/d3d12/shared_memory.cpp
 +++ b/src/gpu/xenos/d3d12/shared_memory.cpp
-@@ -43,41 +43,79 @@ bool D3D12SharedMemory::Initialize() {
+@@ -43,41 +43,83 @@ bool D3D12SharedMemory::Initialize() {
  
    const gpu::d3d12::D3D12Provider& provider = command_processor_.GetD3D12Provider();
    ID3D12Device* device = provider.GetDevice();
@@ -571,6 +630,9 @@ index 5abff98b..2ad5b25e 100644
 +        "gpu.d3d12.physical_ext_any_vendor allows others";
 +  }
 +  u32 buffer_size = base_why ? kBufferSize : kMaxBufferSize;
++  // Set up again (a resolution scale change) with the block on: the block holds guest data, so a
++  // smaller buffer is no fallback.
++  const bool block_on = GetMemory().GetCoveredPhysicalSize() > kBufferSize;
 +  const auto create_buffer = [&](u32 size) {
 +    D3D12_RESOURCE_DESC buffer_desc;
 +    gpu::d3d12::objects::FillBufferResourceDesc(buffer_desc, size,
@@ -617,7 +679,7 @@ index 5abff98b..2ad5b25e 100644
 -    }
 +  }
 +  HRESULT result = create_buffer(buffer_size);
-+  if (FAILED(result) && buffer_size > kBufferSize) {
++  if (FAILED(result) && buffer_size > kBufferSize && !block_on) {
 +    REXGPU_ERROR("Shared memory: Failed to create the {} MB buffer (0x{:08X}), trying {} MB",
 +                 buffer_size >> 20, static_cast<u32>(result), kBufferSize >> 20);
 +    base_why = "the 1 GB buffer could not be created";
@@ -625,8 +687,9 @@ index 5abff98b..2ad5b25e 100644
 +    result = create_buffer(buffer_size);
 +  }
 +  if (FAILED(result)) {
-+    REXGPU_ERROR("Shared memory: Failed to create the {} MB {}buffer", buffer_size >> 20,
-+                 tiled ? "tiled " : "");
++    REXGPU_ERROR("Shared memory: Failed to create the {} MB {}buffer{}", buffer_size >> 20,
++                 tiled ? "tiled " : "",
++                 block_on ? ", which the second physical block in use needs" : "");
 +    Shutdown();
 +    return false;
 +  }
@@ -645,7 +708,7 @@ index 5abff98b..2ad5b25e 100644
    }
    buffer_gpu_address_ = buffer_->GetGPUVirtualAddress();
    buffer_uav_writes_commit_needed_ = false;
-@@ -98,44 +136,44 @@ bool D3D12SharedMemory::Initialize() {
+@@ -98,44 +140,44 @@ bool D3D12SharedMemory::Initialize() {
        device,
        provider.OffsetViewDescriptor(buffer_descriptor_heap_start_,
                                      std::to_underlying(BufferDescriptorIndex::kRawSRV)),
@@ -698,7 +761,7 @@ index 5abff98b..2ad5b25e 100644
  
    upload_buffer_pool_ = std::make_unique<gpu::d3d12::D3D12UploadBufferPool>(
        provider, rex::RoundUpPow2(gpu::d3d12::D3D12UploadBufferPool::kDefaultPageSize,
-@@ -407,7 +445,7 @@ void D3D12SharedMemory::CountUploadAndLogStats() {
+@@ -407,7 +449,7 @@ void D3D12SharedMemory::CountUploadAndLogStats() {
  bool D3D12SharedMemory::UploadRangesBatched(
      const std::vector<std::pair<u32, u32>>& upload_page_ranges) {
    if (segment_used_pages_.empty()) {
@@ -1119,7 +1182,7 @@ index ba7c7bf5..6eba0a5f 100644
    union CacheKey {
      u64 key;
 diff --git a/src/gpu/xenos/shared_memory.cpp b/src/gpu/xenos/shared_memory.cpp
-index bb530b8e..5c3997a4 100644
+index bb530b8e..d9d087b8 100644
 --- a/src/gpu/xenos/shared_memory.cpp
 +++ b/src/gpu/xenos/shared_memory.cpp
 @@ -94,16 +94,16 @@ SharedMemory::~SharedMemory() {
@@ -1164,7 +1227,35 @@ index bb530b8e..5c3997a4 100644
    REX_ASSERT(global_watches_.empty());
    // No watches remain, so guest threads cannot reach the pools without the lock.
    watch_node_first_free_ = nullptr;
-@@ -387,7 +387,7 @@ void SharedMemory::SetExactWriteInvalidation(bool exact) {
+@@ -309,6 +309,9 @@ void SharedMemory::InvalidateAllPages() {
+ 
+ void SharedMemory::SetSystemPageFlagsValidWithGPUDataWritten() {
+   auto lock = AcquireLock();
++  // The page tables are sized for the second physical block; walk what the buffer covers.
++  const u32 num_flags =
++      std::min(num_system_page_flags_, ((BufferSize() >> page_size_log2_) + 63) / 64);
+ 
+   // Saints Reborn: with the content check, revalidating a page means hashing it, and a page whose
+   // contents are unchanged is not uploaded again. CPU writes fault anyway, so only the regions seen
+@@ -317,7 +320,7 @@ void SharedMemory::SetSystemPageFlagsValidWithGPUDataWritten() {
+   // free. verify_every_frame (or no content check) revalidates every page the CPU uploaded.
+   if (!content_check_ || verify_every_frame_ || volatile_regions_.empty() ||
+       page_size_log2_ != 12) {
+-    for (u32 i = 0; i < num_system_page_flags_; ++i) {
++    for (u32 i = 0; i < num_flags; ++i) {
+       StoreBits(system_page_flags_valid_[i], system_page_flags_valid_and_gpu_written_[i]);
+     }
+     return;
+@@ -345,7 +348,7 @@ void SharedMemory::SetSystemPageFlagsValidWithGPUDataWritten() {
+     }
+   }
+   const u32 phase = (defer ? verify_phase_ : verify_phase_++) % verify_period;
+-  for (u32 i = 0; i < num_system_page_flags_; ++i) {
++  for (u32 i = 0; i < num_flags; ++i) {
+     u64 invalidate = 0;
+     // 4 KB pages: a word of 64 pages holds four 64 KB regions.
+     for (u32 k = 0; k < 4; ++k) {
+@@ -387,7 +390,7 @@ void SharedMemory::SetExactWriteInvalidation(bool exact) {
  
  void SharedMemory::ClearCache() {
    // GPU written data is kept, so the watches fire as GPU invalidations.
@@ -1173,7 +1264,7 @@ index bb530b8e..5c3997a4 100644
    // No watches remain, so guest threads cannot reach the pools without the lock.
    watch_node_first_free_ = nullptr;
    watch_node_current_pool_allocated_ = 0;
-@@ -432,10 +432,10 @@ SharedMemory::WatchHandle SharedMemory::WatchMemoryRange(const ScopeGuard&, u32
+@@ -432,10 +435,10 @@ SharedMemory::WatchHandle SharedMemory::WatchMemoryRange(const ScopeGuard&, u32
                                                           void* callback_context,
                                                           void* callback_data,
                                                           u64 callback_argument) {
@@ -1186,7 +1277,7 @@ index bb530b8e..5c3997a4 100644
    u32 watch_page_first = start >> page_size_log2_;
    u32 watch_page_last = (start + length - 1) >> page_size_log2_;
    u32 bucket_first = watch_page_first << page_size_log2_ >> kWatchBucketSizeLog2;
-@@ -527,10 +527,10 @@ void SharedMemory::FireWatchesLocked(u32 page_first, u32 page_last, bool invalid
+@@ -527,10 +530,10 @@ void SharedMemory::FireWatchesLocked(u32 page_first, u32 page_last, bool invalid
  }
  
  void SharedMemory::RangeWrittenByGPU(u32 start, u32 length) {
@@ -1199,7 +1290,7 @@ index bb530b8e..5c3997a4 100644
    u32 end = start + length - 1;
    u32 page_first = start >> page_size_log2_;
    u32 page_last = end >> page_size_log2_;
-@@ -541,10 +541,10 @@ void SharedMemory::RangeWrittenByGPU(u32 start, u32 length) {
+@@ -541,10 +544,10 @@ void SharedMemory::RangeWrittenByGPU(u32 start, u32 length) {
  }
  
  bool SharedMemory::IsRangeValid(const ScopeGuard&, u32 start, u32 length) const {
@@ -1212,7 +1303,7 @@ index bb530b8e..5c3997a4 100644
    u32 page_first = start >> page_size_log2_;
    u32 page_last = (start + length - 1) >> page_size_log2_;
    u32 block_first = page_first >> 6;
-@@ -565,10 +565,10 @@ bool SharedMemory::IsRangeValid(const ScopeGuard&, u32 start, u32 length) const
+@@ -565,10 +568,10 @@ bool SharedMemory::IsRangeValid(const ScopeGuard&, u32 start, u32 length) const
  }
  
  bool SharedMemory::RangeHasNoValidPages(u32 start, u32 length) const {
@@ -1225,7 +1316,7 @@ index bb530b8e..5c3997a4 100644
    u32 page_first = start >> page_size_log2_;
    u32 page_last = (start + length - 1) >> page_size_log2_;
    u32 block_first = page_first >> 6;
-@@ -627,10 +627,10 @@ bool SharedMemory::AllocateSparseHostGPUMemoryRange([[maybe_unused]] u32 offset_
+@@ -627,10 +630,10 @@ bool SharedMemory::AllocateSparseHostGPUMemoryRange([[maybe_unused]] u32 offset_
  }
  
  void SharedMemory::MarkRangeValid(u32 start, u32 length, bool written_by_gpu) {
@@ -1238,7 +1329,7 @@ index bb530b8e..5c3997a4 100644
    u32 last = start + length - 1;
    u32 valid_page_first = start >> page_size_log2_;
    u32 valid_page_last = last >> page_size_log2_;
-@@ -698,7 +698,7 @@ bool SharedMemory::RequestRanges(const std::pair<u32, u32>* ranges, size_t count
+@@ -698,7 +701,7 @@ bool SharedMemory::RequestRanges(const std::pair<u32, u32>* ranges, size_t count
      if (!length) {
        continue;
      }
@@ -1247,7 +1338,7 @@ index bb530b8e..5c3997a4 100644
        return false;
      }
      ++non_empty_count;
-@@ -959,7 +959,7 @@ bool SharedMemory::RequestRange(u32 start, u32 length) {
+@@ -959,7 +962,7 @@ bool SharedMemory::RequestRange(u32 start, u32 length) {
    if (!length) {
      return true;
    }
@@ -1256,7 +1347,7 @@ index bb530b8e..5c3997a4 100644
      return false;
    }
  
-@@ -979,10 +979,10 @@ bool SharedMemory::RequestRange(u32 start, u32 length) {
+@@ -979,10 +982,10 @@ bool SharedMemory::RequestRange(u32 start, u32 length) {
  PhysicalRange SharedMemory::OnPhysicalWrite(PhysicalRange range, bool exact_range) {
    u32 physical_address_start = range.address;
    u32 length = range.length;
@@ -1269,7 +1360,7 @@ index bb530b8e..5c3997a4 100644
    u32 physical_address_last = physical_address_start + (length - 1);
  
    u32 page_first = physical_address_start >> page_size_log2_;
-@@ -1038,7 +1038,7 @@ bool SharedMemory::AllocateHostGPUMemory(u32 start, u32 length) {
+@@ -1038,7 +1041,7 @@ bool SharedMemory::AllocateHostGPUMemory(u32 start, u32 length) {
    if (!length) {
      return true;
    }
@@ -1835,7 +1926,7 @@ index 05745444..61e6dfe4 100644
  
  }  // namespace rex::kernel
 diff --git a/src/kernel/title_context.cpp b/src/kernel/title_context.cpp
-index b3a519c0..ea75f78f 100644
+index b3a519c0..f7f98e09 100644
 --- a/src/kernel/title_context.cpp
 +++ b/src/kernel/title_context.cpp
 @@ -22,16 +22,14 @@ namespace rex::kernel {
@@ -1858,7 +1949,7 @@ index b3a519c0..ea75f78f 100644
  }
  
  Error OutOfRange() {
-@@ -82,8 +80,16 @@ void TitleContext::ReleaseHandle() {
+@@ -82,8 +80,20 @@ void TitleContext::ReleaseHandle() {
    handle_released_.notify_all();
  }
  
@@ -1870,13 +1961,17 @@ index b3a519c0..ea75f78f 100644
 +  StateOf(runtime_).GetAddressSpace()->SetCoveredPhysicalSize(size, reason);
 +}
 +
++u32 TitleContext::GetCoveredPhysicalSize() const {
++  return StateOf(runtime_).GetAddressSpace()->GetCoveredPhysicalSize();
++}
++
  Result<void> TitleContext::CopyFromPhysical(u32 address, std::span<std::byte> out) {
 -  if (!InPhysical(address, out.size())) {
 +  if (!InPhysical(*StateOf(runtime_).GetAddressSpace(), address, out.size())) {
      return std::unexpected(OutOfRange());
    }
    std::memcpy(out.data(),
-@@ -93,7 +99,7 @@ Result<void> TitleContext::CopyFromPhysical(u32 address, std::span<std::byte> ou
+@@ -93,7 +103,7 @@ Result<void> TitleContext::CopyFromPhysical(u32 address, std::span<std::byte> ou
  }
  
  Result<void> TitleContext::CopyToPhysical(u32 address, std::span<const std::byte> data) {
@@ -1885,7 +1980,7 @@ index b3a519c0..ea75f78f 100644
      return std::unexpected(OutOfRange());
    }
    kernel::GuestAddressSpace& memory = *StateOf(runtime_).GetAddressSpace();
-@@ -103,14 +109,16 @@ Result<void> TitleContext::CopyToPhysical(u32 address, std::span<const std::byte
+@@ -103,14 +113,16 @@ Result<void> TitleContext::CopyToPhysical(u32 address, std::span<const std::byte
      const auto lock = memory.LockWatches();
      bool notified = false;
      for (const u32 view_base : kPhysicalViewBases) {
@@ -1908,7 +2003,7 @@ index b3a519c0..ea75f78f 100644
          // A page watched while read only has no armed watch.
          if (!view->IsWriteWatchRequestedLocked(view_address, length)) {
            continue;
-@@ -129,7 +137,7 @@ Result<void> TitleContext::CopyToPhysical(u32 address, std::span<const std::byte
+@@ -129,7 +141,7 @@ Result<void> TitleContext::CopyToPhysical(u32 address, std::span<const std::byte
  }
  
  Result<std::span<const std::byte>> TitleContext::GetReadOnlyPhysicalSpan(PhysicalRange range) {
@@ -1917,7 +2012,7 @@ index b3a519c0..ea75f78f 100644
      return std::unexpected(OutOfRange());
    }
    return std::span<const std::byte>(
-@@ -138,7 +146,7 @@ Result<std::span<const std::byte>> TitleContext::GetReadOnlyPhysicalSpan(Physica
+@@ -138,7 +150,7 @@ Result<std::span<const std::byte>> TitleContext::GetReadOnlyPhysicalSpan(Physica
  }
  
  Result<std::span<std::byte>> TitleContext::GetWritablePhysicalSpan(PhysicalRange range) {
@@ -1926,7 +2021,7 @@ index b3a519c0..ea75f78f 100644
      return std::unexpected(OutOfRange());
    }
    return std::span<std::byte>(
-@@ -150,7 +158,7 @@ Result<void> TitleContext::StoreRelease32(u32 address, u32 value) {
+@@ -150,7 +162,7 @@ Result<void> TitleContext::StoreRelease32(u32 address, u32 value) {
    if ((address & 3) != 0) {
      return std::unexpected(Misaligned());
    }
@@ -1935,7 +2030,7 @@ index b3a519c0..ea75f78f 100644
      return std::unexpected(OutOfRange());
    }
    StateOf(runtime_).GetAddressSpace()->TranslatePhysical<be_u32*>(address)->Store(
-@@ -162,7 +170,7 @@ Result<u32> TitleContext::LoadAcquire32(u32 address) {
+@@ -162,7 +174,7 @@ Result<u32> TitleContext::LoadAcquire32(u32 address) {
    if ((address & 3) != 0) {
      return std::unexpected(Misaligned());
    }
@@ -1944,7 +2039,7 @@ index b3a519c0..ea75f78f 100644
      return std::unexpected(OutOfRange());
    }
    return StateOf(runtime_).GetAddressSpace()->TranslatePhysical<const be_u32*>(address)->Load(
-@@ -180,7 +188,7 @@ ScopeGuard TitleContext::AddWriteListener(IPhysicalWriteListener& listener) {
+@@ -180,7 +192,7 @@ ScopeGuard TitleContext::AddWriteListener(IPhysicalWriteListener& listener) {
  }
  
  void TitleContext::WatchPhysicalWrites(PhysicalRange range) {
@@ -1954,15 +2049,16 @@ index b3a519c0..ea75f78f 100644
    }
    StateOf(runtime_).GetAddressSpace()->EnablePhysicalMemoryAccessCallbacks(
 diff --git a/src/kernel/title_context.h b/src/kernel/title_context.h
-index cf11c179..075c825b 100644
+index cf11c179..c9658fbe 100644
 --- a/src/kernel/title_context.h
 +++ b/src/kernel/title_context.h
-@@ -38,6 +38,8 @@ class TitleContext final : public IPhysicalMemory,
+@@ -38,6 +38,9 @@ class TitleContext final : public IPhysicalMemory,
    /** Waits until every handle the context gave out is destroyed. */
    void Detach();
  
 +  [[nodiscard]] u32 GetPhysicalSize() const override;
 +  void SetCoveredPhysicalSize(u32 size, std::string_view reason) override;
++  [[nodiscard]] u32 GetCoveredPhysicalSize() const override;
    [[nodiscard]] Result<void> CopyFromPhysical(u32 address, std::span<std::byte> out) override;
    [[nodiscard]] Result<void> CopyToPhysical(u32 address, std::span<const std::byte> data) override;
    [[nodiscard]] Result<std::span<const std::byte>> GetReadOnlyPhysicalSpan(
@@ -2144,10 +2240,10 @@ index 7d8e721a..c4606c12 100644
    auto tool = app.OpenTitle();
 diff --git a/tests/unit/kernel/physical_ext_test.cpp b/tests/unit/kernel/physical_ext_test.cpp
 new file mode 100644
-index 00000000..a966726d
+index 00000000..387a674a
 --- /dev/null
 +++ b/tests/unit/kernel/physical_ext_test.cpp
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,96 @@
 +/**
 + * @file        tests/unit/kernel/physical_ext_test.cpp
 + * @brief       The second physical block of runtime.physical_ext
@@ -2199,8 +2295,10 @@ index 00000000..a966726d
 +  REQUIRE(rex::kernel::GetRuntimeSettings().physical_ext.Set(1));
 +  GuestAddressSpace& memory = rex::test::GetTestMemory();
 +  REQUIRE(memory.GetExtendedPhysicalHeap() != nullptr);
++  CHECK(memory.GetCoveredPhysicalSize() == 0);
 +  memory.SetCoveredPhysicalSize(0x40000000, "test");
 +  REQUIRE(memory.GetPhysicalExtMode() == 1);
++  CHECK(memory.GetCoveredPhysicalSize() == 0x40000000);
 +
 +  // The XDK's Direct3D ends a list at a link of 0xC0000000.
 +  CHECK(RegionAt(memory, 0xC0000000).state == rex::kernel::kMemoryAllocationReserve);
@@ -2219,6 +2317,7 @@ index 00000000..a966726d
 +
 +  // No view shows the block in 4 KiB pages.
 +  CHECK(memory.AllocPhysical(0x1000, kPageSize4KiB, kRW, 0x20000000, 0xFFFFFFFF, 0) == 0);
++  rex::test::ReleaseTestMemory();
 +}
 +
 +REX_TEST_CASE("Without a graphics system the second physical block turns off at attach",
@@ -2232,6 +2331,7 @@ index 00000000..a966726d
 +  REQUIRE(StateOf(runtime).AttachSystems(nullptr, nullptr, nullptr, nullptr, nullptr,
 +                                         rex::VideoMode{}));
 +  CHECK(memory.GetPhysicalSizeToCover() == 0x20000000);
++  CHECK(memory.GetCoveredPhysicalSize() == 0x20000000);
 +  CHECK(memory.GetPhysicalExtMode() == 0);
 +
 +  // Refused at once, not after the wait for a driver's report.
