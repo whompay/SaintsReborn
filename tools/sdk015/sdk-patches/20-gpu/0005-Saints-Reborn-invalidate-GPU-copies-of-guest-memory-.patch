@@ -1,7 +1,7 @@
 From 359c4c1196fdf7e80ebab2748c3054707c5624fd Mon Sep 17 00:00:00 2001
 From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 18:44:44 -0700
-Subject: [PATCH 05/13] Saints Reborn: invalidate GPU copies of guest memory
+Subject: [PATCH 05/14] Saints Reborn: invalidate GPU copies of guest memory
  the CP writes
 
 Step 3c of the renderer bridge port (stage 4). The command processor

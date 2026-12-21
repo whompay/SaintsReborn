@@ -1,7 +1,7 @@
 From 0adddd0b1ad99cb1e051b9f78c6418d1ed142072 Mon Sep 17 00:00:00 2001
 From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 21:07:18 -0700
-Subject: [PATCH 13/13] Saints Reborn: D3D12 command processor production paths
+Subject: [PATCH 13/14] Saints Reborn: D3D12 command processor production paths
  and hooks
 
 Step 4a of the renderer bridge port (stage 4), plus the D3D12 command

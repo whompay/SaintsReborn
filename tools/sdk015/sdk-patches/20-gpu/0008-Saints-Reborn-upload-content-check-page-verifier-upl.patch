@@ -1,7 +1,7 @@
 From ea7ba7e477278b4b41d5b4bb23838ef9fa3fe6a7 Mon Sep 17 00:00:00 2001
 From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 20:20:57 -0700
-Subject: [PATCH 08/13] Saints Reborn: upload content check, page verifier,
+Subject: [PATCH 08/14] Saints Reborn: upload content check, page verifier,
  upload batching, CP idle
 
 Step 3e of the renderer bridge port (stage 4).

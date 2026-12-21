@@ -1,7 +1,7 @@
 From eff2c3c31c0ed168a57bfbd9cf50200bd38e428c Mon Sep 17 00:00:00 2001
 From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 16:45:13 -0700
-Subject: [PATCH 01/13] Saints Reborn: native renderer bridge C ABI and intake
+Subject: [PATCH 01/14] Saints Reborn: native renderer bridge C ABI and intake
  exports
 
 Step 1 of the renderer bridge port (stage 4). The C ABI shared with the

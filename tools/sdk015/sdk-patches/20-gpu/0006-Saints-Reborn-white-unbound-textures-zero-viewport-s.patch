@@ -1,7 +1,7 @@
 From efc0637550ecea84e101037b4cbbf568a8635a71 Mon Sep 17 00:00:00 2001
 From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 18:45:56 -0700
-Subject: [PATCH 06/13] Saints Reborn: white unbound textures, zero viewport
+Subject: [PATCH 06/14] Saints Reborn: white unbound textures, zero viewport
  scale, small resolves
 
 Step 3d of the renderer bridge port (stage 4): three always-on fixes of the

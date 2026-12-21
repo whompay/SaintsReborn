@@ -1,7 +1,7 @@
 From 88ec062063731cf3cad6a7707f5b5459912ff213 Mon Sep 17 00:00:00 2001
 From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 20:20:40 -0700
-Subject: [PATCH 07/13] Saints Reborn: scene post-process (scene_post)
+Subject: [PATCH 07/14] Saints Reborn: scene post-process (scene_post)
 
 Step 6b of the renderer bridge port (stage 4). Screen-space AO, bloom and a
 highlight-shoulder tonemap / grade on the main scene's host colour render

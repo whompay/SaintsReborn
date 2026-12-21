@@ -1,7 +1,7 @@
 From 41674e174702ff652fb9b895625c4d4e1c081825 Mon Sep 17 00:00:00 2001
 From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 21:07:06 -0700
-Subject: [PATCH 12/13] Saints Reborn: Modern Look, photo capture, world beams
+Subject: [PATCH 12/14] Saints Reborn: Modern Look, photo capture, world beams
  and meshes
 
 Step 6a of the renderer bridge port (stage 4). command_processor_mod_effects.cpp

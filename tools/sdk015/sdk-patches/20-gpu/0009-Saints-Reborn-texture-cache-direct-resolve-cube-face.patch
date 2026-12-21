@@ -1,7 +1,7 @@
 From 06db951d0eee9801a795ac322ba18ec258735b3d Mon Sep 17 00:00:00 2001
 From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 20:20:58 -0700
-Subject: [PATCH 09/13] Saints Reborn: texture cache: direct resolve, cube
+Subject: [PATCH 09/14] Saints Reborn: texture cache: direct resolve, cube
  faces, lookup memos
 
 Stage 4 (texture cache part of the renderer bridge port).

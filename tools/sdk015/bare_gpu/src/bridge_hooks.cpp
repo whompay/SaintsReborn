@@ -82,9 +82,9 @@ PPC_FUNC(sub_82194BD8) {
     }
     return false;
   }();
-  // Test of the Modern Look and photo capture exports (dist file sr_look_test): from game frame
-  // 1500 the look runs with fixed values; at frame 1800 a photo is requested, and the frame it
-  // returns is written to capture_test.bmp (bottom-up 32-bit BMP).
+  // Test of the Modern Look, photo capture and live resolution-scale exports (dist file
+  // sr_look_test): from game frame 1500 the look runs with fixed values; at frame 1800 a photo is
+  // requested, and the frame it returns is written to capture_test.bmp (bottom-up 32-bit BMP).
   static const bool look_test = [] {
     FILE* f = nullptr;
     if (fopen_s(&f, "sr_look_test", "rb") == 0 && f) {
@@ -110,6 +110,13 @@ PPC_FUNC(sub_82194BD8) {
     if (gpu && frame == 1800) {
       if (auto request = reinterpret_cast<void (*)()>(GetProcAddress(gpu, "RexCaptureRequest"))) {
         request();
+      }
+    }
+    // At frame 2400 the draw resolution scale changes to 2x live (the options menu's route).
+    if (gpu && frame == 2400) {
+      using ScaleFn = void (*)(uint32_t, uint32_t);
+      if (auto scale = reinterpret_cast<ScaleFn>(GetProcAddress(gpu, "RexSetDrawResolutionScale"))) {
+        scale(2, 2);
       }
     }
     static bool captured = false;
