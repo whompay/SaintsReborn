@@ -527,7 +527,7 @@ fn build_sdk(
 /// The SDK patch series of the source: (topic folder, its patches), both in
 /// name order, which is the order they are applied in.
 fn sdk_patch_series(root: &Path) -> Result<Vec<(String, Vec<PathBuf>)>> {
-    let dir = root.join("tools").join("sdk015").join("sdk-patches");
+    let dir = root.join("patches").join("rexglue-sdk");
     let mut series = Vec::new();
     for topic in sorted_entries(&dir)? {
         if !topic.is_dir() {

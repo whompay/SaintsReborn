@@ -38,7 +38,7 @@ $SdkRepo = "https://github.com/rexglue/rexglue-sdk.git"
 $SdkCommit = "0a5135fadf3befbf7782a7417cef68c730c5b443"   # ReXGlue SDK v0.15.0
 # Our changes to the SDK: git format-patch series, one folder per topic,
 # applied in folder order on top of $SdkCommit.
-$SdkPatches = Join-Path $Root "tools\sdk015\sdk-patches"
+$SdkPatches = Join-Path $Root "patches\rexglue-sdk"
 
 # ReXGlue v0.15 needs clang 22 or newer on Windows; Visual Studio 2022 ships
 # clang 19, so setup uses the official LLVM release.

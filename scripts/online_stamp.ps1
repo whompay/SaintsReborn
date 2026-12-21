@@ -8,7 +8,7 @@
 # ignore case and the files are sorted by character code, the same as the
 # Setup app (installer/src/online.rs).
 function Get-OnlineStamp([string]$Root, [string]$SdkCommit) {
-    $files = @(Get-ChildItem -Recurse -File -Force (Join-Path $Root "tools\sdk015\sdk-patches") |
+    $files = @(Get-ChildItem -Recurse -File -Force (Join-Path $Root "patches\rexglue-sdk") |
         Where-Object { $_.Extension -eq ".patch" } | ForEach-Object { $_.FullName })
     $files += @(Get-ChildItem -File -Force (Join-Path $Root "core\WhompaysCoop") |
         Where-Object { $_.Extension -eq ".cpp" -or $_.Extension -eq ".h" } | ForEach-Object { $_.FullName })

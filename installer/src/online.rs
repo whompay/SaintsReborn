@@ -30,8 +30,8 @@ fn add_patches(dir: &Path, rel: &str, files: &mut Vec<(String, PathBuf)>) -> Res
 pub fn stamp(root: &Path, sdk_commit: &str) -> Result<String> {
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     add_patches(
-        &root.join("tools").join("sdk015").join("sdk-patches"),
-        "\\tools\\sdk015\\sdk-patches\\",
+        &root.join("patches").join("rexglue-sdk"),
+        "\\patches\\rexglue-sdk\\",
         &mut files,
     )?;
     for (dir, rel, exts) in [

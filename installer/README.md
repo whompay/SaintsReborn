@@ -19,7 +19,7 @@ What it does:
 3. Extracts the disc image, or copies a folder with the game files, to
    `dist/game`.
 4. Builds the ReXGlue SDK (v0.15.0 with the patch series in
-   `tools/sdk015/sdk-patches`, applied with `git am` in folder order), builds
+   `patches/rexglue-sdk`, applied with `git am` in folder order), builds
    the game (its build recompiles `default.xex` first) and copies everything
    to `dist`, the SDK's module DLLs included. Each step is skipped when its
    inputs have not changed. The profiles in `pgo/` are used only when

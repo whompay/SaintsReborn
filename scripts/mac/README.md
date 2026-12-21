@@ -56,9 +56,9 @@ Co-op by direct IP needs macOS's Local Network permission for the app; join code
 
 | Part | What |
 |---|---|
-| `scripts/setup-mac.sh` | The setup: tools (LLVM 22 from Homebrew, as on Windows), the SDK with the patch series in `tools/sdk015/sdk-patches`, the game, the online pack, the app. The game build's codegen step runs the SDK's own Windows recompiler (`rexglue.exe`) through Wine, so a Mac generates the same code as a PC |
+| `scripts/setup-mac.sh` | The setup: tools (LLVM 22 from Homebrew, as on Windows), the SDK with the patch series in `patches/rexglue-sdk`, the game, the online pack, the app. The game build's codegen step runs the SDK's own Windows recompiler (`rexglue.exe`) through Wine, so a Mac generates the same code as a PC |
 | `scripts/mac/` | The app's launcher, the app builder, the release ZIP, the online pack's stamp and install, a performance summary of a session's log |
-| `tools/sdk015/sdk-patches/60-mac/` | The SDK changes for the Mac: Objective-C only for a macOS target (so the Windows build configures on a Mac), a texture copy fix, and the picture passes as pixel shaders (Wine's shader compiler). Every platform applies them; the two run time changes are taken only under Wine on a Mac |
+| `patches/rexglue-sdk/60-mac/` | The SDK changes for the Mac: Objective-C only for a macOS target (so the Windows build configures on a Mac), a texture copy fix, and the picture passes as pixel shaders (Wine's shader compiler). Every platform applies them; the two run time changes are taken only under Wine on a Mac |
 | `project/src/kbm.cpp` | Raw mouse input with the cursor pinned, under Wine only |
 | `project/src/main.cpp` | DirectSound audio under Wine, the Mac keys, FXAA, the look and 1x draw resolution on Apple silicon; on every platform `aa.txt`, `look.txt` and `audio_gain.txt` when they exist |
 | `project/src/hw_profile.cpp` | The GPU memory budget on Apple silicon (one pool for CPU and GPU) |

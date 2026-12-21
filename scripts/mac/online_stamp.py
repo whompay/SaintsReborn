@@ -16,7 +16,7 @@ def extension(name):  # as Rust's Path::extension: none for ".h", "h" for "a.h"
     before, dot, after = name.rpartition('.')
     return after.lower() if dot and before else ''
 
-add_patches(os.path.join(root, 'tools', 'sdk015', 'sdk-patches'), '\\tools\\sdk015\\sdk-patches\\')
+add_patches(os.path.join(root, 'patches', 'rexglue-sdk'), '\\patches\\rexglue-sdk\\')
 for folder, rel, exts in [(os.path.join(root, 'core', 'WhompaysCoop'), '\\core\\whompayscoop\\', ('cpp', 'h')),
                           (os.path.join(root, 'modding', 'include'), '\\modding\\include\\', ('h',))]:
     for e in os.scandir(folder):

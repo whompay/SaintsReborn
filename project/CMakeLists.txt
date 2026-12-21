@@ -211,7 +211,7 @@ endif()
 # The port's own GPU front end (stubs.cpp): each command buffer goes to the
 # GPU from the game's D3D layer instead of through the ring buffer, as on
 # v0.10. It needs the command stream calls of the GPU patches to the SDK
-# (sdk-patches/20-gpu); OFF lets the SDK execute the game's ring buffer.
+# (patches/rexglue-sdk/20-gpu); OFF lets the SDK execute the game's ring buffer.
 option(SR_GPU_DIRECT_SUBMIT "Hand command buffers to the GPU directly (needs the SDK's GPU patches)" ON)
 if(SR_GPU_DIRECT_SUBMIT)
     message(STATUS "GPU command buffers: submitted directly (SR_GPU_DIRECT_SUBMIT)")

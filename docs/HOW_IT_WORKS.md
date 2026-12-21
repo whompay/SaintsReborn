@@ -82,8 +82,7 @@ starts the game.
 ## SDK changes
 
 The game runs on ReXGlue SDK v0.15.0 with a patch series in
-`tools/sdk015/sdk-patches`, one folder per topic, applied in folder order.
-The GPU and renderer fixes (`20-gpu`) join the list as they are merged.
+`patches/rexglue-sdk`, one folder per topic, applied in folder order.
 
 - **`00-core`: calls to unknown functions** return 0 and are logged instead of
   terminating the program.
@@ -98,6 +97,26 @@ The GPU and renderer fixes (`20-gpu`) join the list as they are merged.
   - profile setting loads and saves are logged;
   - `REX_GPU_PGO` builds the Direct3D 12 driver with profile-guided
     optimisation.
+- **`20-gpu`: the renderer**, the GPU work v0.10 carried in its own SDK patch,
+  rebuilt on v0.15's GPU code:
+  - queued command streams: the game's command buffers go to the Direct3D 12
+    command processor directly (`SR_GPU_DIRECT_SUBMIT`, on by default) instead
+    of through the emulated ring buffer, replayed on their own thread, which
+    also presents; the syncs, scratch write-back and occlusion queries that
+    path needs;
+  - direct resolves in the render target and texture caches (cube faces,
+    half-pixel fill, fast paths), and GPU copies of guest memory invalidated
+    when the command processor writes it;
+  - upload batching and content checks, white textures for unbound slots,
+    zero viewport scales and small resolves;
+  - the scene post-process, Modern Look, photo capture and the world beams and
+    meshes;
+  - V-Sync at present, apart from the game's vertical blank pacing (the frame
+    rate cap);
+  - the native renderer bridge (a C interface, its verification mode and the
+    M3 executor), off by default;
+  - shader compiler messages without the working folder; the SDK's unit tests
+    build and pass with these patches.
 - **`30-online`: network hooks** let the online layer (`project/src/online`,
   Xbox Live and System Link over Epic Online Services) see and redirect the
   game's sockets.
@@ -112,6 +131,11 @@ The GPU and renderer fixes (`20-gpu`) join the list as they are merged.
   come from `[entrypoint.physical_ext]` in `saintsrow_manifest.toml` and
   `project/src/physical_ext.h`. Its first patch makes `MmQueryStatistics`
   count the whole 512 MB when the title has no memory budget, as v0.10 did.
+- **`60-mac`: the Mac build:** Objective-C only for a macOS target (so the
+  Windows build also configures on a Mac), packed mip levels copied without a
+  source box, and Modern Look as pixel shaders when no compute shader builds
+  (Wine's shader compiler). Every platform applies them; the two run time
+  changes are taken only under Wine on a Mac.
 
 The game's own overrides of SDK functions (kernel exports, XAM, the online
 layer) are project code: `REX_EXPORT` in `project/src/exports.cpp` and

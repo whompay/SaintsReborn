@@ -4,12 +4,12 @@ on:
   push:
     paths:
       - "installer/**"
-      - "tools/sdk015/sdk-patches/**"
+      - "patches/rexglue-sdk/**"
       - ".github/workflows/setup-app.yml"
   pull_request:
     paths:
       - "installer/**"
-      - "tools/sdk015/sdk-patches/**"
+      - "patches/rexglue-sdk/**"
   workflow_dispatch:
   release:
     types: [published]

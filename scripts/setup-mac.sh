@@ -53,7 +53,7 @@ SDK_REPO="https://github.com/rexglue/rexglue-sdk.git"
 SDK_COMMIT="$(sed -n 's/^\$SdkCommit = "\([0-9a-f]*\)".*/\1/p' "$ROOT/scripts/setup.ps1")"
 # Our changes to the SDK: git format-patch series, one folder per topic,
 # applied in folder order on top of SDK_COMMIT (as setup.ps1 does).
-SDK_PATCHES="$ROOT/tools/sdk015/sdk-patches"
+SDK_PATCHES="$ROOT/patches/rexglue-sdk"
 # ReXGlue v0.15 builds Windows programs only with clang 22 or newer (as setup.ps1).
 LLVM_FORMULA="llvm@22"
 LLD_FORMULA="lld@22"

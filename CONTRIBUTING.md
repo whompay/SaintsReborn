@@ -18,11 +18,11 @@ fine.
 
 - Game-specific behaviour goes in `project/src/stubs.cpp` (function overrides)
   or `project/saintsrow_manifest.toml` (recompiler configuration).
-- Changes to the SDK are a patch series in `tools/sdk015/sdk-patches`, one
+- Changes to the SDK are a patch series in `patches/rexglue-sdk`, one
   folder per topic, applied with `git am` in folder order. Setup leaves the SDK
   checkout `build/rexglue-sdk` on branch `saints-reborn/sdk` with one commit per
   patch. To change a topic, commit there and export that topic's commits again,
-  e.g. `git -C build/rexglue-sdk format-patch -o ..\..\tools\sdk015\sdk-patches\10-small <first>^..<last>`,
+  e.g. `git -C build/rexglue-sdk format-patch -o ..\..\patches\rexglue-sdk\10-small <first>^..<last>`,
   then run `setup.bat`, which rebuilds the SDK when the series changes.
 - After changing the manifest, run `setup.bat`: the game build recompiles
   `default.xex` by itself when the manifest changes.

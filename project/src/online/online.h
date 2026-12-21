@@ -4,7 +4,7 @@
 // On v0.10 this lived in the SDK patch (rexruntime). On v0.15 it is project
 // code: XAM exports are replaced with REX_EXPORT (an OBJECT library, never
 // STATIC), and the title's sockets reach the virtual LAN through the SDK's
-// rex::xam::INetHooks (tools/sdk015/sdk-patches/30-online).
+// rex::xam::INetHooks (patches/rexglue-sdk/30-online).
 //
 // The app calls Configure() from TitleApp::OnConfigure. Everything else starts
 // by itself when the game uses it.
