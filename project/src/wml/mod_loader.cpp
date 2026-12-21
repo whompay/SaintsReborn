@@ -47,6 +47,7 @@ namespace fs = std::filesystem;
 fs::path g_mods_dir;
 std::vector<ModInfo> g_mods;  // enabled mods, in load order
 std::vector<std::string> g_core_ids;  // built-in parts (core folder), also in g_mods
+std::vector<fs::path> g_mounted;  // folders mounted over the game folder, first one wins
 std::mutex g_log_mutex;
 std::ofstream g_log_file;
 
@@ -725,6 +726,19 @@ std::vector<fs::path> Initialize(const fs::path& exe_dir, const fs::path& game_d
     if (std::find(core_ids.begin(), core_ids.end(), mod.id) == core_ids.end()) player_mods.push_back(mod);
   StartFairCheck(player_mods, game_dir, g_mods_dir / ".cache");
   return overlays;
+}
+
+void SetGameFileOverlays(std::vector<fs::path> folders) {
+  g_mounted = std::move(folders);
+}
+
+fs::path ModdedGameFile(const std::string& relative) {
+  for (const auto& folder : g_mounted) {
+    std::error_code ec;
+    fs::path file = folder / fs::u8path(relative);
+    if (fs::is_regular_file(file, ec)) return file;
+  }
+  return {};
 }
 
 void Start(uint8_t* guest_base) {

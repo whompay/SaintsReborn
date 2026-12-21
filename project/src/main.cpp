@@ -26,6 +26,7 @@
 #include <rex/app/title_app.h>
 #include <rex/filesystem/mount.h>
 #include <rex/hid/input_system.h>
+#include <rex/kernel/title_paths.h>
 #include <rex/kernel/title_runtime.h>
 #include <rex/logging/log_category.h>
 #include <rex/path_settings.h>
@@ -718,13 +719,25 @@ protected:
         // Whompay's Mod Loader: file replacements must be in place before the
         // game opens anything; they go over game: when the game is loaded.
         {
+            const std::vector<std::filesystem::path> folders = wml::Initialize(root, game_dir);
             std::vector<rex::filesystem::MountSource> overlays;
-            for (const auto& folder : wml::Initialize(root, game_dir)) overlays.push_back({folder, nullptr});
+            for (const auto& folder : folders) overlays.push_back({folder, nullptr});
+            // What is laid over the game files, top first, for the keyboard
+            // prompts (glyphs.cpp follows textures a mod changed): a
+            // title.game_vfs_overlay folder sits above the mods' folders.
+            std::vector<std::filesystem::path> mounted;
+            std::error_code ec;
+            if (const auto top = GetTitleRuntime().GetTitlePaths().game_vfs_overlay.Get();
+                !top.empty() && std::filesystem::is_directory(top, ec))
+                mounted.push_back(top);
             if (!overlays.empty()) {
                 if (auto set = GetTitleRuntime().SetVFSOverlays(std::move(overlays)); !set) {
                     REXLOG_ERROR("Mod files could not be laid over the game files: {}", set.error().GetDescription());
+                } else {
+                    mounted.insert(mounted.end(), folders.begin(), folders.end());
                 }
             }
+            wml::SetGameFileOverlays(std::move(mounted));
         }
 
         // The hidden arrow: the mouse moves the camera (kbm.cpp). The World
