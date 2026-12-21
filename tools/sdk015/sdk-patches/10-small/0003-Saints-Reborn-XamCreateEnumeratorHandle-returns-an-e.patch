@@ -1,7 +1,7 @@
-From 744acf89976f83956f05b797f0cb6a7254ca3adc Mon Sep 17 00:00:00 2001
+From bf0a44075a1f72960dea4d0ed2d49e33a5f98f1a Mon Sep 17 00:00:00 2001
 From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 16:44:19 -0700
-Subject: [PATCH 3/7] Saints Reborn: XamCreateEnumeratorHandle returns an empty
+Subject: [PATCH 3/6] Saints Reborn: XamCreateEnumeratorHandle returns an empty
  list
 
 Port of the v0.10 patch's src/kernel/xam/xam_enum.cpp change. Upstream
