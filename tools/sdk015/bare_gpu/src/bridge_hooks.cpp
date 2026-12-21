@@ -3,7 +3,11 @@
 // Off (no dist file native_bridge_verify in the working directory) each hook
 // costs one relaxed atomic load and runs the original function, as in the game.
 
+#include <bit>
 #include <cstdint>
+#include <cstdio>
+
+#include <rex/gpu/graphics_system.h>
 
 #include "generated/default/saintsrow_init.h"
 #include "native_renderer_bridge.h"
@@ -62,6 +66,26 @@ extern "C" void __imp__sub_82194BD8(PPCContext& ctx, uint8_t* base);
 PPC_FUNC(sub_82194BD8) {
   __imp__sub_82194BD8(ctx, base);
   native_renderer_bridge::FrameBoundary();
+  // Test of the SDK's SubmitCommandStream route (dist file sr_submit_test): one harmless stream per
+  // game frame (a type-3 NOP), then the frame-boundary sync the game's present hook makes. The
+  // game's own command buffers still go through the ring here (stubs.cpp's direct submission
+  // needs the D3D guards that stage 2 ports).
+  static const bool submit_test = [] {
+    FILE* f = nullptr;
+    if (fopen_s(&f, "sr_submit_test", "rb") == 0 && f) {
+      std::fclose(f);
+      return true;
+    }
+    return false;
+  }();
+  if (submit_test) {
+    static const uint32_t nop_stream[2] = {std::byteswap(0xC0001000u), std::byteswap(0x53525354u)};
+    rex::gpu::IGraphicsSystem* graphics = REX_GRAPHICS();
+    if (graphics) {
+      graphics->SubmitCommandStream(reinterpret_cast<const uint8_t*>(nop_stream), sizeof(nop_stream));
+      graphics->SubmitCommandStream(nullptr, 1);
+    }
+  }
 }
 
 // Segment kick (r3 device, r4 -> {dwords, GPU address}): the bridge walks the
