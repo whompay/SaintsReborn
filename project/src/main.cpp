@@ -31,6 +31,7 @@
 #include <rex/logging/log_category.h>
 #include <rex/path_settings.h>
 #include <rex/platform/file.h>
+#include <rex/platform/process.h>
 #include <rex/string/text.h>
 #include <rex/ui/ui_event.h>
 #include <rex/ui/ui_system.h>
@@ -502,6 +503,27 @@ const char* LanguagePrefix(const std::string& number) {
     return "";
 }
 
+// Why the game could not start, in the player's words, from the SDK's report
+// of the step that failed ("<step> failed: <error>"). `game_files` is set
+// when the game folder is the likely cause.
+std::string StartFailureReason(std::string_view message, bool& game_files) {
+    game_files = false;
+    if (message.starts_with("modules failed")) {
+        return "The graphics, sound or input could not be set up. The game needs a graphics card and driver with "
+               "Direct3D 12 (feature level 11_0); updating the graphics driver often helps. If a file next to "
+               "saintsrow.exe is missing, reinstall the game, or check that antivirus software did not remove it.";
+    }
+    if (message.starts_with("title failed")) {
+        game_files = true;
+        if (message.find("does not exist") != std::string_view::npos)
+            return "The game files were not found: the \"game\" folder next to saintsrow.exe must hold the Saints "
+                   "Row files.";
+        return "The game (game\\default.xex) could not be loaded or started. Check that the \"game\" folder holds "
+               "a complete copy of Saints Row.";
+    }
+    return "A part of the game could not be set up.";
+}
+
 }  // namespace
 
 class SaintsRowApp final : public rex::app::TitleApp, public rex::ui::IUIEventListener {
@@ -904,6 +926,41 @@ protected:
         // Discord status ("Playing Saints Reborn", what and how long).
         sr::StartDiscordPresence(sr::AppRoot(), membase);
         return rex::Ok();
+    }
+
+    // A start step failed (the window, the graphics driver, the game files,
+    // default.xex, the game's main thread), and the SDK closes the game. It
+    // used to close without a word, the reason only in the log (#91, #95).
+    // Logs "Start failed: <reason>" (the mod loader looks for it) and tells
+    // the player what failed, the game folder where it matters and where the
+    // log is.
+    void ReportError(std::string_view message) override {
+        bool game_files = false;
+        const std::string reason = StartFailureReason(message, game_files);
+        REXLOG_ERROR("Start failed: {} ({})", reason, message);
+        // Folders as Windows shows them (C:\Games\...\game, not .../x/../game).
+        const auto shown = [](std::filesystem::path path) {
+            return rex::string::PathToUTF8(path.lexically_normal().make_preferred());
+        };
+        std::string text = reason + "\n\n(" + std::string(message) + ")";
+        if (game_files) text += "\n\nGame folder: " + shown(rex::string::to_path(sr::GetSetting("title.game_root")));
+        const std::filesystem::path logs = log_root.Get();
+        text += "\n\nThe log has the details (the newest saintsrow_sdk file):\n" +
+                (logs.empty() ? std::string("the logs folder next to saintsrow.exe") : shown(logs));
+        if (rex::ui::IUISystem* ui = FindUI(); ui && ui->HasWindow()) {
+            ui->ShowMessage(rex::MessageType::kError, "Saints Reborn could not start", text);
+        } else if (!IsHeadlessRequested()) {
+#ifdef _WIN32
+            // No window yet: a native box headed with the game's name (the
+            // SDK's own is headed "ReXGlue").
+            std::wstring wide(text.size(), L'\0');
+            wide.resize(MultiByteToWideChar(CP_UTF8, 0, text.data(), int(text.size()), wide.data(), int(wide.size())));
+            MessageBoxW(nullptr, wide.c_str(), L"Saints Reborn could not start",
+                        MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND);
+#else
+            rex::ShowMessageBox(rex::MessageType::kError, "Saints Reborn could not start.\n\n" + text);
+#endif
+        }
     }
 
     // The game ended on its own: close, as the console would go back to the
