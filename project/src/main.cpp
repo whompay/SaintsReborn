@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include "chat.h"
 #include "photo_mode.h"
 #include "world_studio_bridge.h"
 #include "online_integrity.h"
@@ -22,6 +23,7 @@
 #include "sr_settings.h"
 #include "user_data_migration.h"
 #include "wml/mod_loader.h"
+#include "wml/wml_internal.h"
 
 #include <rex/app/title_app.h>
 #include <rex/filesystem/mount.h>
@@ -39,6 +41,7 @@
 #include <filesystem>
 #include <string>
 #include <thread>
+#include <vector>
 
 #ifdef SR_PGO_GEN
 // Instrumented (PGO "gen") build: the profile is written every 30 s and on
@@ -66,6 +69,26 @@ void StartPgoWriter() {
 
 // fast_fma.h (x86-64-v2 build): file "fma_crt" = always the C runtime's fma.
 extern "C" bool sr_fma_use_crt = false;
+
+// Saints Reborn on Mac: under Wine there SDL's WASAPI output leaves
+// sub-millisecond gaps in the sound, about ten a second (heard as crackle,
+// worst in the menu music); DirectSound output has none. SDL reads its
+// environment once SDL3.dll is in use, and the SDK loads it later with its
+// window and audio modules, so the variable is set before main(). File
+// "audio_wasapi" next to the exe = SDL's default output.
+static bool g_wine_directsound = false;
+static bool g_wine_sdl_loaded_early = false;  // SDL3.dll was already there: too late
+namespace {
+struct WineAudioSetup {
+    WineAudioSetup() {
+        if (!sr::WineOnMac() || GetFileAttributesW(L"audio_wasapi") != INVALID_FILE_ATTRIBUTES) return;
+        if (GetEnvironmentVariableA("SDL_AUDIO_DRIVER", nullptr, 0)) return;  // the player's own choice
+        SetEnvironmentVariableA("SDL_AUDIO_DRIVER", "directsound");
+        g_wine_directsound = true;
+        g_wine_sdl_loaded_early = GetModuleHandleW(L"SDL3.dll") != nullptr;
+    }
+} g_wine_audio_setup;
+}  // namespace
 
 // ============================================================================
 // Guest memory safety net
@@ -599,7 +622,8 @@ protected:
             // "res_scale.txt" next to the exe.
             // Without the file: 1x on weak GPUs (less than 3 GB VRAM or
             // integrated), 2x otherwise.
-            int scale = hw.weak_gpu() ? 1 : 2;
+            // 1x on Apple silicon too: measured on an M2 Pro, 2x is GPU-bound at ~40 fps.
+            int scale = hw.weak_gpu() || hw.unified_memory ? 1 : 2;
             bool scale_from_file = false;
             if (FILE* rf = std::fopen("res_scale.txt", "rb")) {
                 int v = 0;
@@ -636,6 +660,33 @@ protected:
             sr::SetSetting("gpu.xenos.texture_cache_memory_limit_hard", std::to_string(texture_hard_mb_));
         }
         sr::SetSetting("gpu.d3d12.tiled_shared_memory", "false");
+        // Anti-aliasing of the finished frame. The 2x draw resolution smooths
+        // edges on PCs; on Apple silicon the game draws at 1x (see above), so
+        // the GPU's FXAA pass is on there instead. "aa.txt" next to the exe:
+        // none, fxaa or fxaa_extreme.
+        {
+            std::string aa = hw.unified_memory ? "fxaa" : "";
+            if (FILE* af = std::fopen("aa.txt", "rb")) {
+                char buf[32] = {};
+                if (std::fscanf(af, "%31s", buf) == 1) aa = buf;
+                std::fclose(af);
+            }
+            if (aa == "none" || aa == "fxaa" || aa == "fxaa_extreme") {
+                sr::SetSetting("gpu.xenos.swap_post_effect", aa);
+                anti_aliasing_ = aa;
+            }
+        }
+        // Output volume from "audio_gain.txt" next to the exe (1.0 = as the
+        // game mixes it). The stereo fold clamps at full scale, so a mix that
+        // runs hot distorts; a gain below 1 leaves headroom.
+        if (FILE* gf = std::fopen("audio_gain.txt", "rb")) {
+            double v = 0;
+            if (std::fscanf(gf, "%lf", &v) == 1 && v >= 0.05 && v <= 2.0) {
+                sr::SetSetting("apu.gain", std::to_string(v));
+                audio_gain_ = v;
+            }
+            std::fclose(gf);
+        }
         // Let the game prepare the next command buffers while the GPU thread
         // executes earlier ones (queue depth 4; each queued buffer carries
         // copies of the command memory it uses). The GPU thread may also run
@@ -693,7 +744,8 @@ protected:
             REXLOG_INFO("Hardware: CPU {} cores / {} threads, RAM {} MB | GPU '{}' (vendor {:04X}), {} MB VRAM, "
                         "{} MB shared{} | {} Direct3D 12 adapter(s)",
                         hw.physical_cores, hw.logical_cpus, hw.total_ram_mb, hw.adapter_name, hw.vendor_id,
-                        hw.dedicated_vram_mb, hw.shared_mem_mb, hw.integrated ? " (integrated)" : "",
+                        hw.dedicated_vram_mb, hw.shared_mem_mb,
+                        hw.integrated ? " (integrated)" : hw.unified_memory ? " (unified)" : "",
                         hw.adapter_count);
             if (gpu_adapter_ >= 0) REXLOG_INFO("GPU adapter {} chosen", gpu_adapter_);
         }
@@ -702,6 +754,12 @@ protected:
         if (!sr::PlayerName().empty()) REXLOG_INFO("Player name: {}", sr::PlayerName());
         REXLOG_INFO("Texture cache limits: {} / {} MB", texture_soft_mb_, texture_hard_mb_);
         REXLOG_INFO("Draw resolution scale: {}x", res_scale_);
+        if (!anti_aliasing_.empty()) REXLOG_INFO("Anti-aliasing: {}", anti_aliasing_);
+        if (audio_gain_ > 0) REXLOG_INFO("Audio output gain: {:.2f} (audio_gain.txt)", audio_gain_);
+        if (g_wine_directsound) {
+            if (g_wine_sdl_loaded_early) REXLOG_WARN("Audio: SDL3.dll was loaded before main(); DirectSound may not apply");
+            else REXLOG_INFO("Audio: running under Wine on macOS, using DirectSound output");
+        }
         if (FileExists("test_high_base"))
             REXLOG_INFO("test_high_base: usual guest memory address {}", high_base_taken_ ? "taken" : "was already in use");
 #ifdef _WIN32
@@ -802,6 +860,33 @@ protected:
 #endif
         // Code and script mods start once the executable is in memory.
         wml::Start(membase);
+        // Picture (the GPU's Modern Look pass, as mods use with set_look). On
+        // Apple silicon the game draws at 1x with FXAA, so a little sharpening
+        // and contrast are on by default there. "look.txt" next to the exe sets
+        // the 14 values (see wml.h set_look), "off" = none.
+        {
+            std::vector<float> look;
+            if (sr::GetHwProfile().unified_memory) {
+                look = {0.5f, 0.0f, 0.7f, 0.0f, 1.04f, 1.0f, 0.12f, 0.15f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 8.0f};
+            }
+            if (FILE* lf = std::fopen("look.txt", "rb")) {
+                char word[16] = {};
+                if (std::fscanf(lf, "%15s", word) == 1 && std::strcmp(word, "off") == 0) {
+                    look.clear();
+                } else {
+                    std::rewind(lf);
+                    std::vector<float> values;
+                    float v = 0.0f;
+                    while (values.size() < 14 && std::fscanf(lf, "%f", &v) == 1) values.push_back(v);
+                    if (values.size() >= 13) look = values;
+                }
+                std::fclose(lf);
+            }
+            if (!look.empty()) {
+                wml::SetLook(look.data(), int(look.size()));
+                REXLOG_INFO("Picture: sharpen {:.2f} contrast {:.2f} vibrance {:.2f}", look[0], look[4], look[6]);
+            }
+        }
         // Online fair play: modded or not, cheat-tool watch, online notices.
         sr::StartOnlineIntegrity(sr::AppRoot());
         // Discord status ("Playing Saints Reborn", what and how long).
@@ -864,7 +949,9 @@ protected:
     }
 
     // F11 toggles between fullscreen and windowed, F1 shows the frame rate,
-    // F10 cycles the frame rate cap (30/60/90/120/off).
+    // F10 cycles the frame rate cap (30/60/90/120/off). On a Mac keyboard the
+    // function keys need fn, so under Wine there the same things are also on
+    // Option+Return, ` and P (not while typing in the chat).
     void OnInputEvent(rex::InputEvent& event) override {
         if (event.type == rex::InputEvent::Type::kWheel) {
             sr::AddMouseWheel(event.scroll_y > 0 ? 1 : event.scroll_y < 0 ? -1 : 0);
@@ -872,15 +959,19 @@ protected:
             return;
         }
         if (event.type != rex::InputEvent::Type::kKeyDown || event.repeat) return;
-        if (event.key == rex::VirtualKey::kF11) {
+        const bool mac = sr::WineOnMac();
+        const bool mac_letters = mac && !sr::ChatTyping();
+        if (event.key == rex::VirtualKey::kF11 ||
+            (mac && event.key == rex::VirtualKey::kReturn &&
+             rex::HasFlags(event.modifiers, rex::KeyModifiers::kAlt))) {
             const bool fullscreen = sr::GetSetting("ui.fullscreen") == "true";
             sr::SetSetting("ui.fullscreen", fullscreen ? "false" : "true");
             event.handled = true;
-        } else if (event.key == rex::VirtualKey::kF1) {
+        } else if (event.key == rex::VirtualKey::kF1 || (mac_letters && event.key == rex::VirtualKey::kOem3)) {
             fps_overlay_.Toggle();
             fps_shown_ = fps_overlay_.IsVisible();
             event.handled = true;
-        } else if (event.key == rex::VirtualKey::kF10) {
+        } else if (event.key == rex::VirtualKey::kF10 || (mac_letters && event.key == rex::VirtualKey::kP)) {
             fps_overlay_.ShowNotice(sr::CycleFpsCap());
             event.handled = true;
         }
@@ -894,6 +985,8 @@ private:
     int gpu_adapter_ = -1;
     const char* live_reason_ = nullptr;
     int res_scale_ = 1;
+    std::string anti_aliasing_;  // empty = the SDK's default (none)
+    double audio_gain_ = 0;      // 0 = no audio_gain.txt
     uint64_t texture_soft_mb_ = 0, texture_hard_mb_ = 0;
     bool high_base_taken_ = false;
 #ifdef _WIN32
