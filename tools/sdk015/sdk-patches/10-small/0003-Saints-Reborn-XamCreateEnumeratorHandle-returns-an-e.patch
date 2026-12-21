@@ -1,4 +1,4 @@
-From 09684f574c88c998ccb7481716637fbeab52ff78 Mon Sep 17 00:00:00 2001
+From 41ec2cdce1beb89c55d11c49013ff6180f80ffe2 Mon Sep 17 00:00:00 2001
 From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 20:27:44 -0700
 Subject: [PATCH 3/6] Saints Reborn: XamCreateEnumeratorHandle returns an empty
@@ -34,22 +34,25 @@ its scratch buffer when the enumerator closes; no app runs here, so the
 buffer is freed at the first enumerate (app 0xFC, open message 0x58039
 only). A candidate for upstream.
 ---
- src/xam/xam_enum.cpp | 93 +++++++++++++++++++++++++++++++++++++++++---
- 1 file changed, 88 insertions(+), 5 deletions(-)
+ src/xam/xam_enum.cpp | 94 +++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 89 insertions(+), 5 deletions(-)
 
 diff --git a/src/xam/xam_enum.cpp b/src/xam/xam_enum.cpp
-index 8a7d9983..14de575b 100644
+index 8a7d9983..4025a0cf 100644
 --- a/src/xam/xam_enum.cpp
 +++ b/src/xam/xam_enum.cpp
-@@ -17,6 +17,7 @@
+@@ -17,8 +17,10 @@
  #include <rex/ppc/call.h>
  #include "xam/xam_ui.h"
  #include <rex/logging/log_category.h>
 +#include "xam/categories.h"
  #include <rex/ppc/hook.h>
  #include <rex/memory/mapped_ptr.h>
++#include <rex/kernel/guest_allocator.h>
  #include <rex/kernel/thread_registry.h>
-@@ -29,7 +30,10 @@
+ #include <rex/types.h>
+ #include <rex/kernel/title_runtime.h>
+@@ -29,7 +31,10 @@
  #include <rex/platform.h>
  #endif
  
@@ -60,7 +63,7 @@ index 8a7d9983..14de575b 100644
  #include "xam/xam_bodies.h"
  
  namespace rex {
-@@ -104,11 +108,90 @@ u32 XamEnumerate_entry(u32 handle, u32 flags, MappedVoid buffer, [[maybe_unused]
+@@ -104,11 +109,90 @@ u32 XamEnumerate_entry(u32 handle, u32 flags, MappedVoid buffer, [[maybe_unused]
    return result;
  }
  
