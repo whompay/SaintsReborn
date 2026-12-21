@@ -1,0 +1,161 @@
+From c57335bfc130da0a21fb5ecd9bede61445135aae Mon Sep 17 00:00:00 2001
+From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 04:10:17 -0700
+Subject: [PATCH] Saints Reborn: shader compiler messages without the working
+ folder
+
+The direct resolve and scene_post compute shaders log D3DCompile's
+messages at warning level when the shader compiled (error level only when
+it failed), with the source name alone: the compiler put the player's
+working folder in front of it.
+
+DecodeFloat20e4 of the direct depth resolve has one return. Its early
+return for 0 made FXC warn of a potentially uninitialized result (X4000);
+every path returned a value, and the result is the same for every input.
+---
+ src/gpu/xenos/d3d12/render_target_cache.cpp   | 17 ++++---
+ src/gpu/xenos/d3d12/scene_post.cpp            | 14 ++++--
+ .../xenos/d3d12/shader_compiler_messages.h    | 50 +++++++++++++++++++
+ 3 files changed, 72 insertions(+), 9 deletions(-)
+ create mode 100644 src/gpu/xenos/d3d12/shader_compiler_messages.h
+
+diff --git a/src/gpu/xenos/d3d12/render_target_cache.cpp b/src/gpu/xenos/d3d12/render_target_cache.cpp
+index 6c44e1f1..37e3140e 100644
+--- a/src/gpu/xenos/d3d12/render_target_cache.cpp
++++ b/src/gpu/xenos/d3d12/render_target_cache.cpp
+@@ -31,6 +31,7 @@
+ #include "gpu/xenos/d3d12/deferred_command_list.h"
+ #include "gpu/xenos/d3d12/render_target_cache.h"
+ #include "gpu/xenos/d3d12/scene_post.h"
++#include "gpu/xenos/d3d12/shader_compiler_messages.h"
+ #include "gpu/xenos/d3d12/texture_cache.h"
+ #include "gpu/xenos/format/dxbc.h"
+ #include "gpu/xenos/pipeline/shader/dxbc_translator.h"
+@@ -2101,16 +2102,16 @@ uint PackFloat20e4(uint f32) {
+   }
+   return (f24 >> 3) & 0xFFFFFFu;
+ }
++// One return: FXC warns about the result of a function that returns early (X4000).
+ uint DecodeFloat20e4(uint f24) {
+-  if (f24 == 0u) return 0u;
+   uint mantissa = f24 & 0xFFFFFu;
+   uint exponent = f24 >> 20;
+-  if (exponent == 0u) {
++  if (exponent == 0u && mantissa != 0u) {
+     uint shift = (31u - firstbithigh(mantissa)) - 11u;
+     exponent = 1u - shift;
+     mantissa = (mantissa << shift) & 0xFFFFFu;
+   }
+-  return (exponent << 23) + 0x38000000u + (mantissa << 3);
++  return f24 != 0u ? (exponent << 23) + 0x38000000u + (mantissa << 3) : 0u;
+ }
+ [numthreads(8, 8, 1)]
+ void pack_main(uint3 id : SV_DispatchThreadID) {
+@@ -2219,9 +2220,13 @@ Microsoft::WRL::ComPtr<ID3DBlob> CompileDirectResolveShader(const char* log_pref
+   HRESULT hr = compile(source, source_size, source_name, nullptr, nullptr, entry_point, "cs_5_1",
+                        D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors);
+   if (errors) {
+-    REXGPU_ERROR("{}: shader compiler output: {}", log_prefix,
+-                 std::string(static_cast<const char*>(errors->GetBufferPointer()),
+-                             errors->GetBufferSize()));
++    // Warnings when the shader compiled.
++    const std::string messages = ShaderCompilerMessages(*errors.Get(), source_name);
++    if (FAILED(hr) || !code) {
++      REXGPU_ERROR("{}: shader compiler output: {}", log_prefix, messages);
++    } else {
++      REXGPU_WARN("{}: shader compiler output: {}", log_prefix, messages);
++    }
+   }
+   if (FAILED(hr) || !code) {
+     REXGPU_ERROR("{}: failed to compile {} (0x{:08X})", log_prefix, what, static_cast<u32>(hr));
+diff --git a/src/gpu/xenos/d3d12/scene_post.cpp b/src/gpu/xenos/d3d12/scene_post.cpp
+index 4b2a1072..27701dbb 100644
+--- a/src/gpu/xenos/d3d12/scene_post.cpp
++++ b/src/gpu/xenos/d3d12/scene_post.cpp
+@@ -43,6 +43,8 @@
+ 
+ #include "gpu/xenos/d3d12/scene_post.h"
+ 
++#include "gpu/xenos/d3d12/shader_compiler_messages.h"
++
+ #include <algorithm>
+ #include <cctype>
+ #include <chrono>
+@@ -1405,9 +1407,15 @@ bool Initialize(D3D12CommandProcessor& cp, State& s) {
+                          kEntryPoints[i], "cs_5_1", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code,
+                          &errors);
+     if (errors) {
+-      REXLOG_ERROR("Scene post: {}{}: {}", kEntryPoints[i], optional ? " (in place)" : "",
+-                   std::string(static_cast<const char*>(errors->GetBufferPointer()),
+-                               errors->GetBufferSize()));
++      // Warnings when the shader compiled.
++      const std::string messages = ShaderCompilerMessages(*errors, "scene_post");
++      if (FAILED(hr) || !code) {
++        REXLOG_ERROR("Scene post: {}{}: {}", kEntryPoints[i], optional ? " (in place)" : "",
++                     messages);
++      } else {
++        REXLOG_WARN("Scene post: {}{}: {}", kEntryPoints[i], optional ? " (in place)" : "",
++                    messages);
++      }
+       errors->Release();
+     }
+     if (FAILED(hr) || !code) {
+diff --git a/src/gpu/xenos/d3d12/shader_compiler_messages.h b/src/gpu/xenos/d3d12/shader_compiler_messages.h
+new file mode 100644
+index 00000000..bbdde82f
+--- /dev/null
++++ b/src/gpu/xenos/d3d12/shader_compiler_messages.h
+@@ -0,0 +1,50 @@
++/**
++ ******************************************************************************
++ * Saints Reborn: D3DCompile's messages for the log (the direct resolves and
++ * scene_post compile their compute shaders at run time).
++ ******************************************************************************
++ */
++
++#pragma once
++
++#include <string>
++#include <string_view>
++
++#include <d3dcommon.h>
++
++namespace rex::gpu::d3d12 {
++
++/**
++ * Saints Reborn: the text of D3DCompile's messages for the log. The compiler puts the working
++ * folder in front of the source name, so every message would carry the player's folder; that is
++ * left out, as are the trailing line break and terminator.
++ *
++ * @param source_name The name the source was compiled under.
++ */
++inline std::string ShaderCompilerMessages(ID3DBlob& messages, std::string_view source_name) {
++  std::string_view text(static_cast<const char*>(messages.GetBufferPointer()),
++                        messages.GetBufferSize());
++  while (!text.empty() && (text.back() == '\0' || text.back() == '\n' || text.back() == '\r')) {
++    text.remove_suffix(1);
++  }
++  std::string result;
++  result.reserve(text.size());
++  while (!text.empty()) {
++    const size_t line_end = text.find('\n');
++    std::string_view line = text.substr(0, line_end);
++    const size_t name = line.find(source_name);
++    if (name != std::string_view::npos && name > 0 &&
++        (line[name - 1] == '\\' || line[name - 1] == '/')) {
++      line.remove_prefix(name);
++    }
++    result.append(line);
++    if (line_end == std::string_view::npos) {
++      break;
++    }
++    result.push_back('\n');
++    text.remove_prefix(line_end + 1);
++  }
++  return result;
++}
++
++}  // namespace rex::gpu::d3d12
+-- 
+2.55.0.windows.5
+
