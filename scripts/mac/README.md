@@ -51,6 +51,9 @@ mix). These files work the same on a PC, where nothing changes without them (see
 [README](../../README.md)).
 
 Co-op by direct IP needs macOS's Local Network permission for the app; join codes work without it.
+To host co-op by direct IP, macOS's firewall must also let Wine in: if **System Settings > Network > Firewall** is
+on, open **Options** and set `wineserver` (in the Game Porting Toolkit's `wine/bin`) to allow incoming connections,
+or other players' joins get no answer. Joining someone else's session works without it.
 
 ## What is Mac-specific
 
