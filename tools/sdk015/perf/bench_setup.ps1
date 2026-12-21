@@ -7,7 +7,8 @@
 #   bench_setup.ps1 -Source C:\Games\SaintsReborn\dist -Target C:\Games\SaintsReborn-bench010\dist [-ResScale 2]
 #   bench_setup.ps1 -Target C:\Games\SaintsReborn-bench010\dist -Remove
 # Delete a test folder only with -Remove: Windows PowerShell's Remove-Item -Recurse can follow the junctions into
-# the installed game and delete its files.
+# the installed game and delete its files. Both modes refuse the installed game (C:\Games\SaintsReborn) outright;
+# -Remove and setting up again need the marker this script writes into a folder it makes (bench_guard.ps1).
 param(
     [string]$Source = "",
     [Parameter(Mandatory = $true)][string]$Target,
@@ -15,8 +16,10 @@ param(
     [switch]$Remove
 )
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "bench_guard.ps1")
 if ($Remove) {
     if (-not (Test-Path $Target)) { return }
+    Assert-BenchFolder $Target
     Get-ChildItem (Join-Path $Target "game") -ErrorAction SilentlyContinue | Where-Object { $_.LinkType -eq "Junction" } |
         ForEach-Object { cmd /c rmdir "$($_.FullName)" | Out-Null }
     if (Get-ChildItem -Recurse $Target -Attributes ReparsePoint -ErrorAction SilentlyContinue) { throw "links left in $Target" }
@@ -26,9 +29,14 @@ if ($Remove) {
 }
 if (-not $Source) { throw "-Source is needed" }
 $Source = (Resolve-Path $Source).Path
-if ((Test-Path $Target) -and (Resolve-Path $Target).Path -eq $Source) { throw "the target is the source" }
+Assert-NotInstalledGame $Target
+if ((Test-Path $Target) -and (Get-ChildItem -Force $Target | Select-Object -First 1)) {
+    Assert-BenchFolder $Target   # an existing folder is set up again only if this script made it
+}
 New-Item -ItemType Directory -Force $Target | Out-Null
 $Target = (Resolve-Path $Target).Path
+if ($Target -ieq $Source) { throw "the target is the source" }
+Set-Content -Encoding ascii (Join-Path $Target $BenchMarker) "Benchmark folder made by tools/sdk015/perf/bench_setup.ps1 from $Source."
 
 # The program and the files it reads at start. Developer switch files and testing leftovers stay behind.
 Get-ChildItem $Source -File | Where-Object {

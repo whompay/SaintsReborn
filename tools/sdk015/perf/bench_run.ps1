@@ -6,8 +6,11 @@
 # Each window: frame times from PresentMon (mean, p50, p95, p99, 1% low, CPU and GPU busy), the process's CPU time
 # and its busiest threads, RAM, and dedicated / shared video memory. Results in -Out\summary.json; nothing is written
 # outside the test folder and -Out.
+# -Dist must be a folder bench_setup.ps1 made (its marker file); the installed game is refused (bench_guard.ps1).
+# PresentMon: -PresentMon, else the first PresentMon*.exe on PATH, else the copy AMD's driver installs; without one
+# the run stops before the game starts.
 #   bench_run.ps1 -Label v010_1 -Dist C:\Games\SaintsReborn-bench010\dist [-Exe ...] [-GameArgs "a,b"]
-#                 [-WmlLog <dist>\mods\wml.log]
+#                 [-WmlLog <dist>\mods\wml.log] [-PresentMon <exe>]
 param(
     [Parameter(Mandatory = $true)][string]$Label,
     [Parameter(Mandatory = $true)][string]$Dist,
@@ -17,14 +20,27 @@ param(
     [string]$Out = "",
     [int]$IdleSeconds = 25,
     [int]$TurnSeconds = 55,
-    [int]$Timeout = 300
+    [int]$Timeout = 300,
+    [string]$PresentMon = ""
 )
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "bench_guard.ps1")
+Assert-BenchFolder $Dist
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..\..\..")).Path
 $Dist = (Resolve-Path $Dist).Path
+if (-not $PresentMon) {
+    $onPath = Get-Command "PresentMon*.exe" -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($onPath) { $PresentMon = $onPath.Source }
+    elseif (Test-Path "C:\Program Files\AMD\CNext\CNext\PresentMon-x64.exe") { $PresentMon = "C:\Program Files\AMD\CNext\CNext\PresentMon-x64.exe" }
+}
+if (-not $PresentMon -or -not (Test-Path -LiteralPath $PresentMon)) {
+    throw "PresentMon not found: pass -PresentMon <exe> or put PresentMon*.exe on PATH (no frame data without it)"
+}
 if (-not $Exe) { $Exe = Join-Path $Dist "saintsrow.exe" }
 if (-not $WmlLog) { $WmlLog = Join-Path $Dist "mods\wml.log" }
 if (-not $Out) { $Out = Join-Path $Root "build\bench\$Label" }
+Assert-NotInstalledGame $Out
+Assert-NotInstalledGame $WmlLog
 if (Test-Path $Out) { Remove-Item -Recurse -Force $Out }
 New-Item -ItemType Directory -Force $Out | Out-Null
 $Out = (Resolve-Path $Out).Path
@@ -90,13 +106,9 @@ function Measure-Window($name, $seconds, $proc) {
     [BenchNative]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero); [BenchNative]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
     [BenchNative]::SetForegroundWindow($h) | Out-Null
     $csv = Join-Path $Out "$name.csv"
-    $pm = "C:\Program Files\AMD\CNext\CNext\PresentMon-x64.exe"
-    $pmProc = $null
-    if (Test-Path $pm) {
-        $pmArgs = "--process_id $($proc.Id) --timed $seconds --terminate_after_timed --output_file `"$csv`" --no_console_stats --session_name SRBench_$($Label)_$name"
-        $pmProc = Start-Process -FilePath $pm -ArgumentList $pmArgs -PassThru -WindowStyle Hidden `
-            -RedirectStandardOutput (Join-Path $Out "$name.pm_out.txt") -RedirectStandardError (Join-Path $Out "$name.pm_err.txt")
-    }
+    $pmArgs = "--process_id $($proc.Id) --timed $seconds --terminate_after_timed --output_file `"$csv`" --no_console_stats --session_name SRBench_$($Label)_$name"
+    $pmProc = Start-Process -FilePath $PresentMon -ArgumentList $pmArgs -PassThru -WindowStyle Hidden `
+        -RedirectStandardOutput (Join-Path $Out "$name.pm_out.txt") -RedirectStandardError (Join-Path $Out "$name.pm_err.txt")
     $cpu0 = $proc.TotalProcessorTime.TotalMilliseconds
     $th0 = Get-ThreadTimes $proc; $w0 = Get-Date
     $busySeen = @{}; $nextCheck = Get-Date; $midShot = $false
@@ -119,7 +131,7 @@ function Measure-Window($name, $seconds, $proc) {
     $th1 = Get-ThreadTimes $proc; $secs = ((Get-Date) - $w0).TotalSeconds
     $vram = Get-VideoMemoryMB $proc.Id
     & (Join-Path $PSScriptRoot "..\shot.ps1") -ProcessId $proc.Id -Out (Join-Path $Out "$name.png") | Out-Null
-    if ($pmProc) { $pmProc.WaitForExit(15000) | Out-Null }
+    $pmProc.WaitForExit(15000) | Out-Null
 
     $threads = foreach ($id in $th1.Keys) {
         $before = if ($th0.ContainsKey($id)) { $th0[$id].Ms } else { 0 }
@@ -128,27 +140,25 @@ function Measure-Window($name, $seconds, $proc) {
     $byName = $threads | Group-Object { if ($_.Name) { $_.Name -replace '\d+$', '#' } else { "(unnamed)" } } | ForEach-Object {
         [pscustomobject]@{ Name = $_.Name; Count = $_.Count; MsPerS = [math]::Round(($_.Group | Measure-Object MsPerS -Sum).Sum, 1) }
     } | Sort-Object MsPerS -Descending
-    $frames = $null
-    if (Test-Path $csv) {
-        $rows = Import-Csv $csv | Where-Object { $_.FrameTime -ne "NA" }
-        $ft = @($rows | ForEach-Object { [double]$_.FrameTime } | Sort-Object)
-        if ($ft.Count -gt 10) {
-            $pct = { param($q) $ft[[math]::Min($ft.Count - 1, [int][math]::Floor($q * $ft.Count))] }
-            $slowest = @($ft | Select-Object -Last ([math]::Max(1, [int][math]::Floor($ft.Count / 100))))
-            $mean = ($ft | Measure-Object -Average).Average
-            $busy = @($rows | Where-Object { $_.CPUBusy -ne "NA" } | ForEach-Object { [double]$_.CPUBusy })
-            $gpu = @($rows | Where-Object { $_.GPUBusy -ne "NA" } | ForEach-Object { [double]$_.GPUBusy })
-            $frames = [pscustomobject]@{
-                # Seconds the frames cover: well below the window means the capture lost frames.
-                Count = $ft.Count; CoveredSeconds = [math]::Round(($ft | Measure-Object -Sum).Sum / 1000, 1)
-                Fps = [math]::Round(1000 / $mean, 1); MeanMs = [math]::Round($mean, 2)
-                P50 = [math]::Round((& $pct 0.5), 2); P95 = [math]::Round((& $pct 0.95), 2); P99 = [math]::Round((& $pct 0.99), 2)
-                Low1Fps = [math]::Round(1000 / ($slowest | Measure-Object -Average).Average, 1)
-                Max = [math]::Round($ft[-1], 2)
-                CpuBusyMs = [math]::Round(($busy | Measure-Object -Average).Average, 2)
-                GpuBusyMs = [math]::Round(($gpu | Measure-Object -Average).Average, 2)
-            }
-        }
+    # No frame data is a failed run, never an empty result.
+    if (-not (Test-Path $csv)) { throw "PresentMon wrote no $name.csv (see $name.pm_err.txt)" }
+    $rows = Import-Csv $csv | Where-Object { $_.FrameTime -ne "NA" }
+    $ft = @($rows | ForEach-Object { [double]$_.FrameTime } | Sort-Object)
+    if ($ft.Count -le 10) { throw "PresentMon recorded $($ft.Count) frames in the $name window (see $name.pm_err.txt)" }
+    $pct = { param($q) $ft[[math]::Min($ft.Count - 1, [int][math]::Floor($q * $ft.Count))] }
+    $slowest = @($ft | Select-Object -Last ([math]::Max(1, [int][math]::Floor($ft.Count / 100))))
+    $mean = ($ft | Measure-Object -Average).Average
+    $busy = @($rows | Where-Object { $_.CPUBusy -ne "NA" } | ForEach-Object { [double]$_.CPUBusy })
+    $gpu = @($rows | Where-Object { $_.GPUBusy -ne "NA" } | ForEach-Object { [double]$_.GPUBusy })
+    $frames = [pscustomobject]@{
+        # Seconds the frames cover: well below the window means the capture lost frames.
+        Count = $ft.Count; CoveredSeconds = [math]::Round(($ft | Measure-Object -Sum).Sum / 1000, 1)
+        Fps = [math]::Round(1000 / $mean, 1); MeanMs = [math]::Round($mean, 2)
+        P50 = [math]::Round((& $pct 0.5), 2); P95 = [math]::Round((& $pct 0.95), 2); P99 = [math]::Round((& $pct 0.99), 2)
+        Low1Fps = [math]::Round(1000 / ($slowest | Measure-Object -Average).Average, 1)
+        Max = [math]::Round($ft[-1], 2)
+        CpuBusyMs = [math]::Round(($busy | Measure-Object -Average).Average, 2)
+        GpuBusyMs = [math]::Round(($gpu | Measure-Object -Average).Average, 2)
     }
     return [pscustomobject]@{
         Window = $name; Seconds = [math]::Round($secs, 1)
