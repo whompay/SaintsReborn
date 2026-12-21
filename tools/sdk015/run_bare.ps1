@@ -1,9 +1,16 @@
-# SDK v0.15 port, stage 1: boot the bare title for a fixed time, keep its log and
+# SDK v0.15 port: boot a title build for a fixed time, keep its log and
 # pictures of its window. The game is read from -Game, read-only (v0.15 mounts a
 # game folder read-only unless title.game_writable is set, and it is forced off
-# here). Config, logs, saves and caches all go to -Out.
+# here). Config, logs, saves and caches all go to -Out, which is also app.root.
 #   run_bare.ps1 -Game <game folder> -Out <test folder> [-Seconds 90] [-Shots 20,45,80]
 #                [-Keys 25:Down,27:Space] [-Extra --hid.mnk_mode=true,--log.level=info]
+#                [-Exe <saintsrow.exe>] [-Prepare <installed dist folder>]
+# -Exe: the exe to run (default: the bare title from stage1.ps1; the project
+# build is build\sdk015-project\out\saintsrow.exe from build_project.ps1).
+# -Prepare: copy into -Out what a test of the project build needs from an
+# installed game's dist folder (copies, never links; the dist folder is only
+# read): the core parts, player_name.txt, kbm_ui.bin, the newest save and the
+# profile settings.
 # -Keys: "<second>:<key>" presses sent to the game window (keys: Down, Up, Left,
 # Right, Space, Return, Escape, Back, a letter or digit, optionally "Shift+"
 # first). With
@@ -15,7 +22,9 @@ param(
     [int]$Seconds = 90,
     [string]$Shots = "20,45,80",
     [string]$Keys = "",
-    [string]$Extra = ""
+    [string]$Extra = "",
+    [string]$Exe = "",
+    [string]$Prepare = ""
 )
 # Lists come in as comma-separated strings so `powershell -File` can pass them.
 $shotList = @($Shots -split "," | Where-Object { $_ } | ForEach-Object { [int]$_ })
@@ -23,10 +32,35 @@ $keyList = @($Keys -split "," | Where-Object { $_ })
 $extraList = @($Extra -split "," | Where-Object { $_ })
 $ErrorActionPreference = "Stop"
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
-$Exe = Join-Path $Root "build\sdk015-bare\out\saintsrow.exe"
-if (-not (Test-Path $Exe)) { throw "bare title not built (stage1.ps1)" }
+if (-not $Exe) { $Exe = Join-Path $Root "build\sdk015-bare\out\saintsrow.exe" }
+if (-not (Test-Path $Exe)) { throw "$Exe not built (stage1.ps1 / build_project.ps1)" }
 New-Item -ItemType Directory -Force $Out | Out-Null
 $Out = (Resolve-Path $Out).Path
+
+if ($Prepare) {
+    $dist = (Resolve-Path $Prepare).Path
+    if (Test-Path (Join-Path $dist "core")) {
+        Copy-Item -Recurse -Force (Join-Path $dist "core") $Out
+    }
+    foreach ($f in "player_name.txt", "kbm_ui.bin") {
+        if (Test-Path (Join-Path $dist $f)) { Copy-Item -Force (Join-Path $dist $f) $Out }
+    }
+    # Saves: the v0.10 layout keeps them in the game folder; v0.15 in app.user_root.
+    $saves = Join-Path $dist "game\B13EBABEBABEBABE\545107D1\00000001"
+    $newest = Get-ChildItem -Directory $saves -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
+    if ($newest) {
+        $to = Join-Path $Out "user\B13EBABEBABEBABE\545107D1\00000001"
+        New-Item -ItemType Directory -Force $to | Out-Null
+        Copy-Item -Recurse -Force $newest.FullName $to
+    }
+    $profile = Get-ChildItem -Directory (Join-Path $dist "game\545107D1\profile") -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($profile) {
+        $to = Join-Path $Out "user\545107D1\profile\User"
+        New-Item -ItemType Directory -Force $to | Out-Null
+        Copy-Item -Force (Join-Path $profile.FullName "*") $to
+    }
+    Write-Output ("prepared {0}: core, player_name.txt, kbm_ui.bin, save {1}" -f $Out, $(if ($newest) { $newest.Name } else { "none" }))
+}
 
 $gameArgs = @(
     "--app.root=$Out",
