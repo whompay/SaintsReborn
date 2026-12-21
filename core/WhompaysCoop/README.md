@@ -79,5 +79,5 @@ Each writes `Mission credit: ...` lines to the log.
 - Joiner: **Join Co-op** (main menu or pause > **CO-OP**) and type the code instead of an IP.
 - No port forwarding or VPN needed: it goes through Epic Online Services (free; no Epic account needed). The `eos` folder and `eos.ini` must be next to the DLL.
 - Your address stays private: every online connection goes through Epic's relay servers, so the other players never see your internet address (`online_direct = 0` in `mod.ini`, the default). `online_direct = 1` connects directly when it can (a little less delay, but each player sees the other's address).
-- If going online fails with a device ID error, co-op deletes Epic's device ID on this PC, makes a new one and tries once more; if that fails too, play on the same network by IP (host: pause > **CO-OP** > **Host Co-op (LAN)**; the others type the host's IP in **Join Co-op**).
+- If Epic can't save or read this PC's device ID, co-op deletes it, makes a new one and tries once more (your friend code changes then); if that fails too, play on the same network by IP (host: pause > **CO-OP** > **Host Co-op (LAN)**; the others type the host's IP in **Join Co-op**).
 - An IP address typed in **Join Co-op** (or in `join_ip.txt`) always joins directly, never online; it needs a host that hosted by IP (**Host Co-op (LAN)** or F6, then **1**), not an online one.

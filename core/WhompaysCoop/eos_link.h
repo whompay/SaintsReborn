@@ -344,22 +344,19 @@ inline void RefreshOwner() {
 // saved already), then Login uses it. On one PC Epic made the device ID but
 // couldn't save it ("Failed to save DeviceId access credentials on the local
 // device", EOS_UnexpectedError) and co-op stopped at "device ID:
-// EOS_UnexpectedError". A device ID that can't be made or used is deleted and
+// EOS_UnexpectedError". A device ID that can't be made or read is deleted and
 // made again, once per session (never a loop), and the login runs again; if
-// that fails too the message says why and what still works. Network and
-// service errors aren't the device ID's fault: those fail as before.
+// that fails too the message says why and what still works.
+// Only then (2026-12-21): a new device ID is a new Epic player ID, and the
+// game's own online layer logs in with the same device ID, so its friend code
+// changes too and friends who added the old code no longer find this player.
+// Credential, token and service errors at the login (Epic's service, a clock
+// that is off, the product's settings) and network errors fail as before,
+// with the saved device ID left alone.
 inline bool device_renewed = false;   // this session's one delete-and-make-again (Begin clears it)
-inline bool DeviceIdUnusable(EOS_EResult r) {
-  switch (r) {
-    case EOS_EResult::EOS_UnexpectedError:      // (#83: not saved on this PC)
-    case EOS_EResult::EOS_NotFound:             // (Login: no device ID saved, or it can't be read)
-    case EOS_EResult::EOS_InvalidCredentials: case EOS_EResult::EOS_InvalidAuth:
-    case EOS_EResult::EOS_Connect_InvalidToken: case EOS_EResult::EOS_Connect_AuthExpired:
-    case EOS_EResult::EOS_Connect_ExternalTokenValidationFailed:
-      return true;
-    default:
-      return false;
-  }
+inline bool DeviceIdUnusable(bool login, EOS_EResult r) {
+  return login ? r == EOS_EResult::EOS_NotFound            // (no device ID saved, or it can't be read)
+               : r == EOS_EResult::EOS_UnexpectedError;    // (#83: made but not saved on this PC)
 }
 inline void DeviceIdFailed(const char* step, EOS_EResult r) {
   Fail(std::string("Epic could not save or use this PC's device ID (") + step + ": " + R(r) +
@@ -392,7 +389,7 @@ inline void OnLogin(const EOS_Connect_LoginCallbackInfo* d) {
     });
     return;
   }
-  if (DeviceIdUnusable(d->ResultCode)) {
+  if (DeviceIdUnusable(true, d->ResultCode)) {
     if (!device_renewed) RenewDeviceId("login", d->ResultCode); else DeviceIdFailed("login", d->ResultCode);
     return;
   }
@@ -419,7 +416,7 @@ inline void MakeDeviceId() {
       LoginWithDeviceId();
       return;
     }
-    if (DeviceIdUnusable(d->ResultCode)) {
+    if (DeviceIdUnusable(false, d->ResultCode)) {
       if (!device_renewed) RenewDeviceId("making it", d->ResultCode); else DeviceIdFailed("making it", d->ResultCode);
       return;
     }
