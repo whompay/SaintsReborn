@@ -1,0 +1,192 @@
+# SDK v0.15 port benchmark: one run of a build in a test folder made by bench_setup.ps1.
+# Puts BenchRoute in as the only mod (the core parts stay), starts the game in the folder (autobench loads the newest
+# save), and measures two windows that start on BenchRoute's log lines, so load times do not move them:
+#   idle  -IdleSeconds from "BENCH idle" (the save's spot)
+#   turn  -TurnSeconds from "BENCH turn" (a street, the camera turning at a fixed rate)
+# Each window: frame times from PresentMon (mean, p50, p95, p99, 1% low, CPU and GPU busy), the process's CPU time
+# and its busiest threads, RAM, and dedicated / shared video memory. Results in -Out\summary.json; nothing is written
+# outside the test folder and -Out.
+#   bench_run.ps1 -Label v010_1 -Dist C:\Games\SaintsReborn-bench010\dist [-Exe ...] [-GameArgs "a,b"]
+#                 [-WmlLog <dist>\mods\wml.log]
+param(
+    [Parameter(Mandatory = $true)][string]$Label,
+    [Parameter(Mandatory = $true)][string]$Dist,
+    [string]$Exe = "",
+    [string]$GameArgs = "",
+    [string]$WmlLog = "",
+    [string]$Out = "",
+    [int]$IdleSeconds = 25,
+    [int]$TurnSeconds = 55,
+    [int]$Timeout = 300
+)
+$ErrorActionPreference = "Stop"
+$Root = (Resolve-Path (Join-Path $PSScriptRoot "..\..\..")).Path
+$Dist = (Resolve-Path $Dist).Path
+if (-not $Exe) { $Exe = Join-Path $Dist "saintsrow.exe" }
+if (-not $WmlLog) { $WmlLog = Join-Path $Dist "mods\wml.log" }
+if (-not $Out) { $Out = Join-Path $Root "build\bench\$Label" }
+if (Test-Path $Out) { Remove-Item -Recurse -Force $Out }
+New-Item -ItemType Directory -Force $Out | Out-Null
+$Out = (Resolve-Path $Out).Path
+
+# BenchRoute is the only mod; a fresh mod log.
+$mods = Join-Path $Dist "mods"
+New-Item -ItemType Directory -Force $mods | Out-Null
+robocopy (Join-Path $PSScriptRoot "BenchRoute") (Join-Path $mods "BenchRoute") /MIR /NFL /NDL /NJH /NJS /NP | Out-Null
+Set-Content -Encoding ascii (Join-Path $mods "modlist.ini") "; benchmark: BenchRoute only`r`n+ BenchRoute"
+Remove-Item -Force $WmlLog -ErrorAction SilentlyContinue
+
+Add-Type @'
+using System; using System.Runtime.InteropServices;
+public class BenchNative {
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+  [DllImport("kernel32.dll")] public static extern IntPtr OpenThread(uint access, bool inherit, uint id);
+  [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
+  [DllImport("kernel32.dll")] public static extern int GetThreadDescription(IntPtr h, out IntPtr desc);
+  [DllImport("kernel32.dll")] public static extern IntPtr LocalFree(IntPtr p);
+  public static string Name(int id) {
+    IntPtr h = OpenThread(0x0800, false, (uint)id);  // THREAD_QUERY_LIMITED_INFORMATION
+    if (h == IntPtr.Zero) return "";
+    IntPtr p; string s = "";
+    if (GetThreadDescription(h, out p) >= 0 && p != IntPtr.Zero) { s = Marshal.PtrToStringUni(p); LocalFree(p); }
+    CloseHandle(h);
+    return s;
+  }
+}
+'@
+
+function Get-ThreadTimes($proc) {
+    $t = @{}
+    $proc.Refresh()
+    foreach ($th in $proc.Threads) {
+        try { $t[$th.Id] = [pscustomobject]@{ Ms = $th.TotalProcessorTime.TotalMilliseconds; Name = [BenchNative]::Name($th.Id) } } catch { }
+    }
+    return $t
+}
+
+function Get-VideoMemoryMB($id) {
+    $r = [ordered]@{ DedicatedMB = $null; SharedMB = $null }
+    try {
+        $c = Get-Counter -ErrorAction Stop -Counter "\GPU Process Memory(pid_$($id)_*)\Dedicated Usage", "\GPU Process Memory(pid_$($id)_*)\Shared Usage"
+        $ded = ($c.CounterSamples | Where-Object { $_.Path -like "*dedicated usage" } | Measure-Object CookedValue -Sum).Sum
+        $sha = ($c.CounterSamples | Where-Object { $_.Path -like "*shared usage" } | Measure-Object CookedValue -Sum).Sum
+        $r.DedicatedMB = [math]::Round($ded / 1MB); $r.SharedMB = [math]::Round($sha / 1MB)
+    } catch { }
+    return [pscustomobject]$r
+}
+
+function Wait-Marker($pattern, $proc) {
+    $deadline = (Get-Date).AddSeconds($Timeout)
+    while ((Get-Date) -lt $deadline -and -not $proc.HasExited) {
+        if ((Test-Path $WmlLog) -and (Select-String -Path $WmlLog -Pattern $pattern -Quiet)) { return $true }
+        Start-Sleep -Milliseconds 250
+    }
+    return $false
+}
+
+function Measure-Window($name, $seconds, $proc) {
+    $h = (Get-Process -Id $proc.Id).MainWindowHandle
+    [BenchNative]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero); [BenchNative]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
+    [BenchNative]::SetForegroundWindow($h) | Out-Null
+    $csv = Join-Path $Out "$name.csv"
+    $pm = "C:\Program Files\AMD\CNext\CNext\PresentMon-x64.exe"
+    $pmProc = $null
+    if (Test-Path $pm) {
+        $pmArgs = "--process_id $($proc.Id) --timed $seconds --terminate_after_timed --output_file `"$csv`" --no_console_stats --session_name SRBench_$($Label)_$name"
+        $pmProc = Start-Process -FilePath $pm -ArgumentList $pmArgs -PassThru -WindowStyle Hidden `
+            -RedirectStandardOutput (Join-Path $Out "$name.pm_out.txt") -RedirectStandardError (Join-Path $Out "$name.pm_err.txt")
+    }
+    $cpu0 = $proc.TotalProcessorTime.TotalMilliseconds
+    $th0 = Get-ThreadTimes $proc; $w0 = Get-Date
+    $busySeen = @{}; $nextCheck = Get-Date; $midShot = $false
+    while (((Get-Date) - $w0).TotalSeconds -lt $seconds -and -not $proc.HasExited) {
+        if (-not $midShot -and ((Get-Date) - $w0).TotalSeconds -ge $seconds / 2) {
+            & (Join-Path $PSScriptRoot "..\shot.ps1") -ProcessId $proc.Id -Out (Join-Path $Out "$name.mid.png") | Out-Null
+            $midShot = $true
+        }
+        if ((Get-Date) -ge $nextCheck) {
+            Get-Process -Name "ninja", "clang", "clang++", "lld-link", "cmake", "rexglue" -ErrorAction SilentlyContinue |
+                ForEach-Object { $busySeen[$_.ProcessName] = 1 + [int]$busySeen[$_.ProcessName] }
+            Get-Process -Name "saintsrow" -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $proc.Id } |
+                ForEach-Object { $busySeen["other saintsrow"] = 1 + [int]$busySeen["other saintsrow"] }
+            $nextCheck = (Get-Date).AddSeconds(5)
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    if ($proc.HasExited) { throw "game exited during the $name window" }
+    $proc.Refresh(); $cpu1 = $proc.TotalProcessorTime.TotalMilliseconds
+    $th1 = Get-ThreadTimes $proc; $secs = ((Get-Date) - $w0).TotalSeconds
+    $vram = Get-VideoMemoryMB $proc.Id
+    & (Join-Path $PSScriptRoot "..\shot.ps1") -ProcessId $proc.Id -Out (Join-Path $Out "$name.png") | Out-Null
+    if ($pmProc) { $pmProc.WaitForExit(15000) | Out-Null }
+
+    $threads = foreach ($id in $th1.Keys) {
+        $before = if ($th0.ContainsKey($id)) { $th0[$id].Ms } else { 0 }
+        [pscustomobject]@{ Name = $th1[$id].Name; MsPerS = [math]::Round(($th1[$id].Ms - $before) / $secs, 1) }
+    }
+    $byName = $threads | Group-Object { if ($_.Name) { $_.Name -replace '\d+$', '#' } else { "(unnamed)" } } | ForEach-Object {
+        [pscustomobject]@{ Name = $_.Name; Count = $_.Count; MsPerS = [math]::Round(($_.Group | Measure-Object MsPerS -Sum).Sum, 1) }
+    } | Sort-Object MsPerS -Descending
+    $frames = $null
+    if (Test-Path $csv) {
+        $rows = Import-Csv $csv | Where-Object { $_.FrameTime -ne "NA" }
+        $ft = @($rows | ForEach-Object { [double]$_.FrameTime } | Sort-Object)
+        if ($ft.Count -gt 10) {
+            $pct = { param($q) $ft[[math]::Min($ft.Count - 1, [int][math]::Floor($q * $ft.Count))] }
+            $slowest = @($ft | Select-Object -Last ([math]::Max(1, [int][math]::Floor($ft.Count / 100))))
+            $mean = ($ft | Measure-Object -Average).Average
+            $busy = @($rows | Where-Object { $_.CPUBusy -ne "NA" } | ForEach-Object { [double]$_.CPUBusy })
+            $gpu = @($rows | Where-Object { $_.GPUBusy -ne "NA" } | ForEach-Object { [double]$_.GPUBusy })
+            $frames = [pscustomobject]@{
+                # Seconds the frames cover: well below the window means the capture lost frames.
+                Count = $ft.Count; CoveredSeconds = [math]::Round(($ft | Measure-Object -Sum).Sum / 1000, 1)
+                Fps = [math]::Round(1000 / $mean, 1); MeanMs = [math]::Round($mean, 2)
+                P50 = [math]::Round((& $pct 0.5), 2); P95 = [math]::Round((& $pct 0.95), 2); P99 = [math]::Round((& $pct 0.99), 2)
+                Low1Fps = [math]::Round(1000 / ($slowest | Measure-Object -Average).Average, 1)
+                Max = [math]::Round($ft[-1], 2)
+                CpuBusyMs = [math]::Round(($busy | Measure-Object -Average).Average, 2)
+                GpuBusyMs = [math]::Round(($gpu | Measure-Object -Average).Average, 2)
+            }
+        }
+    }
+    return [pscustomobject]@{
+        Window = $name; Seconds = [math]::Round($secs, 1)
+        OtherWork = (($busySeen.Keys | Sort-Object | ForEach-Object { "$_ x$($busySeen[$_])" }) -join ", ")
+        ProcessCpuMsPerS = [math]::Round(($cpu1 - $cpu0) / $secs, 1)
+        WorkingSetMB = [math]::Round($proc.WorkingSet64 / 1MB); PrivateMB = [math]::Round($proc.PrivateMemorySize64 / 1MB)
+        VideoDedicatedMB = $vram.DedicatedMB; VideoSharedMB = $vram.SharedMB
+        Frames = $frames; Threads = @($byName | Select-Object -First 12)
+    }
+}
+
+# One heavy job at a time on this PC.
+$names = "saintsrow", "saintsrow_compat", "ninja", "clang", "clang++", "lld-link"
+while (Get-Process -Name $names -ErrorAction SilentlyContinue) { Start-Sleep -Seconds 5 }
+
+$argList = @($GameArgs -split "," | Where-Object { $_ })
+"$Exe $($argList -join ' ')" | Set-Content (Join-Path $Out "command.txt")
+$start = @{ FilePath = $Exe; WorkingDirectory = $Dist; PassThru = $true
+    RedirectStandardOutput = (Join-Path $Out "stdout.txt"); RedirectStandardError = (Join-Path $Out "stderr.txt") }
+if ($argList) { $start.ArgumentList = $argList }
+$p = Start-Process @start
+$t0 = Get-Date
+$windows = @()
+try {
+    Start-Sleep -Seconds 5
+    if (-not $p.HasExited) { [BenchNative]::SetForegroundWindow((Get-Process -Id $p.Id).MainWindowHandle) | Out-Null }
+    if (-not (Wait-Marker "BENCH idle" $p)) { throw "no BENCH idle line in $Timeout s" }
+    $idleAt = ((Get-Date) - $t0).TotalSeconds
+    $windows += Measure-Window "idle" $IdleSeconds $p
+    if (-not (Wait-Marker "BENCH turn" $p)) { throw "no BENCH turn line in $Timeout s" }
+    $windows += Measure-Window "turn" $TurnSeconds $p
+} finally {
+    if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
+    if (Test-Path $WmlLog) { Copy-Item $WmlLog (Join-Path $Out "wml.log") }
+}
+$summary = [pscustomobject]@{
+    Label = $Label; Exe = $Exe; GameArgs = $GameArgs; Started = $t0.ToString("s"); IdleAtSeconds = [math]::Round($idleAt, 1)
+    Windows = $windows
+}
+$summary | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $Out "summary.json")
+$summary | ConvertTo-Json -Depth 5
