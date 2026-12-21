@@ -213,6 +213,14 @@ endif()
 # v0.10. It needs the command stream calls of the GPU patches to the SDK
 # (sdk-patches/20-gpu); OFF lets the SDK execute the game's ring buffer.
 option(SR_GPU_DIRECT_SUBMIT "Hand command buffers to the GPU directly (needs the SDK's GPU patches)" ON)
+if(SR_GPU_DIRECT_SUBMIT)
+    message(STATUS "GPU command buffers: submitted directly (SR_GPU_DIRECT_SUBMIT)")
+else()
+    # A build folder configured before the option defaulted to ON keeps OFF in its cache.
+    message(WARNING "SR_GPU_DIRECT_SUBMIT is OFF: the SDK executes the game's ring buffer, not the port's own "
+        "GPU front end. If this build folder dates from before the option defaulted to ON, configure it once "
+        "with -DSR_GPU_DIRECT_SUBMIT=ON.")
+endif()
 add_library(saintsrow_common OBJECT ${SAINTSROW_SOURCES})
 rexglue_setup_host_library(saintsrow_common)
 target_include_directories(saintsrow_common PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../modding/include)

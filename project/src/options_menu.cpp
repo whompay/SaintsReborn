@@ -210,16 +210,21 @@ std::vector<Row>& Rows() {
            std::fclose(f);
          }
          if (scale == g_running_scale) return;
+         // While running only the D3D12 driver can change it (another driver: from the next start).
+         using SetScaleFn = void (*)(uint32_t, uint32_t);
+         HMODULE gpu = GetModuleHandleW(native_renderer_bridge::kGpuModule);
+         auto set_scale = gpu ? reinterpret_cast<SetScaleFn>(reinterpret_cast<void*>(
+                                    GetProcAddress(gpu, "RexSetDrawResolutionScale")))
+                              : nullptr;
+         if (!set_scale) {
+           REXLOG_INFO("Resolution: {}x from the next start (the GPU driver cannot change it while running)",
+                       scale);
+           return;
+         }
          g_running_scale = scale;
          sr::SetSetting("gpu.resolution_scale_x", std::to_string(scale));
          sr::SetSetting("gpu.resolution_scale_y", std::to_string(scale));
-         using SetScaleFn = void (*)(uint32_t, uint32_t);
-         if (HMODULE gpu = GetModuleHandleW(native_renderer_bridge::kGpuModule)) {
-           if (auto set_scale = reinterpret_cast<SetScaleFn>(
-                   reinterpret_cast<void*>(GetProcAddress(gpu, "RexSetDrawResolutionScale")))) {
-             set_scale(uint32_t(scale), uint32_t(scale));
-           }
-         }
+         set_scale(uint32_t(scale), uint32_t(scale));
        },
        true},
       {"Display Mode", {"Fullscreen", "Windowed"},

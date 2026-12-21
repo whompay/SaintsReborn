@@ -69,6 +69,11 @@ inline bool IsGuestImageAddress(uint32_t addr) {
 // patches to the SDK. Without them the SDK runs the game's ring buffer as the
 // console does, and none of the hooks marked SR_GPU_DIRECT_SUBMIT are built.
 
+// False when the GPU could not get a primary ring of its own (sub_825D3DA8):
+// then the hooks leave the command buffers to D3D's ring, as with the switch
+// off.
+static std::atomic<bool> g_direct_submit{true};
+
 // Device state that must be set for a frame to reach VdSwap: clear the
 // swap-skip flag, mark the frame dirty, keep the frame counter non-zero and
 // set the D3D "direct" bit that gates the ring-buffer kick.
@@ -87,7 +92,7 @@ extern "C" void __imp__sub_825E54A8(PPCContext& ctx, uint8_t* base);
 PPC_FUNC(sub_825E54A8) {
 #if SR_GPU_DIRECT_SUBMIT
     const uint32_t dev = ctx.r3.u32;
-    if (dev) {
+    if (dev && g_direct_submit.load(std::memory_order_relaxed)) {
         ForceFrameFlags(base, dev);
     }
 #endif
@@ -229,7 +234,9 @@ PPC_FUNC(sub_825E54A8) {
 #if SR_GPU_DIRECT_SUBMIT
     // Command buffers run on the GPU thread while the game carries on; keep
     // at most one frame of them queued.
-    if (auto* graphics = REX_GRAPHICS()) graphics->SubmitCommandStream(nullptr, 1);
+    if (auto* graphics = REX_GRAPHICS(); graphics && g_direct_submit.load(std::memory_order_relaxed)) {
+        graphics->SubmitCommandStream(nullptr, 1);
+    }
 #endif
     sr::PerfFrameEnd();
 }
@@ -446,7 +453,7 @@ PPC_FUNC(sub_8262FFE0) {
     sr::world_studio::AfterFrameTimer(base);
     HavokStepFix(base);
 #if SR_GPU_DIRECT_SUBMIT
-    ForceFrameFlags(base, 0x40001E00);
+    if (g_direct_submit.load(std::memory_order_relaxed)) ForceFrameFlags(base, 0x40001E00);
 #endif
 }
 
@@ -596,6 +603,8 @@ PPC_FUNC(sub_825D3DA8) {
     auto* memory = AddressSpace();
     auto* graphics = REX_GRAPHICS();
     if (!memory || !graphics) {
+        g_direct_submit.store(false, std::memory_order_relaxed);
+        REXLOG_ERROR("GPU ring: no guest memory or graphics system; command buffers go through D3D's ring");
         return;
     }
     constexpr uint32_t kRingBytes = 0x8000;
@@ -603,7 +612,9 @@ PPC_FUNC(sub_825D3DA8) {
     const uint32_t gpu_ring = memory->SystemHeapAlloc(kRingBytes, 0x1000, rex::kernel::kSystemHeapPhysical);
     const uint32_t gpu_ring_phys = gpu_ring ? memory->GetPhysicalAddress(gpu_ring) : UINT32_MAX;
     if (gpu_ring_phys == UINT32_MAX) {
-        REXLOG_ERROR("GPU ring: no physical memory for it; the GPU runs D3D's ring");
+        // Direct submission would run every command buffer a second time from D3D's ring.
+        g_direct_submit.store(false, std::memory_order_relaxed);
+        REXLOG_ERROR("GPU ring: no physical memory for it; command buffers go through D3D's ring");
         return;
     }
     uint8_t* gpu_ring_host = memory->TranslateVirtual(gpu_ring);
@@ -638,8 +649,13 @@ static std::atomic<uint32_t> g_submitted_ibs{0};
 
 // Queue an INDIRECT_BUFFER: instead of writing it into the primary ring,
 // execute it on the command processor. r4 points to {dword count, GPU address}.
+extern "C" void __imp__sub_825D3218(PPCContext& ctx, uint8_t* base);
 PPC_FUNC(sub_825D3218) {
     sr::PerfCount(sr::kPerfCommandBuffers);
+    if (!g_direct_submit.load(std::memory_order_relaxed)) {
+        __imp__sub_825D3218(ctx, base);
+        return;
+    }
     ++native_renderer_bridge::t_m3_kicks;  // M3 (AGENT_NATIVE23B2): a kick inside a writer call disqualifies it
     // Verification-only frame bridge (dist file native_bridge_verify, default OFF): records for the draws
     // written outside the hooked writers. Off: one relaxed atomic load.
@@ -671,7 +687,7 @@ PPC_FUNC(sub_825DF0B8) {
     const uint32_t dev = GRd32(base, GRd32(base, 0x82000658u));
     const uint32_t wptr_before = dev ? GRd32(base, dev + 10820) : 0u;
     __imp__sub_825DF0B8(ctx, base);
-    if (!dev) {
+    if (!dev || !g_direct_submit.load(std::memory_order_relaxed)) {
         return;
     }
     const uint32_t wptr_after = GRd32(base, dev + 10820);
@@ -821,7 +837,9 @@ PPC_FUNC(sub_825DF2C0) {
 extern "C" void __imp__sub_825DF608(PPCContext& ctx, uint8_t* base);
 PPC_FUNC(sub_825DF608) {
     // Reads results the GPU writes: let queued command buffers finish first.
-    if (auto* graphics = REX_GRAPHICS()) graphics->SubmitCommandStream(nullptr, 0);
+    if (auto* graphics = REX_GRAPHICS(); graphics && g_direct_submit.load(std::memory_order_relaxed)) {
+        graphics->SubmitCommandStream(nullptr, 0);
+    }
     auto IsBadBlock = [](uint32_t block, uint32_t end) {
         return end < block + 4 || end - block > 0x100000 || ((end - block - 4) & 15);
     };
