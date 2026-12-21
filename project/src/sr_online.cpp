@@ -1,47 +1,32 @@
-// sr_online.cpp - see sr_online.h. The values live here, in the process,
-// until the port's online layer (project/src/online) is built in; it then
-// keeps them and these calls hand them to it.
+// sr_online.cpp - see sr_online.h. The online layer (src/online) keeps the
+// values: the player name and Live sign-in are its settings (online.*), the
+// online_* values its runtime table.
 
 #include "sr_online.h"
 
-#include <map>
-#include <mutex>
+#include "online/online.h"
+#include "sr_settings.h"
 
 namespace sr {
 
-namespace {
-
-std::mutex g_mutex;
-std::map<std::string, std::string, std::less<>> g_values;
-std::string g_player_name;
-bool g_signed_in_to_live = false;
-
-}  // namespace
-
 std::string OnlineValue(std::string_view name) {
-    std::lock_guard lock(g_mutex);
-    const auto it = g_values.find(name);
-    return it == g_values.end() ? std::string() : it->second;
+    return online::GetValue(name);
 }
 
 void SetOnlineValue(std::string_view name, std::string_view value) {
-    std::lock_guard lock(g_mutex);
-    g_values.insert_or_assign(std::string(name), std::string(value));
+    online::SetValue(name, std::string(value));
 }
 
 std::string PlayerName() {
-    std::lock_guard lock(g_mutex);
-    return g_player_name;
+    return online::PlayerNameSetting();
 }
 
 void SetPlayerName(std::string_view name) {
-    std::lock_guard lock(g_mutex);
-    g_player_name = std::string(name.substr(0, 15));
+    SetSetting("online.player_name", name.substr(0, 15));
 }
 
 void SetSignedInToLive(bool signed_in) {
-    std::lock_guard lock(g_mutex);
-    g_signed_in_to_live = signed_in;
+    SetSetting("online.signed_in_to_live", signed_in ? "true" : "false");
 }
 
 }  // namespace sr

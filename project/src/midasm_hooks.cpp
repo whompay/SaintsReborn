@@ -1,5 +1,5 @@
 // Mid-function hooks, wired up by the [[entrypoint.midasm_hook]] entries in
-// config/saintsrow_manifest.toml (codegen declares them in the generated
+// project/saintsrow_manifest.toml (codegen declares them in the generated
 // headers).
 
 #include "saintsrow_init.h"

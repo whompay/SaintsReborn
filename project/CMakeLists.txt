@@ -175,7 +175,28 @@ set(SAINTSROW_SOURCES
     src/mp_timer_diag.cpp
     src/native_renderer_bridge.cpp
     src/photo_mode.cpp
+    # The online layer: Xbox Live and System Link over Epic Online Services.
+    src/online/online_core.cpp
+    src/online/online_identity.cpp
+    src/online/lan.cpp
+    src/online/xam_msg_online.cpp
+    src/online/xam_net_online.cpp
+    src/online/xam_notify_online.cpp
+    src/online/xam_user_online.cpp
+    src/online/xgi_live.cpp
+    src/online/xlivebase_live.cpp
 )
+# Epic Online Services SDK (SR_EOS = folder with SDK\ and eos.ini, kept out of
+# the repository). Without it the online layer and co-op build without Epic:
+# no online play by join code, co-op by direct IP only.
+set(SR_EOS "" CACHE PATH "Epic Online Services folder (SDK\\ + eos.ini), optional")
+if(SR_EOS AND EXISTS "${SR_EOS}/SDK/Include/eos_sdk.h")
+    set(SR_EOS_FOUND ON)
+    list(APPEND SAINTSROW_SOURCES src/online/eos_lan.cpp)
+else()
+    set(SR_EOS_FOUND OFF)
+    list(APPEND SAINTSROW_SOURCES src/online/eos_lan_off.cpp)
+endif()
 # The port's own GPU front end (stubs.cpp): each command buffer goes to the
 # GPU from the game's D3D layer instead of through the ring buffer. It needs
 # the command stream calls of the GPU patches to the SDK (stage 4 of the v0.15
@@ -187,7 +208,10 @@ target_include_directories(saintsrow_common PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/
 target_link_libraries(saintsrow_common PRIVATE wml_lua wml_minhook wml_zlib)
 target_compile_definitions(saintsrow_common PRIVATE _CRT_SECURE_NO_WARNINGS
     SR_GPU_DIRECT_SUBMIT=$<BOOL:${SR_GPU_DIRECT_SUBMIT}>)
-target_link_libraries(saintsrow_common PRIVATE winmm winhttp)
+target_link_libraries(saintsrow_common PRIVATE winmm winhttp ws2_32 bcrypt)
+if(SR_EOS_FOUND)
+    target_include_directories(saintsrow_common PRIVATE ${SR_EOS}/SDK/Include)
+endif()
 target_compile_options(saintsrow_common PRIVATE ${SR_CODE_OPTIONS} $<$<CONFIG:Release>:-O3>)
 
 add_executable(saintsrow WIN32 src/main.cpp res/saintsreborn.rc)
@@ -266,8 +290,7 @@ target_include_directories(whompays_coop PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../
 target_compile_definitions(whompays_coop PRIVATE _CRT_SECURE_NO_WARNINGS)
 target_link_libraries(whompays_coop PRIVATE rex::sdk ws2_32 user32)
 target_compile_options(whompays_coop PRIVATE -msse4.1 -Wno-macro-redefined)
-set(SR_EOS "" CACHE PATH "Epic Online Services folder (SDK\\ + eos.ini), optional")
-if(SR_EOS AND EXISTS "${SR_EOS}/SDK/Include/eos_sdk.h")
+if(SR_EOS_FOUND)
     target_compile_definitions(whompays_coop PRIVATE WHOMPAYS_EOS)
     target_include_directories(whompays_coop PRIVATE ${SR_EOS}/SDK/Include)
 endif()

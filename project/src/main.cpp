@@ -17,6 +17,7 @@
 #include "kbm.h"
 #include "perf_monitor.h"
 #include "profiler.h"
+#include "online/online.h"
 #include "sr_online.h"
 #include "sr_settings.h"
 #include "wml/mod_loader.h"
@@ -453,7 +454,9 @@ protected:
     // The port's defaults, at the title layer: the config file
     // (saintsrow.toml) and the command line still override each of them.
     rex::Result<void> OnConfigure(rex::SettingsRegistry& settings) override {
-        (void)settings;
+        // The online layer (src/online): its settings (online.*), log
+        // category and the title's socket hooks.
+        REX_TRY_VOID(sr::online::Configure(settings));
 #ifdef SR_PGO_GEN
         StartPgoWriter();
 #endif
