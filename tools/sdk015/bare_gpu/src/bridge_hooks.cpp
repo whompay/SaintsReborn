@@ -9,6 +9,10 @@
 
 #include <rex/gpu/graphics_system.h>
 
+#include <Windows.h>
+
+#include <vector>
+
 #include "generated/default/saintsrow_init.h"
 #include "native_renderer_bridge.h"
 #include "saintsrow_config.h"
@@ -78,6 +82,76 @@ PPC_FUNC(sub_82194BD8) {
     }
     return false;
   }();
+  // Test of the Modern Look and photo capture exports (dist file sr_look_test): from game frame
+  // 1500 the look runs with fixed values; at frame 1800 a photo is requested, and the frame it
+  // returns is written to capture_test.bmp (bottom-up 32-bit BMP).
+  static const bool look_test = [] {
+    FILE* f = nullptr;
+    if (fopen_s(&f, "sr_look_test", "rb") == 0 && f) {
+      std::fclose(f);
+      return true;
+    }
+    return false;
+  }();
+  if (look_test) {
+    static uint32_t frame = 0;
+    ++frame;
+    HMODULE gpu = GetModuleHandleW(native_renderer_bridge::kGpuModule);
+    if (gpu && frame == 1500) {
+      using LookFn = void (*)(const float*, int);
+      if (auto look = reinterpret_cast<LookFn>(GetProcAddress(gpu, "RexLookSettings"))) {
+        // sharpen, bloom, bloom threshold, exposure, contrast, saturation, vibrance, filmic,
+        // temperature, tint, vignette, black level, fxaa
+        static const float kLook[13] = {0.5f, 0.3f, 0.8f, 1.0f, 1.1f, 1.2f, 0.3f,
+                                        0.5f, 0.0f, 0.0f, 0.3f, 0.02f, 1.0f};
+        look(kLook, 13);
+      }
+    }
+    if (gpu && frame == 1800) {
+      if (auto request = reinterpret_cast<void (*)()>(GetProcAddress(gpu, "RexCaptureRequest"))) {
+        request();
+      }
+    }
+    static bool captured = false;
+    if (gpu && frame > 1800 && !captured) {
+      using Sink = void (*)(const uint8_t*, int, int, void*);
+      using TakeFn = int (*)(Sink, void*);
+      if (auto take = reinterpret_cast<TakeFn>(GetProcAddress(gpu, "RexCaptureTake"))) {
+        captured = take(
+                       [](const uint8_t* rgba, int width, int height, void*) {
+                         std::vector<uint8_t> bgra(size_t(width) * height * 4);
+                         for (int y = 0; y < height; ++y) {
+                           const uint8_t* s = rgba + size_t(height - 1 - y) * width * 4;
+                           uint8_t* d = bgra.data() + size_t(y) * width * 4;
+                           for (int x = 0; x < width; ++x) {
+                             d[x * 4 + 0] = s[x * 4 + 2];
+                             d[x * 4 + 1] = s[x * 4 + 1];
+                             d[x * 4 + 2] = s[x * 4 + 0];
+                             d[x * 4 + 3] = 255;
+                           }
+                         }
+                         BITMAPFILEHEADER fh = {};
+                         BITMAPINFOHEADER ih = {};
+                         fh.bfType = 0x4D42;
+                         fh.bfOffBits = sizeof(fh) + sizeof(ih);
+                         fh.bfSize = fh.bfOffBits + DWORD(bgra.size());
+                         ih.biSize = sizeof(ih);
+                         ih.biWidth = width;
+                         ih.biHeight = height;
+                         ih.biPlanes = 1;
+                         ih.biBitCount = 32;
+                         FILE* out = nullptr;
+                         if (fopen_s(&out, "capture_test.bmp", "wb") == 0 && out) {
+                           std::fwrite(&fh, sizeof(fh), 1, out);
+                           std::fwrite(&ih, sizeof(ih), 1, out);
+                           std::fwrite(bgra.data(), 1, bgra.size(), out);
+                           std::fclose(out);
+                         }
+                       },
+                       nullptr) != 0;
+      }
+    }
+  }
   if (submit_test) {
     static const uint32_t nop_stream[2] = {std::byteswap(0xC0001000u), std::byteswap(0x53525354u)};
     rex::gpu::IGraphicsSystem* graphics = REX_GRAPHICS();
