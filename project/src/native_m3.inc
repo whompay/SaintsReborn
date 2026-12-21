@@ -13,7 +13,7 @@
 //                      one packet and the SDK applies the record's call_words (writes + DRAW) at that point of the stream.
 //                      Refused / malformed / not ready -> nothing is changed (the real packets execute) = no hole possible.
 // Both modes need the SDK capability export RexNativeRendererM3CapsV1() (bit 0 shadow v4 intake, bit 1 NOP-span replace);
-// an older rexgpu-xenos.dll without it -> M3 stays off. native_m3.off wins. Default OFF. Bridge verification (native_bridge_verify)
+// an SDK driver module without it -> M3 stays off. native_m3.off wins. Default OFF. Bridge verification (native_bridge_verify)
 // and M3 are exclusive (verification wins).
 // Owned candidates v1 (pre-pass family): caller 8223E864, no pixel shader (device +12432 == 0), direct layout (+10808 bit 1
 // clear), no kick (825D3218) during the call, call <= 4 KB, opcodes type-0 / type-1 / type-2 / type-3 NOP SET_CONSTANT(2)
@@ -60,14 +60,14 @@ struct M3Api {
 const M3Api& M3GetApi() {
   static const M3Api api = [] {
     M3Api a;
-    HMODULE gpu = GetModuleHandleW(L"rexgpu-xenos.dll");
+    HMODULE gpu = GetModuleHandleW(kGpuModule);
     if (gpu) {
       const M3CapsFn caps = reinterpret_cast<M3CapsFn>(GetProcAddress(gpu, "RexNativeRendererM3CapsV1"));
       a.submit = reinterpret_cast<M3SubmitFn>(GetProcAddress(gpu, "RexNativeRendererSubmitOwnedDrawRecordV3"));
       a.masks = reinterpret_cast<M3MasksFn>(GetProcAddress(gpu, "RexNativeRendererGetDrawMasksV2"));
       a.caps = caps && a.submit ? caps() : 0u;
     }
-    REXLOG_INFO("NATIVE M3 (game side): SDK caps {:X}{}", a.caps, a.caps ? "" : " (no M3 v4 intake in rexgpu-xenos.dll -> M3 off)");
+    REXLOG_INFO("NATIVE M3 (game side): SDK caps {:X}{}", a.caps, a.caps ? "" : " (no M3 v4 intake in rexgpu-xenos-d3d12.dll -> M3 off)");
     return a;
   }();
   return api;

@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cstring>
 #include <deque>
+#include <format>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -277,7 +278,7 @@ bool VerificationEnabled() {
 
 const Api& GetApi() {
   std::call_once(g_resolve_once, [] {
-    HMODULE gpu = GetModuleHandleW(L"rexgpu-xenos.dll");
+    HMODULE gpu = GetModuleHandleW(kGpuModule);
     if (gpu) {
       g_api.submit = reinterpret_cast<SubmitFn>(GetProcAddress(gpu, "RexNativeRendererSubmitDrawRecordV2"));
       g_api.boundary = reinterpret_cast<BoundaryFn>(GetProcAddress(gpu, "RexNativeRendererFrameBoundaryV1"));
@@ -297,7 +298,7 @@ const Api& GetApi() {
                   g_api.submit_v3_batch ? ", v3 batch intake" : ", no v3 batch intake",
                   g_api.submit_meta ? ", draw-metadata batch intake" : ", no draw-metadata batch intake");
     } else {
-      REXLOG_INFO("NATIVE FRAME BRIDGE: SDK v2 intake unavailable (older rexgpu-xenos.dll); emulated rendering unchanged");
+      REXLOG_INFO("NATIVE FRAME BRIDGE: SDK v2 intake unavailable (no intake in rexgpu-xenos-d3d12.dll); emulated rendering unchanged");
     }
   });
   return g_api;
@@ -642,20 +643,10 @@ bool ApplyPackets(const uint8_t* base, StreamMirror& m, uint32_t from, uint32_t 
         const uint32_t t = (ot >> 16) & 0xFFu;
         if (t < 5 && addr) {
           const uint32_t reg0 = kTypeBase[t] + (ot & 0x7FFu);
-          // Source as the SDK selects it (SelectGuestDataSource): the physical view unless its first words are all
-          // zero and the virtual view's are not.
-          uint32_t src = PhysView(addr);
-          const uint32_t probe = n < 64u ? n : 64u;
-          bool phys_any = false;
-          for (uint32_t i = 0; i < probe && !phys_any; ++i) phys_any = G32(base, src + i * 4) != 0;
-          if (!phys_any && probe) {
-            bool virt_any = false;
-            for (uint32_t i = 0; i < probe && !virt_any; ++i) virt_any = G32(base, addr + i * 4) != 0;
-            if (virt_any) {
-              src = addr;
-              g_load_alu_virtual.fetch_add(1, std::memory_order_relaxed);
-            }
-          }
+          // Source as the SDK reads it: rexglue v0.15's command processor reads the physical view only. (v0.10 with
+          // our patch fell back to the virtual view when the physical one's first words were all zero; reading that
+          // virtual address here faults when the title has not mapped it. g_load_alu_virtual stays 0.)
+          const uint32_t src = PhysView(addr);
           for (uint32_t i = 0; i < n; ++i) m.Write(reg0 + i, G32(base, src + i * 4));
         }
         if (!t_kick_walk) {
@@ -2062,16 +2053,8 @@ bool LeanApply(const uint8_t* base, LeanMirror& m, uint32_t from, uint32_t to, i
         const uint32_t n = G32(base, p + 12) & 0xFFFu;
         const uint32_t t = (ot >> 16) & 0xFFu;
         if (t < 5 && addr) {
-          uint32_t src = PhysView(addr);
-          const uint32_t probe = n < 64u ? n : 64u;
-          bool phys_any = false;
-          for (uint32_t i = 0; i < probe && !phys_any; ++i) phys_any = G32(base, src + i * 4) != 0;
-          if (!phys_any && probe) {
-            bool virt_any = false;
-            for (uint32_t i = 0; i < probe && !virt_any; ++i) virt_any = G32(base, addr + i * 4) != 0;
-            if (virt_any) src = addr;
-          }
-          m.WriteRun(base, kTypeBase[t] + (ot & 0x7FFu), src, n);
+          // Physical view only, as the v0.15 command processor reads it (see the writer mirror above).
+          m.WriteRun(base, kTypeBase[t] + (ot & 0x7FFu), PhysView(addr), n);
         }
       } else if ((opcode == 0x3F || opcode == 0x37) && body >= 2) {
         const uint32_t ib = G32(base, p + 4);

@@ -10,7 +10,7 @@
 //   * is counted in a per-pass census (log 'NATIVE CAPTURE CENSUS' every 10 s): pass key = RB_SURFACE_INFO pitch/msaa,
 //     colour/depth base, colour mask != 0, PS present; per pass draws/frame, self-sufficient %, why not, top writer callers
 //     (+ mesh pass id) and top (VS, PS) guest pairs;
-//   * goes out as a record VERSION 4 (instead of v3) when rexgpu-xenos.dll exports RexNativeRendererSubmitDrawRecordsV4Batch:
+//   * goes out as a record VERSION 4 (instead of v3) when rexgpu-xenos-d3d12.dll exports RexNativeRendererSubmitDrawRecordsV4Batch:
 //       v3 header (version 4, size = total) + values[value_words] (used VS/PS groups, as v3)
 //       + RexNativeDrawRecordV4Ext {magic 'M3X4', ext_size = 336 + 4 * fetch_value_words, state_values[64] (REG_VALUES if all 64
 //         known), fetch_unit_mask[3], fetch_value_words = 2 * units, draw_packet_words/draw_packet[8] = the DRAW packet}
@@ -58,7 +58,7 @@ struct CapApi {
 const CapApi& GetCapApi() {
   static const CapApi a = [] {
     CapApi r;
-    if (HMODULE gpu = GetModuleHandleW(L"rexgpu-xenos.dll")) {
+    if (HMODULE gpu = GetModuleHandleW(kGpuModule)) {
       r.submit_v4_batch = reinterpret_cast<CapBatchFn>(GetProcAddress(gpu, "RexNativeRendererSubmitDrawRecordsV4Batch"));
       r.masks_v2 = reinterpret_cast<CapMasksV2Fn>(GetProcAddress(gpu, "RexNativeRendererGetDrawMasksV2"));
     }
