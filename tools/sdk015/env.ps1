@@ -4,6 +4,9 @@
 # Default LLVM: the one setup.ps1 downloads (build\toolchain\llvm-22.1.8).
 param([string]$Llvm = $(if ($env:SR_LLVM) { $env:SR_LLVM } else { Join-Path $PSScriptRoot "..\..\build\toolchain\llvm-22.1.8" }))
 
+# Stop on errors while setting up, then give the caller its own setting back
+# (this file is dot-sourced; the VS shell prints a harmless "vswhere" error).
+$srEnvCallerEap = $ErrorActionPreference
 $ErrorActionPreference = "Stop"
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
@@ -19,3 +22,4 @@ $RamGB = [math]::Floor((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemor
 $global:BuildJobs = [math]::Max(1, [math]::Min($LogicalCpus, [math]::Floor($RamGB / 2)))
 Write-Host ("clang: " + ((& clang++ --version) | Select-Object -First 1))
 Write-Host "Build jobs: $BuildJobs ($LogicalCpus CPU threads, $RamGB GB RAM)"
+$ErrorActionPreference = $srEnvCallerEap
