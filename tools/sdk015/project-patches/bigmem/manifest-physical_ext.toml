@@ -1,9 +1,0 @@
-# Second physical block (runtime.physical_ext): the Direct3D library linked into the game (this address range,
-# plus inlined copies codegen finds by their shape) converts addresses for 512 MB; codegen emits those conversions
-# for 1 GB. The counts are what codegen must find: it fails on any other result, because a game that uses the block
-# without its conversions hangs at the first world load.
-[entrypoint.physical_ext]
-d3d_start = 0x825C8000
-d3d_end = 0x825E6000
-rewrites = 224
-left = 21

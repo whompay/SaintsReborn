@@ -30,6 +30,7 @@
 #include "saintsrow_init.h"
 #include "options_menu.h"
 #include "native_renderer_bridge.h"
+#include "physical_ext.h"
 #include "wml/mod_loader.h"
 
 #include <rex/kernel/heap.h>
@@ -1776,16 +1777,27 @@ PPC_FUNC(sub_82128848) {
             auto* state = rex::kernel::ThreadState::Get();
             auto* memory = state ? state->GetAddressSpace() : nullptr;
             uint32_t unreserved = 0, reserved = 0, used = 0, reserved_bytes = 0;
+            std::string second_block;
             if (memory) {
+                // With the second physical block (runtime.physical_ext) the 16 MB page heap is the
+                // 64 KB one: count the console's 512 MB once and the block apart.
                 const rex::kernel::BaseHeap* heaps[3] = {memory->LookupHeapByType(true, 0x1000),
                                                          memory->LookupHeapByType(true, 0x10000),
                                                          memory->LookupHeapByType(true, 0x1000000)};
-                memory->GetHeapsPageStats(heaps, 3, unreserved, reserved, used, reserved_bytes);
+                rex::kernel::PhysicalHeap* block = memory->GetExtendedPhysicalHeap();
+                memory->GetHeapsPageStats(heaps, block ? 2 : 3, unreserved, reserved, used, reserved_bytes);
+                if (block) {
+                    const rex::kernel::BaseHeap* block_heap[1] = {block};
+                    uint32_t block_unreserved = 0, block_reserved = 0, block_used = 0, block_bytes = 0;
+                    memory->GetHeapsPageStats(block_heap, 1, block_unreserved, block_reserved, block_used,
+                                              block_bytes);
+                    second_block = std::format(" (+{} MB in the second block)", uint64_t(block_used) * 4096 >> 20);
+                }
             }
             std::string pool;
             for (uint32_t off = 0; off < 0x40; off += 4) pool += std::format(" {:08X}", Rd32(base, 0x838B4D90 + off));
-            REXLOG_INFO("MEMORY guest physical: used {} MB of 512, reserved {} MB | city page pool:{}",
-                        uint64_t(used) * 4096 >> 20, uint64_t(reserved_bytes) >> 20, pool);
+            REXLOG_INFO("MEMORY guest physical: used {} MB of 512{}, reserved {} MB | city page pool:{}",
+                        uint64_t(used) * 4096 >> 20, second_block, uint64_t(reserved_bytes) >> 20, pool);
             // The detailed-chunk mempools picked by 8211D940 (max 2 detailed
             // chunks): 0x827DD37C, 0x827DD3C0, 0x827DD438, and 0x827DD48C.
             if (mem_lines <= 3) {

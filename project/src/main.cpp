@@ -529,6 +529,20 @@ protected:
         // body data need the console's whole memory, as on the v0.10 SDK,
         // which had no cap.
         sr::SetSetting("runtime.title_memory_mb", "0");
+        // The second 512 MB physical block (runtime.physical_ext): 0 off, 1
+        // only an allocation that asks for it gets it (the co-op mod's
+        // clothing and bodies), 2 also what does not fit below, 3 everything
+        // first (a test). physical_ext.txt next to the exe sets it. Off by
+        // default until the whole game has been tested with it on v0.15.
+        {
+            int physical_ext = 0;
+            if (FILE* pf = std::fopen("physical_ext.txt", "rb")) {
+                int v = 0;
+                if (std::fscanf(pf, "%d", &v) == 1 && v >= 0 && v <= 3) physical_ext = v;
+                std::fclose(pf);
+            }
+            sr::SetSetting("runtime.physical_ext", std::to_string(physical_ext));
+        }
         // Every content license bit granted (XamContentGetLicenseMask).
         sr::SetSetting("kernel.license_mask", "4294967295");
         // Map packs (online map downloads) next to the exe, as before.

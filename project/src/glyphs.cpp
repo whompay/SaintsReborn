@@ -15,6 +15,7 @@
 // the write through its memory watch and uploads the new picture.
 
 #include "glyphs.h"
+#include "physical_ext.h"
 #include "sr_settings.h"
 #include "saintsrow_config.h"
 
@@ -164,7 +165,7 @@ int FontVersion(const uint8_t* tex, const FontTex& t, int prefer = -1) {
 }
 
 struct FoundFont { uint32_t address; unsigned font; };
-uint32_t PhysOf(uint32_t a) { return a >= 0xE0000000u ? (a - 0xE0000000u + 0x1000u) : (a & 0x1FFFFFFFu); }
+uint32_t PhysOf(uint32_t a) { return a >= 0xE0000000u ? (a - 0xE0000000u + 0x1000u) : sr::PhysMask(a); }
 std::vector<FoundFont> g_found_fonts;
 
 #ifdef _WIN32

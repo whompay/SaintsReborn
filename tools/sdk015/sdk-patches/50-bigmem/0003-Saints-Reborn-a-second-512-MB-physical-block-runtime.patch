@@ -1,7 +1,7 @@
-From e54d4aadb6264f100949c83601b6231321c5ddc2 Mon Sep 17 00:00:00 2001
+From 75c6fc3b554086426a2746a827c5619fa97536f7 Mon Sep 17 00:00:00 2001
 From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 23:41:59 -0700
-Subject: [PATCH 2/3] Saints Reborn: a second 512 MB physical block
+Subject: [PATCH 3/3] Saints Reborn: a second 512 MB physical block
  (runtime.physical_ext)
 
 Port of the v0.10 patch's 1 GB guest memory. With runtime.physical_ext the
@@ -25,10 +25,10 @@ shared memory reports what it covers (IPhysicalMemory::
 SetCoveredPhysicalSize), then turns on or off once, so no allocation can
 land in it before that; an allocation that wants it waits for the report.
 Without a graphics system, or one without a driver, the runtime reports
-512 MB at attach. A driver that sets up again while the block is on (a
-resolution scale change) must cover it again: the Direct3D 12 shared
-memory fails rather than fall back to 512 MB (IPhysicalMemory::
-GetCoveredPhysicalSize).
+512 MB at attach. A driver that sets up again (a resolution scale
+change) covers exactly the size it reported first (IPhysicalMemory::
+GetCoveredPhysicalSize): with the block on the Direct3D 12 shared memory
+fails rather than fall back to 512 MB, and a block that is off stays off.
 The runtime refuses runtime.physical_ext on code generated without the
 [physical_ext] table (the PPCImage codegen flag).
 
@@ -65,7 +65,7 @@ the block.
  src/gpu/xenos/command_processor.cpp           |  37 ++--
  src/gpu/xenos/d3d12/command_processor.cpp     |  10 +-
  .../d3d12/native_frame_bridge_verify.inc      |   7 +-
- src/gpu/xenos/d3d12/shared_memory.cpp         | 110 ++++++----
+ src/gpu/xenos/d3d12/shared_memory.cpp         | 117 +++++++----
  src/gpu/xenos/d3d12/texture_cache.cpp         |  20 +-
  src/gpu/xenos/d3d12/texture_cache.h           |  11 +-
  src/gpu/xenos/host/d3d12/d3d12_provider.cpp   |   1 +
@@ -90,8 +90,8 @@ the block.
  src/xenos/texture_layout.cpp                  |  23 ++-
  tests/unit/CMakeLists.txt                     |   1 +
  tests/unit/gpu/graphics_system_test.cpp       |  18 ++
- tests/unit/kernel/physical_ext_test.cpp       |  96 +++++++++
- 36 files changed, 761 insertions(+), 210 deletions(-)
+ tests/unit/kernel/physical_ext_test.cpp       |  95 +++++++++
+ 36 files changed, 767 insertions(+), 210 deletions(-)
  create mode 100644 tests/unit/kernel/physical_ext_test.cpp
 
 diff --git a/docs/site/pages/reference/cvars.md b/docs/site/pages/reference/cvars.md
@@ -115,10 +115,10 @@ index ef421fc3..115c939b 100644
  | `runtime.ignore_thread_priorities` | `bool` | `true` |  | Ignore the priorities that guest threads set. |
  | `runtime.ignore_thread_affinities` | `bool` | `true` |  | Ignore the affinities that guest threads set. |
 diff --git a/docs/site/pages/runtime/memory.md b/docs/site/pages/runtime/memory.md
-index d51db1d5..280c4460 100644
+index 6993329d..4f5f4415 100644
 --- a/docs/site/pages/runtime/memory.md
 +++ b/docs/site/pages/runtime/memory.md
-@@ -206,6 +206,24 @@ Physical memory is the 512 MiB of RAM of the console. The runtime maps it at hos
+@@ -207,6 +207,24 @@ Physical memory is the 512 MiB of RAM of the console. The runtime maps it at hos
  
  Systems and drivers read and write physical memory through `IPhysicalMemory` from `rex/guest.h`, which takes physical addresses from `0` to `0x1FFFFFFF`. Its calls ignore guest allocation and page protection, because they go through the host mapping at `base + 0x100000000`, which is committed read write for all 512 MiB. See [Writing a Driver](../devices/driver-context.md#physical-memory) for the calls.
  
@@ -379,10 +379,10 @@ index 99073b9e..d5d4332a 100644
    }
    return state_->driver->AttachTitle(info, memory, watch, interrupts);
 diff --git a/src/gpu/xenos/command_processor.cpp b/src/gpu/xenos/command_processor.cpp
-index ab8f206d..bda372b1 100644
+index 5dbf3546..0b3862ca 100644
 --- a/src/gpu/xenos/command_processor.cpp
 +++ b/src/gpu/xenos/command_processor.cpp
-@@ -336,7 +336,7 @@ ReadbackResolveMode ParseReadbackResolveMode(std::string_view value) {
+@@ -367,7 +367,7 @@ ReadbackResolveMode ParseReadbackResolveMode(std::string_view value) {
  log::OncePerKey<1> store_failed_once;
  
  void StoreReleaseHost(IPhysicalMemory& memory, u32 address, u32 value) {
@@ -391,7 +391,7 @@ index ab8f206d..bda372b1 100644
    if (auto stored = memory.StoreRelease32(physical, value); !stored) {
      REXGPU_WARN_ONCE(store_failed_once, 0, "GPU: Store to physical {:08X} failed, {}", physical,
                       stored.error().message);
-@@ -348,7 +348,7 @@ void StoreRelease(IPhysicalMemory& memory, u32 address, u32 value) {
+@@ -379,7 +379,7 @@ void StoreRelease(IPhysicalMemory& memory, u32 address, u32 value) {
  }
  
  u32 LoadAcquire(IPhysicalMemory& memory, u32 address) {
@@ -400,7 +400,7 @@ index ab8f206d..bda372b1 100644
    return value ? rex::byte_swap(*value) : 0;
  }
  
-@@ -611,7 +611,7 @@ bool CommandProcessor::SubmitCommandStream(const u8* data, u32 size_bytes, u32 g
+@@ -645,7 +645,7 @@ bool CommandProcessor::SubmitCommandStream(const u8* data, u32 size_bytes, u32 g
    std::memcpy(bytes.get(), data, size_bytes);
    bytes.get()[stream_dwords - 1] = 0;
    // Guest physical address of the stream when it is a guest command buffer (bridge packet keys).
@@ -409,7 +409,7 @@ index ab8f206d..bda372b1 100644
    // EXEC9: the draw metadata batch the game exported for exactly this stream (same thread, right
    // before the call).
    std::shared_ptr<NativeMetaBatch> meta;
-@@ -672,7 +672,7 @@ bool CommandProcessor::SubmitCommandStream(const u8* data, u32 size_bytes, u32 g
+@@ -706,7 +706,7 @@ bool CommandProcessor::SubmitCommandStream(const u8* data, u32 size_bytes, u32 g
              }
            }
            if (alu_hashes && opcode == PM4_LOAD_ALU_CONSTANT && count >= 3 && i + 3 < n) {
@@ -418,7 +418,7 @@ index ab8f206d..bda372b1 100644
              const u32 size = rex::byte_swap(dwords[i + 3]) & 0xFFFu;
              if (size) {
                if (const u32* source =
-@@ -684,7 +684,8 @@ bool CommandProcessor::SubmitCommandStream(const u8* data, u32 size_bytes, u32 g
+@@ -718,7 +718,8 @@ bool CommandProcessor::SubmitCommandStream(const u8* data, u32 size_bytes, u32 g
            }
            if ((opcode == PM4_INDIRECT_BUFFER || opcode == PM4_INDIRECT_BUFFER_PFD) && count >= 2 &&
                i + 2 < n && level < 5) {
@@ -428,7 +428,7 @@ index ab8f206d..bda372b1 100644
              const u32 length = rex::byte_swap(dwords[i + 2]) & 0xFFFFFu;
              const u64 key = IbKey(ptr, length);
              if (length && total + length * 4u < (64u << 20) && !snapshots->count(key)) {
-@@ -936,7 +937,7 @@ void CommandProcessor::PublishReadPointer(u32 index) {
+@@ -973,7 +974,7 @@ void CommandProcessor::PublishReadPointer(u32 index) {
      return;
    }
    StoreReleaseHost(physical_memory_, read_ptr_writeback_ptr_, index);
@@ -437,7 +437,7 @@ index ab8f206d..bda372b1 100644
    read_ptr_published_ = index;
    REX_PERF_INC("pm4_read_ptr_writebacks");
  }
-@@ -987,7 +988,7 @@ void CommandProcessor::WriteRegister(u32 index, u32 value) {
+@@ -1025,7 +1026,7 @@ void CommandProcessor::WriteRegister(u32 index, u32 value) {
        u32 scratch_addr = regs.values[std::to_underlying(xenos::Register::SCRATCH_ADDR)];
        u32 mem_addr = scratch_addr + (scratch_reg * 4);
        StoreReleaseHost(physical_memory_, mem_addr, value);
@@ -446,7 +446,7 @@ index ab8f206d..bda372b1 100644
      }
    } else {
      switch (index) {
-@@ -1796,7 +1797,7 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader,
+@@ -1834,7 +1835,7 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader,
  bool CommandProcessor::ExecutePacketType3_INDIRECT_BUFFER(memory::RingBuffer* reader,
                                                            [[maybe_unused]] u32 packet,
                                                            [[maybe_unused]] u32 count) {
@@ -455,7 +455,7 @@ index ab8f206d..bda372b1 100644
    u32 list_length = reader->ReadAndSwap<u32>();
    REX_ASSERT((list_length & ~0xFFFFF) == 0);
    list_length &= 0xFFFFF;
-@@ -1946,7 +1947,7 @@ bool CommandProcessor::ExecutePacketType3_REG_TO_MEM(memory::RingBuffer* reader,
+@@ -2000,7 +2001,7 @@ bool CommandProcessor::ExecutePacketType3_REG_TO_MEM(memory::RingBuffer* reader,
    mem_addr &= ~0x3;
    reg_val = GPUSwap(reg_val, endianness);
    StoreRelease(physical_memory_, mem_addr, reg_val);
@@ -464,7 +464,7 @@ index ab8f206d..bda372b1 100644
  
    return true;
  }
-@@ -1961,7 +1962,7 @@ bool CommandProcessor::ExecutePacketType3_MEM_WRITE(memory::RingBuffer* reader,
+@@ -2015,7 +2016,7 @@ bool CommandProcessor::ExecutePacketType3_MEM_WRITE(memory::RingBuffer* reader,
      auto addr = write_addr & ~0x3;
      write_data = GPUSwap(write_data, endianness);
      StoreRelease(physical_memory_, addr, write_data);
@@ -473,7 +473,7 @@ index ab8f206d..bda372b1 100644
      write_addr += 4;
    }
  
-@@ -2023,7 +2024,7 @@ bool CommandProcessor::ExecutePacketType3_COND_WRITE(memory::RingBuffer* reader,
+@@ -2077,7 +2078,7 @@ bool CommandProcessor::ExecutePacketType3_COND_WRITE(memory::RingBuffer* reader,
        write_reg_addr &= ~0x3;
        write_data = GPUSwap(write_data, endianness);
        StoreRelease(physical_memory_, write_reg_addr, write_data);
@@ -482,7 +482,7 @@ index ab8f206d..bda372b1 100644
      } else {
        WriteRegister(write_reg_addr, write_data);
      }
-@@ -2061,7 +2062,7 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_SHD(memory::RingBuffer* re
+@@ -2115,7 +2116,7 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_SHD(memory::RingBuffer* re
    address &= ~0x3;
    data_value = GPUSwap(data_value, endianness);
    StoreRelease(physical_memory_, address, data_value);
@@ -491,7 +491,7 @@ index ab8f206d..bda372b1 100644
    return true;
  }
  
-@@ -2127,8 +2128,8 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* re
+@@ -2181,8 +2182,8 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* re
                                            ? static_cast<u32>(fake_sample_count)
                                            : 0);
      OnHostWroteGuestMemory(
@@ -502,7 +502,7 @@ index ab8f206d..bda372b1 100644
          sizeof(DepthSampleCounts));
    }
  
-@@ -2296,8 +2297,9 @@ bool CommandProcessor::ExecutePacketType3_SET_CONSTANT2(memory::RingBuffer* read
+@@ -2350,8 +2351,9 @@ bool CommandProcessor::ExecutePacketType3_SET_CONSTANT2(memory::RingBuffer* read
  bool CommandProcessor::ExecutePacketType3_LOAD_ALU_CONSTANT(memory::RingBuffer* reader,
                                                              [[maybe_unused]] u32 packet,
                                                              [[maybe_unused]] u32 count) {
@@ -513,7 +513,7 @@ index ab8f206d..bda372b1 100644
    u32 offset_type = reader->ReadAndSwap<u32>();
    u32 index = offset_type & 0x7FF;
    u32 size_dwords = reader->ReadAndSwap<u32>();
-@@ -2312,8 +2314,9 @@ bool CommandProcessor::ExecutePacketType3_LOAD_ALU_CONSTANT(memory::RingBuffer*
+@@ -2366,8 +2368,9 @@ bool CommandProcessor::ExecutePacketType3_LOAD_ALU_CONSTANT(memory::RingBuffer*
      // Native-frame verification: did the source words change between the submit-time scan and
      // now?
      const AluSourceHashes* hashes = ib_alu_hashes;
@@ -526,10 +526,10 @@ index ab8f206d..bda372b1 100644
        g_native_alu_src_unknown.fetch_add(1, std::memory_order_relaxed);
      } else {
 diff --git a/src/gpu/xenos/d3d12/command_processor.cpp b/src/gpu/xenos/d3d12/command_processor.cpp
-index 9e88f406..d3b37cf7 100644
+index a3c58881..d4bd790f 100644
 --- a/src/gpu/xenos/d3d12/command_processor.cpp
 +++ b/src/gpu/xenos/d3d12/command_processor.cpp
-@@ -1070,7 +1070,8 @@ bool D3D12CommandProcessor::SetupContext() {
+@@ -1079,7 +1079,8 @@ bool D3D12CommandProcessor::SetupContext() {
    bool draw_resolution_scale_not_clamped = TextureCache::GetConfigDrawResolutionScale(
        requested_scale_x, requested_scale_y, draw_resolution_scale_x, draw_resolution_scale_y);
    if (!D3D12TextureCache::ClampDrawResolutionScaleToMaxSupported(
@@ -539,7 +539,7 @@ index 9e88f406..d3b37cf7 100644
      draw_resolution_scale_not_clamped = false;
    }
    if (!draw_resolution_scale_not_clamped) {
-@@ -2473,7 +2474,8 @@ void D3D12CommandProcessor::ApplyRequestedDrawResolutionScale() {
+@@ -2480,7 +2481,8 @@ void D3D12CommandProcessor::ApplyRequestedDrawResolutionScale() {
    u32 scale_x, scale_y;
    TextureCache::GetConfigDrawResolutionScale(requested & 0xFF, (requested >> 8) & 0xFF, scale_x,
                                               scale_y);
@@ -549,7 +549,7 @@ index 9e88f406..d3b37cf7 100644
    const u32 current_x = texture_cache_->GetDrawResolutionScaleX();
    const u32 current_y = texture_cache_->GetDrawResolutionScaleY();
    if (scale_x == current_x && scale_y == current_y) {
-@@ -2897,7 +2899,7 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+@@ -2922,7 +2924,7 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
    vertex_buffers_in_sync_[0] |= vfetch_gathered[0];
    vertex_buffers_in_sync_[1] |= vfetch_gathered[1];
    if (memexport_used && memexport_ranges_.empty()) {
@@ -558,7 +558,7 @@ index 9e88f406..d3b37cf7 100644
        REXGPU_FAIL(false,
                    "Failed to request full shared memory residency for unresolved "
                    "memexport destinations");
-@@ -3083,7 +3085,7 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+@@ -3108,7 +3110,7 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
        }
      } else {
        // Stream constants can be invalid or dynamic, so destinations may be unknown.
@@ -596,10 +596,10 @@ index 066669be..92dd03e6 100644
                                       const uint32_t* fu = nullptr) {
    uint32_t i = NativeBridgeMaskHash(vs, ps, decl);
 diff --git a/src/gpu/xenos/d3d12/shared_memory.cpp b/src/gpu/xenos/d3d12/shared_memory.cpp
-index 5abff98b..4508913d 100644
+index 5abff98b..a47aeefc 100644
 --- a/src/gpu/xenos/d3d12/shared_memory.cpp
 +++ b/src/gpu/xenos/d3d12/shared_memory.cpp
-@@ -43,41 +43,83 @@ bool D3D12SharedMemory::Initialize() {
+@@ -43,41 +43,90 @@ bool D3D12SharedMemory::Initialize() {
  
    const gpu::d3d12::D3D12Provider& provider = command_processor_.GetD3D12Provider();
    ID3D12Device* device = provider.GetDevice();
@@ -607,6 +607,15 @@ index 5abff98b..4508913d 100644
 -  D3D12_RESOURCE_DESC buffer_desc;
 -  gpu::d3d12::objects::FillBufferResourceDesc(buffer_desc, kBufferSize,
 -                                              D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+-  buffer_state_ = D3D12_RESOURCE_STATE_COPY_DEST;
+-  if (command_processor_.GetD3D12Settings().tiled_shared_memory.Get() &&
+-      provider.GetTiledResourcesTier() != D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED &&
+-      !provider.GetGraphicsAnalysis()) {
+-    if (FAILED(device->CreateReservedResource(&buffer_desc, buffer_state_, nullptr,
+-                                              IID_PPV_ARGS(&buffer_)))) {
+-      REXGPU_ERROR("Shared memory: Failed to create the {} MB tiled buffer", kBufferSize >> 20);
+-      Shutdown();
+-      return false;
 +  const bool tiled = command_processor_.GetD3D12Settings().tiled_shared_memory.Get() &&
 +                     provider.GetTiledResourcesTier() != D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED &&
 +                     !provider.GetGraphicsAnalysis();
@@ -630,9 +639,20 @@ index 5abff98b..4508913d 100644
 +        "gpu.d3d12.physical_ext_any_vendor allows others";
 +  }
 +  u32 buffer_size = base_why ? kBufferSize : kMaxBufferSize;
-+  // Set up again (a resolution scale change) with the block on: the block holds guest data, so a
-+  // smaller buffer is no fallback.
-+  const bool block_on = GetMemory().GetCoveredPhysicalSize() > kBufferSize;
++  // Set up again (a resolution scale change): exactly the size the first set-up reported. With the
++  // block on it holds guest data, so a smaller buffer is no fallback; once off it stays off.
++  const u32 covered = GetMemory().GetCoveredPhysicalSize();
++  if (covered) {
++    buffer_size = covered;
++    if (covered > kBufferSize) {
++      base_why = nullptr;
+     }
+-    static_assert(D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES == (1 << 16));
+-    InitializeSparseHostGPUMemory(
+-        std::max(kHostGPUMemoryOptimalSparseAllocationLog2, static_cast<u32>(16)));
+-  } else {
++  }
++  const bool block_on = covered > kBufferSize;
 +  const auto create_buffer = [&](u32 size) {
 +    D3D12_RESOURCE_DESC buffer_desc;
 +    gpu::d3d12::objects::FillBufferResourceDesc(buffer_desc, size,
@@ -644,20 +664,7 @@ index 5abff98b..4508913d 100644
 +                                                   &buffer_desc, buffer_state_, nullptr,
 +                                                   IID_PPV_ARGS(&buffer_));
 +  };
-   buffer_state_ = D3D12_RESOURCE_STATE_COPY_DEST;
--  if (command_processor_.GetD3D12Settings().tiled_shared_memory.Get() &&
--      provider.GetTiledResourcesTier() != D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED &&
--      !provider.GetGraphicsAnalysis()) {
--    if (FAILED(device->CreateReservedResource(&buffer_desc, buffer_state_, nullptr,
--                                              IID_PPV_ARGS(&buffer_)))) {
--      REXGPU_ERROR("Shared memory: Failed to create the {} MB tiled buffer", kBufferSize >> 20);
--      Shutdown();
--      return false;
--    }
--    static_assert(D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES == (1 << 16));
--    InitializeSparseHostGPUMemory(
--        std::max(kHostGPUMemoryOptimalSparseAllocationLog2, static_cast<u32>(16)));
--  } else {
++  buffer_state_ = D3D12_RESOURCE_STATE_COPY_DEST;
 +  if (!tiled) {
      REXGPU_INFO(
          "Direct3D 12 tiled resources are not used for shared memory "
@@ -708,7 +715,7 @@ index 5abff98b..4508913d 100644
    }
    buffer_gpu_address_ = buffer_->GetGPUVirtualAddress();
    buffer_uav_writes_commit_needed_ = false;
-@@ -98,44 +140,44 @@ bool D3D12SharedMemory::Initialize() {
+@@ -98,44 +147,44 @@ bool D3D12SharedMemory::Initialize() {
        device,
        provider.OffsetViewDescriptor(buffer_descriptor_heap_start_,
                                      std::to_underlying(BufferDescriptorIndex::kRawSRV)),
@@ -761,7 +768,7 @@ index 5abff98b..4508913d 100644
  
    upload_buffer_pool_ = std::make_unique<gpu::d3d12::D3D12UploadBufferPool>(
        provider, rex::RoundUpPow2(gpu::d3d12::D3D12UploadBufferPool::kDefaultPageSize,
-@@ -407,7 +449,7 @@ void D3D12SharedMemory::CountUploadAndLogStats() {
+@@ -407,7 +456,7 @@ void D3D12SharedMemory::CountUploadAndLogStats() {
  bool D3D12SharedMemory::UploadRangesBatched(
      const std::vector<std::pair<u32, u32>>& upload_page_ranges) {
    if (segment_used_pages_.empty()) {
@@ -771,7 +778,7 @@ index 5abff98b..4508913d 100644
      segment_uploaded_pages_.assign(blocks, 0);
      segment_block_touched_.assign(blocks, 0);
 diff --git a/src/gpu/xenos/d3d12/texture_cache.cpp b/src/gpu/xenos/d3d12/texture_cache.cpp
-index 6919b407..458f4f89 100644
+index efe5509f..e7194c9a 100644
 --- a/src/gpu/xenos/d3d12/texture_cache.cpp
 +++ b/src/gpu/xenos/d3d12/texture_cache.cpp
 @@ -381,7 +381,7 @@ bool D3D12TextureCache::Initialize() {
@@ -2091,10 +2098,10 @@ index 8067a8f8..0fe45f76 100644
    func_mappings_ = image_info.func_mappings;
    call_usage_ = image_info.call_usage;
 diff --git a/src/kernel/xboxkrnl/xboxkrnl_memory.cpp b/src/kernel/xboxkrnl/xboxkrnl_memory.cpp
-index 4397ee7a..a03f1b2c 100644
+index 3163b072..62fe330d 100644
 --- a/src/kernel/xboxkrnl/xboxkrnl_memory.cpp
 +++ b/src/kernel/xboxkrnl/xboxkrnl_memory.cpp
-@@ -536,14 +536,23 @@ u32 MmQueryStatistics_entry(GuestPtrT<X_MM_QUERY_STATISTICS_RESULT> stats_ptr) {
+@@ -541,14 +541,23 @@ u32 MmQueryStatistics_entry(GuestPtrT<X_MM_QUERY_STATISTICS_RESULT> stats_ptr) {
    u32 unreserved_pages = 0;
    u32 used_pages = 0;
    u32 reserved_pages_bytes = 0;
@@ -2124,7 +2131,7 @@ index 4397ee7a..a03f1b2c 100644
  
    REX_ASSERT(used_pages < stats_ptr->total_physical_pages);
  
-@@ -563,7 +572,10 @@ u32 MmQueryStatistics_entry(GuestPtrT<X_MM_QUERY_STATISTICS_RESULT> stats_ptr) {
+@@ -567,7 +576,10 @@ u32 MmQueryStatistics_entry(GuestPtrT<X_MM_QUERY_STATISTICS_RESULT> stats_ptr) {
    stats_ptr->title.page_table_pages = 0x00000100;
    stats_ptr->title.cache_pages = 0x00000100;
  
@@ -2136,7 +2143,7 @@ index 4397ee7a..a03f1b2c 100644
    stats_ptr->system.total_virtual_memory_bytes = 0x00000000;
    stats_ptr->system.reserved_virtual_memory_bytes = 0x00000000;
    stats_ptr->system.physical_pages = 0x00000000;
-@@ -575,7 +587,8 @@ u32 MmQueryStatistics_entry(GuestPtrT<X_MM_QUERY_STATISTICS_RESULT> stats_ptr) {
+@@ -579,7 +591,8 @@ u32 MmQueryStatistics_entry(GuestPtrT<X_MM_QUERY_STATISTICS_RESULT> stats_ptr) {
    stats_ptr->system.page_table_pages = 0x00000000;
    stats_ptr->system.cache_pages = 0x00000000;
  
@@ -2203,7 +2210,7 @@ index 391f02b2..2913101c 100644
    base/byte_swap_test.cpp
    base/mapped_memory_test.cpp
 diff --git a/tests/unit/gpu/graphics_system_test.cpp b/tests/unit/gpu/graphics_system_test.cpp
-index 7d8e721a..c4606c12 100644
+index 20d70d23..5bbe2622 100644
 --- a/tests/unit/gpu/graphics_system_test.cpp
 +++ b/tests/unit/gpu/graphics_system_test.cpp
 @@ -36,6 +36,7 @@
@@ -2214,7 +2221,7 @@ index 7d8e721a..c4606c12 100644
  #include <rex/kernel/title_runtime.h>
  #include <rex/setting.h>
  #include <rex/title.h>
-@@ -369,6 +370,23 @@ REX_TEST_CASE("vd calls with no driver at all do not warn", "[gpu]") {
+@@ -370,6 +371,23 @@ REX_TEST_CASE("vd calls with no driver at all do not warn", "[gpu]") {
    sink_guard.Reset();
  }
  
@@ -2240,10 +2247,10 @@ index 7d8e721a..c4606c12 100644
    auto tool = app.OpenTitle();
 diff --git a/tests/unit/kernel/physical_ext_test.cpp b/tests/unit/kernel/physical_ext_test.cpp
 new file mode 100644
-index 00000000..387a674a
+index 00000000..ca2edbaa
 --- /dev/null
 +++ b/tests/unit/kernel/physical_ext_test.cpp
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,95 @@
 +/**
 + * @file        tests/unit/kernel/physical_ext_test.cpp
 + * @brief       The second physical block of runtime.physical_ext
@@ -2317,7 +2324,6 @@ index 00000000..387a674a
 +
 +  // No view shows the block in 4 KiB pages.
 +  CHECK(memory.AllocPhysical(0x1000, kPageSize4KiB, kRW, 0x20000000, 0xFFFFFFFF, 0) == 0);
-+  rex::test::ReleaseTestMemory();
 +}
 +
 +REX_TEST_CASE("Without a graphics system the second physical block turns off at attach",
