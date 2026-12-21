@@ -1,0 +1,92 @@
+From 8358c988199a5f43e46091a4685b91096ff8949b Mon Sep 17 00:00:00 2001
+From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:44:19 -0700
+Subject: [PATCH 3/6] Saints Reborn: XamCreateEnumeratorHandle returns an empty
+ list
+
+Port of the v0.10 patch's src/kernel/xam/xam_enum.cpp change. Upstream
+still returns X_ERROR_INVALID_PARAMETER. Titles' own XOnline wrappers
+create enumerators for lists a system app serves (Saints Row's Marketplace
+offer check: app 0xFC, messages 0x58039/0x5803A, 212-byte items). The
+handle is now made with the requested X_KENUMERATOR fields and enumerates
+no items, so XamEnumerate reports no more files, like a console that finds
+no offers. Before, Saints Row waited on that check forever before joining
+an invite. A candidate for upstream.
+---
+ src/xam/xam_enum.cpp | 46 +++++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 41 insertions(+), 5 deletions(-)
+
+diff --git a/src/xam/xam_enum.cpp b/src/xam/xam_enum.cpp
+index 8a7d9983..a1185b9d 100644
+--- a/src/xam/xam_enum.cpp
++++ b/src/xam/xam_enum.cpp
+@@ -17,6 +17,7 @@
+ #include <rex/ppc/call.h>
+ #include "xam/xam_ui.h"
+ #include <rex/logging/log_category.h>
++#include "xam/categories.h"
+ #include <rex/ppc/hook.h>
+ #include <rex/memory/mapped_ptr.h>
+ #include <rex/kernel/thread_registry.h>
+@@ -29,6 +30,7 @@
+ #include <rex/platform.h>
+ #endif
+ 
++#include <algorithm>
+ #include <format>
+ #include "xam/xam_bodies.h"
+ 
+@@ -104,11 +106,45 @@ u32 XamEnumerate_entry(u32 handle, u32 flags, MappedVoid buffer, [[maybe_unused]
+   return result;
+ }
+ 
+-u32 XamCreateEnumeratorHandle_entry([[maybe_unused]] u32 unk1, [[maybe_unused]] u32 unk2,
+-                                    [[maybe_unused]] u32 unk3, [[maybe_unused]] u32 unk4,
+-                                    [[maybe_unused]] u32 unk5, [[maybe_unused]] u32 unk6,
+-                                    [[maybe_unused]] u32 unk7, [[maybe_unused]] u32 unk8) {
+-  return kernel::X_ERROR_INVALID_PARAMETER;
++// XamCreateEnumeratorHandle(user, app id, open message, close message, item
++// size, item count, flags, out handle). Titles' own XOnline wrappers use it
++// for lists served by a system app (e.g. Saints Row's Marketplace offer check,
++// app 0xFC messages 0x58039/0x5803A, 212-byte items, sub_8265CBB8). Nothing is
++// served here, so the list is empty: XamEnumerate then reports no more items,
++// like a console that finds no offers. (It failed before, and Saints Row
++// waited for that check forever before joining an invite.)
++// Saints Reborn: ported from the v0.10 patch (src/kernel/xam/xam_enum.cpp).
++u32 XamCreateEnumeratorHandle_entry(u32 user_index, u32 app_id, u32 open_message, u32 close_message,
++                                    u32 item_size, u32 item_count, u32 flags,
++                                    MappedU32 out_handle) {
++  if (!out_handle) {
++    return kernel::X_ERROR_INVALID_PARAMETER;
++  }
++  kernel::X_HANDLE handle = kernel::kXInvalidHandleValue;
++  auto result = CreateEnumerator(
++      &handle, EnumeratorInit{user_index, app_id, open_message, close_message, flags},
++      EnumeratorObject(std::max<u32>(item_count, 1), std::max<u32>(item_size, 1),
++                       [](u32, u8*, u32* written_count) -> u32 {
++                         if (written_count) {
++                           *written_count = 0;
++                         }
++                         return kernel::X_ERROR_NO_MORE_FILES;
++                       }));
++  if (result == kernel::X_STATUS_NO_MEMORY) {
++    return kernel::X_ERROR_NOT_ENOUGH_MEMORY;
++  }
++  if (kernel::XFAILED(result)) {
++    return result;
++  }
++  *out_handle = handle;
++  static int logged = 0;
++  if (logged++ < 10) {
++    REXXAM_INFO(
++        "XamCreateEnumeratorHandle(user {}, app {:X}, messages {:X}/{:X}, {} x {} bytes): empty "
++        "list",
++        user_index, app_id, open_message, close_message, item_count, item_size);
++  }
++  return kernel::X_ERROR_SUCCESS;
+ }
+ 
+ u32 XamGetPrivateEnumStructureFromHandle_entry(u32 handle, MappedU32 out_object_ptr) {
+-- 
+2.55.0.windows.5
+
