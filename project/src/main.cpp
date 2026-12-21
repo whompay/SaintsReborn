@@ -783,6 +783,9 @@ protected:
                 fps_shown_ = fps_overlay_.IsVisible();
             });
         };
+        // Main menu QUIT GAME (sr::RequestQuit): the same path as the
+        // window's X button (the shutdown in OnStop).
+        host.close_window = [this]() { RequestShutdown(); };
         sr::SetOptionsHost(std::move(host));
         sr::ReportPortSettings();
         return rex::Ok();
