@@ -499,6 +499,8 @@ protected:
         // body data need the console's whole memory, as on the v0.10 SDK,
         // which had no cap.
         sr::SetSetting("runtime.title_memory_mb", "0");
+        // Every content license bit granted (XamContentGetLicenseMask).
+        sr::SetSetting("kernel.license_mask", "4294967295");
         // Map packs (online map downloads) next to the exe, as before.
         sr::SetSetting("kernel.marketplace_content_root", "{app.root}/maps");
 
