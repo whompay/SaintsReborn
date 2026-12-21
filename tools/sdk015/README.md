@@ -29,6 +29,7 @@ applied in folder order. Each topic has one owner; a session only adds or change
 | `sdk-patches/30-online` | stage 5: online / co-op XAM layer, sockets, EOS LAN |
 | `sdk-patches/40-perf` | stage 6: performance hunks that still help on v0.15 |
 | `sdk-patches/50-bigmem` | stage 6: 1 GB physical memory |
+| `sdk-patches/60-mac` | PR #98 (Mac): Objective-C only for a macOS target (the Windows build configures on a Mac), packed mip copy and the Modern Look as pixel shaders under Wine on macOS (both chosen at run time) |
 
 To export a folder after committing in the SDK checkout:
 `git -C build/rexglue-sdk-v015 format-patch -o tools/sdk015/sdk-patches/<folder> <first-commit-of-topic>^..saints-reborn/v0.15`

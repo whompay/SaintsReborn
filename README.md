@@ -56,6 +56,16 @@ with the old Setup can be updated the same way.
 Co-op and multiplayer are built in, so they don't appear in the mod loader's
 list. They are always on.
 
+### Mac (Apple silicon)
+
+Download **SaintsReborn-Mac-Setup.zip** from the
+[latest release](https://github.com/whompay/SaintsReborn/releases/latest), unpack it,
+right-click **Install Saints Reborn** and choose **Open**, then choose your `.iso`. It
+installs the free tools it needs (Homebrew, Apple's Game Porting Toolkit, the same
+build tools as on Windows), builds the game in `~/SaintsReborn` and adds a
+**Saints Reborn** app. To update, double-click **Update Saints Reborn** in that folder.
+Details, the Terminal way and the Mac keys: [scripts/mac/README.md](scripts/mac/README.md).
+
 ### Linux (Steam Deck, desktop Linux)
 
 Coming soon: Setup will build the game on Linux, and you'll play it with
@@ -192,4 +202,6 @@ works with.
   contributors.
 - [Xenia](https://xenia.jp) by Ben Vanik and contributors, which the SDK is
   derived from.
+- [Game Porting Toolkit](https://developer.apple.com/games) by Apple, packaged by
+  [Gcenx](https://github.com/Gcenx/game-porting-toolkit), which the Mac setup uses.
 - Volition, for the game.

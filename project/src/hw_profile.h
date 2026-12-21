@@ -17,6 +17,7 @@ struct HwProfile {
   uint64_t dedicated_vram_mb = 0;
   uint64_t shared_mem_mb = 0;
   bool integrated = false;     // little or no dedicated VRAM (iGPU / APU)
+  bool unified_memory = false; // Apple silicon under Wine: one pool for CPU and GPU
   uint32_t logical_cpus = 0;
   uint32_t physical_cores = 0;
   uint64_t total_ram_mb = 0;
@@ -28,5 +29,10 @@ struct HwProfile {
 
 // Detected once (cheap after the first call).
 const HwProfile& GetHwProfile();
+
+// Saints Reborn on Mac: running under Wine whose host is macOS (Apple's Game
+// Porting Toolkit). Proton and Wine on Linux are not, and keep the normal
+// paths. Cheap, and safe to call before main().
+bool WineOnMac();
 
 }  // namespace sr
