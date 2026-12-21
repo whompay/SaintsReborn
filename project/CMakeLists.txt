@@ -185,6 +185,7 @@ set(SAINTSROW_SOURCES
     src/mp_timer_diag.cpp
     src/native_renderer_bridge.cpp
     src/photo_mode.cpp
+    src/user_data_migration.cpp
     # The online layer: Xbox Live and System Link over Epic Online Services.
     src/online/online_core.cpp
     src/online/online_identity.cpp

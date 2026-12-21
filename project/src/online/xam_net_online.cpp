@@ -88,6 +88,7 @@ u32 XNetRandom(u32 caller, u32 buffer_ptr, u32 length) {
   static std::mutex m;
   static std::mt19937_64 rng{std::random_device{}() ^ uint64_t(GetTickCount64()) ^
                              (uint64_t(GetCurrentProcessId()) << 32)};
+  if (!buffer_ptr || !length) return 0;
   std::lock_guard<std::mutex> lock(m);
   uint8_t* out = Guest(buffer_ptr);
   for (uint32_t i = 0; i < length; ++i) out[i] = uint8_t(rng() >> 56);
@@ -104,7 +105,7 @@ struct XnAddrStatus {
 u32 XNetGetTitleXnAddr(u32 caller, u32 addr_ptr) {
   // This PC's LAN address (lan.cpp LanAddress) as the console's.
   const uint32_t ip = LanAddress();
-  FillXnAddr(Guest(addr_ptr), ip);
+  if (addr_ptr) FillXnAddr(Guest(addr_ptr), ip);
   if (NetLogOnce("XNetGetTitleXnAddr", 3))
     ONLINE_INFO("NET XNetGetTitleXnAddr -> {}.{}.{}.{}", ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255);
   uint32_t status = XnAddrStatus::kStatic | XnAddrStatus::kEthernet;

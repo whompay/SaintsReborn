@@ -2,6 +2,7 @@
 // what the replaced XAM exports need from the SDK (its own export bodies,
 // overlapped completion, enumerator handles).
 
+#include <cstdio>
 #include <cstdlib>
 #include <map>
 #include <mutex>
@@ -46,20 +47,17 @@ bool SignedInToLive() { return Settings().signed_in_to_live.Get(); }
 
 std::string PlayerNameSetting() { return Settings().player_name.Get(); }
 
-// v0.10 UserProfile::name(): the name from the options, else the Windows user
-// name (letters, digits, space _ - ., 15 at most); reserved names only with
-// the owner key (online_identity.cpp).
+// The name other players, Epic and the stats server see: the player's own
+// (CO-OP tab > Player Name, player_name.txt; reserved names only with the
+// owner key, online_identity.cpp), else "Player-" and four hex digits of this
+// install's multiplayer XUID. Never the Windows account name, which is often a
+// real name.
 std::string PlayerName() {
-  std::string n = PlayerNameSetting();
-  if (n.empty()) {
-    const char* env = std::getenv("USERNAME");
-    for (const char* c = env ? env : ""; *c && n.size() < 15; ++c)
-      if ((*c >= 'A' && *c <= 'Z') || (*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == ' ' ||
-          *c == '_' || *c == '-' || *c == '.')
-        n += *c;
-  }
-  std::string safe = SafeName(n);
-  return safe.empty() ? std::string("Player") : safe;
+  std::string safe = SafeName(PlayerNameSetting());
+  if (!safe.empty()) return safe;
+  char fallback[16];
+  std::snprintf(fallback, sizeof(fallback), "Player-%04X", unsigned(OnlineXuid() & 0xFFFF));
+  return fallback;
 }
 
 namespace {
@@ -76,6 +74,15 @@ std::string GetValue(std::string_view name) {
 void SetValue(std::string_view name, std::string value) {
   std::lock_guard<std::mutex> lock(g_values_mutex);
   g_values[std::string(name)] = std::move(value);
+}
+
+std::string TakeValue(std::string_view name, std::string_view cleared) {
+  std::lock_guard<std::mutex> lock(g_values_mutex);
+  auto it = g_values.find(name);
+  if (it == g_values.end()) return std::string();
+  std::string value = std::move(it->second);
+  it->second = std::string(cleared);
+  return value;
 }
 
 void BroadcastNotification(uint32_t id, uint32_t data) {

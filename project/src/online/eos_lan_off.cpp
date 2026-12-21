@@ -1,5 +1,5 @@
 // Built instead of eos_lan.cpp when the Epic Online Services SDK headers
-// aren't available (REX_EOS_SDK_INCLUDE not set / not found). Online play
+// aren't available (SR_EOS not set or without SDK\Include\eos_sdk.h). Online play
 // over Epic (Live lobbies, PLAYERS list, invites, chat) is then off; System
 // Link still works on a real LAN / VPN (lan.cpp).
 #include <atomic>

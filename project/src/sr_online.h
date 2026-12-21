@@ -14,7 +14,9 @@ std::string OnlineValue(std::string_view name);
 void SetOnlineValue(std::string_view name, std::string_view value);
 
 // The player's name (CO-OP tab > Player Name, player_name.txt), at most 15
-// characters.
+// characters. SetPlayerName is the player's own change and wins over the
+// config file and the command line; the name read at start goes through
+// SetSetting("online.player_name", ...) so those can still override it.
 std::string PlayerName();
 void SetPlayerName(std::string_view name);
 

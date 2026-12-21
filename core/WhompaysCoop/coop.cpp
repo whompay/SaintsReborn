@@ -25345,7 +25345,7 @@ std::string EosDisplayNameRaw() {
   }
   char v[64]{};
   GetPrivateProfileStringA("settings","name","",v,sizeof(v),(std::string(self->folder)+"\\mod.ini").c_str());
-  if (!v[0]) { const char* u=std::getenv("USERNAME"); if (u) std::snprintf(v,sizeof(v),"%s",u); }
+  // No name set: "Player", never the Windows account name (often a real name).
   return v[0] ? v : "Player";
 }
 // A join code (letters / digits, 6 long) instead of an IP in join_ip.txt = join online.

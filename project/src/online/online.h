@@ -62,10 +62,13 @@ std::string PlayerNameSetting();
 // online_modded, online_modded_reason. Booleans are "true" / "false".
 std::string GetValue(std::string_view name);
 void SetValue(std::string_view name, std::string value);
+// Returns the value and sets it to `cleared` in one step, so a value written
+// between a read and a clear is not lost (requests and notices).
+std::string TakeValue(std::string_view name, std::string_view cleared = {});
 
 // Identity (online_identity.cpp).
 std::string SafeName(const std::string& wanted);
-std::string PlayerName();  // SafeName of the setting, the Windows user name, else "Player"
+std::string PlayerName();  // SafeName of the setting, else "Player-" + 4 hex digits of OnlineXuid(); never the Windows account name
 uint64_t OnlineXuid();
 bool Modded();
 std::string ModdedReason();

@@ -524,12 +524,7 @@ void Login() {
     static EOS_Connect_UserLoginInfo info{};
     info.ApiVersion = EOS_CONNECT_USERLOGININFO_API_LATEST;
     static std::string name;
-    char user[64] = {};
-    DWORD n = sizeof(user);
-    name = sr::online::PlayerNameSetting();
-    if (name.empty()) name = GetUserNameA(user, &n) ? std::string(user).substr(0, 30) : "Player";
-    name = sr::online::SafeName(name);
-    if (name.empty()) name = "Player";
+    name = sr::online::PlayerName();
     info.DisplayName = name.c_str();
     EOS_Connect_LoginOptions l{};
     l.ApiVersion = EOS_CONNECT_LOGIN_API_LATEST;
@@ -549,11 +544,7 @@ void PublishPlayers() {
     return flags + "|" + n + "|" + w + "\n";
   };
   std::string text = "#ready\n";
-  std::string my_name = sr::online::PlayerNameSetting();
-  if (my_name.empty()) {
-    const char* env = std::getenv("USERNAME");
-    my_name = env && *env ? env : "Player";
-  }
+  const std::string my_name = sr::online::PlayerName();
   std::string my_where = sr::online::GetValue("online_session");
   if (my_where.empty()) my_where = sr::online::GetValue("online_activity");
   text += line(std::string("s") + (sr::online::Modded() ? "m" : "") + (my_proof.empty() ? "" : "o"),
@@ -1337,12 +1328,7 @@ void ApplyAttributes() {
     my_proof = sr::online::OwnerProof(my_puid);
     if (!my_proof.empty()) ONLINE_INFO("EOS LAN: owner proof published for {}", my_puid);
   }
-  std::string name = sr::online::PlayerNameSetting();
-  if (name.empty()) {
-    const char* env = std::getenv("USERNAME");
-    name = env && *env ? env : "Player";
-  }
-  want["SRNAME"] = sr::online::SafeName(name);
+  want["SRNAME"] = sr::online::PlayerName();
   want["SROWN"] = my_proof;
   {
     std::string where = sr::online::GetValue("online_session");
@@ -1663,18 +1649,14 @@ bool Start() {
       std::this_thread::sleep_for(std::chrono::milliseconds(250));
       if (state == State::Idle && sr::online::GetValue("online_wanted") == "true") Activate("MULTIPLAYER opened");
       {
-        const std::string add = sr::online::GetValue("online_friend_add");
+        const std::string add = sr::online::TakeValue("online_friend_add");
         if (!add.empty()) {
-          sr::online::SetValue("online_friend_add", "");
           std::lock_guard<std::mutex> il(invite_mutex);
           pending_add = add;
           if (state == State::Idle) sr::online::SetValue("online_wanted", "true");
         }
       }
-      if (sr::online::GetValue("online_invite_accept") == "true") {
-        sr::online::SetValue("online_invite_accept", "false");
-        AcceptPendingInvite();
-      }
+      if (sr::online::TakeValue("online_invite_accept", "false") == "true") AcceptPendingInvite();
       {
         std::lock_guard<std::mutex> il(invite_mutex);
         const int64_t t = int64_t(std::time(nullptr));
@@ -2087,12 +2069,7 @@ extern "C" __declspec(dllexport) int SrChatSend(const char* text) {
   if (!text || !*text) return 0;
   const auto targets = ChatTargets();
   if (targets.empty()) return 0;
-  std::string name = sr::online::PlayerNameSetting();
-  if (name.empty()) {
-    const char* env = std::getenv("USERNAME");
-    name = env && *env ? env : "Player";
-  }
-  name = sr::online::SafeName(name.substr(0, 15));
+  const std::string name = sr::online::PlayerName();
   std::vector<uint8_t> d = {'S', 'R', 'C', '1'};
   uint32_t id;
   {

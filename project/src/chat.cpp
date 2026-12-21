@@ -6,6 +6,7 @@
 // (lobbies and matches over Epic) and WhompaysCoop.dll WhompaysCoopChatSend /
 // WhompaysCoopChatPoll (co-op). Drawn by fps_overlay.cpp (DrawChat).
 #include "chat.h"
+#include "online/online.h"
 #include "sr_online.h"
 
 #include "coop_menu.h"
@@ -109,12 +110,7 @@ bool CoopConnected() {
 }
 
 std::string MyName() {
-  std::string n = sr::PlayerName();
-  if (n.empty()) {
-    const char* env = std::getenv("USERNAME");
-    n = env && *env ? env : "Player";
-  }
-  return n.substr(0, 15);
+  return sr::online::PlayerName().substr(0, 15);  // never the Windows account name
 }
 
 void AddLine(const std::string& name, const std::string& text, bool system) {

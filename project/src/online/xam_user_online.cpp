@@ -260,10 +260,11 @@ uint32_t StatsBufferSize(const std::vector<StatsSpec>& specs, uint32_t rows) {
 
 // Writes XUSER_STATS_READ_RESULTS for specs at guest address base (host data,
 // size bytes). Views come back in spec order; rows that don't fit are dropped.
-void FillStats(uint32_t base, uint8_t* data, uint32_t size, const std::vector<StatsSpec>& specs,
+// Returns false (and writes nothing) when the buffer cannot hold the headers.
+bool FillStats(uint32_t base, uint8_t* data, uint32_t size, const std::vector<StatsSpec>& specs,
                const std::vector<StatsView>& answer, uint32_t max_rows) {
   const uint32_t nviews = uint32_t(specs.size());
-  if (size < 8 + 16 * nviews) return;
+  if (!data || size < 8 + 16 * nviews) return false;
   std::memset(data, 0, size);
   Store32(data + 0, nviews);
   Store32(data + 4, nviews ? base + 8 : 0);
@@ -332,6 +333,7 @@ void FillStats(uint32_t base, uint8_t* data, uint32_t size, const std::vector<St
     }
     free_at = text_at;
   }
+  return true;
 }
 
 std::string DescribeAnswer(const std::vector<StatsView>& answer) {
@@ -349,7 +351,11 @@ class StatsEnumerator final : public LiveEnumerator {
     if (done_) return X_ERROR_NO_MORE_FILES;
     done_ = true;
     const auto answer = QueryStats(request_);
-    FillStats(buffer_ptr, Guest(buffer_ptr), std::min(buffer_size, ItemSize()), specs_, answer, rows_);
+    if (!FillStats(buffer_ptr, Guest(buffer_ptr), std::min(buffer_size, ItemSize()), specs_, answer, rows_)) {
+      ONLINE_WARN("LIVE leaderboards '{}': buffer of {} bytes too small", request_, buffer_size);
+      written = 0;
+      return X_ERROR_INSUFFICIENT_BUFFER;
+    }
     ONLINE_INFO("LIVE leaderboards '{}':{}", request_, DescribeAnswer(answer));
     written = 1;
     return X_ERROR_SUCCESS;

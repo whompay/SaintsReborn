@@ -257,7 +257,8 @@ std::string NameRowText() {
   const std::string name = PlayerName();
   return "Player Name: " + (name.empty() ? std::string("(not set)") : name);
 }
-void SetPlayerName(const std::string& name) {
+void SetPlayerName(const std::string& typed) {
+  const std::string name = typed.substr(0, 15);
   sr::SetPlayerName(name);
   if (FILE* f = std::fopen("player_name.txt", "wb")) {
     std::fwrite(name.data(), 1, name.size(), f);

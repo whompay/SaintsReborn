@@ -20,6 +20,7 @@
 #include "online/online.h"
 #include "sr_online.h"
 #include "sr_settings.h"
+#include "user_data_migration.h"
 #include "wml/mod_loader.h"
 
 #include <rex/app/title_app.h>
@@ -27,6 +28,7 @@
 #include <rex/hid/input_system.h>
 #include <rex/kernel/title_runtime.h>
 #include <rex/logging/log_category.h>
+#include <rex/path_settings.h>
 #include <rex/platform/file.h>
 #include <rex/string/text.h>
 #include <rex/ui/ui_event.h>
@@ -589,7 +591,7 @@ protected:
             std::fclose(nf);
             std::string name(nb, n);
             while (!name.empty() && (name.back() == '\n' || name.back() == '\r' || name.back() == ' ')) name.pop_back();
-            if (!name.empty()) sr::SetPlayerName(name.substr(0, 15));
+            if (!name.empty()) sr::SetSetting("online.player_name", name.substr(0, 15));
         }
 
         {
@@ -681,6 +683,9 @@ protected:
         const std::filesystem::path game_dir = rex::string::to_path(game_root);
         REXLOG_INFO("Saints Row starting");
         REXLOG_INFO("  Game directory: {}", game_root);
+        // An updated v0.10 install: its saves, profile and achievements are in
+        // the game folder; v0.15 reads them from app.user_root.
+        sr::MigrateV010UserData(game_dir, REX_PATHS().user_root.Get());
         if (sr_fma_use_crt) REXLOG_INFO("fma: C runtime fma for every call (fma_crt)");
         if (FileExists("crt_fma_soft")) REXLOG_INFO("fma: C runtime FMA3 path off (crt_fma_soft)");
         {

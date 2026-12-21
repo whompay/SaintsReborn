@@ -22,6 +22,7 @@
 // It also shows the runtime's online notices (cvar online_notice) over the
 // game for a few seconds.
 #include "online_integrity.h"
+#include "online/online.h"
 #include "sr_online.h"
 
 #include <algorithm>
@@ -122,9 +123,8 @@ void Notices() {
   bool notice_shown = false;
   while (true) {
     const auto now = std::chrono::steady_clock::now();
-    const std::string notice = sr::OnlineValue("online_notice");
+    const std::string notice = sr::online::TakeValue("online_notice");
     if (!notice.empty()) {
-      sr::SetOnlineValue("online_notice", "");
       wml::SetHostOverlayText(notice);
       notice_until = now + std::chrono::seconds(13);  // panel shows 12 s, then fades
       notice_shown = true;

@@ -4,6 +4,10 @@
 
 #include "sr_online.h"
 
+#include <string>
+
+#include <rex/settings_registry.h>
+
 #include "online/online.h"
 #include "sr_settings.h"
 
@@ -22,7 +26,13 @@ std::string PlayerName() {
 }
 
 void SetPlayerName(std::string_view name) {
-    SetSetting("online.player_name", name.substr(0, 15));
+    // The player's own choice (CO-OP tab): the runtime layer, so it also wins
+    // over a name in saintsrow.toml or on the command line. online.player_name
+    // is never saved to the config file (kNoSave).
+    const std::string text(name.substr(0, 15));
+    if (auto result = REX_SETTINGS().SetText(rex::SettingLayer::kRuntime, "online.player_name", text); !result) {
+        SetSetting("online.player_name", text);
+    }
 }
 
 void SetSignedInToLive(bool signed_in) {

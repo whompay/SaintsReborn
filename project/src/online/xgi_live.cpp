@@ -168,12 +168,7 @@ void PublishAdvertLocked() {
     v.push_back(uint8_t(bytes.size()));
     v.insert(v.end(), bytes.begin(), bytes.end());
   }
-  std::string name = PlayerNameSetting();
-  if (name.empty()) {
-    const char* env = std::getenv("USERNAME");
-    name = env && *env ? env : "Player";
-  }
-  name = SafeName(name);
+  const std::string name = PlayerName();
   v.push_back(uint8_t(name.size()));
   v.insert(v.end(), name.begin(), name.end());
   v.push_back(uint8_t((modded ? 1 : 0) | (ranked ? 2 : 0) | ((g_live.flags & kFlagMatchmaking) ? 4 : 0) |
