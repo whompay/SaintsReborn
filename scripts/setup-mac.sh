@@ -87,6 +87,14 @@ sha1_of() { shasum -a 1 "$1" | cut -d' ' -f1; }
 install_file() {
   cp "$1" "$2.new" && mv "$2.new" "$2" || die "could not copy $(basename "$1") to dist."
 }
+# Writes stdin to a file only when that changes it, so the files the build reads
+# keep their time and an update with nothing new rebuilds nothing.
+write_file() {
+  cat > "$1.new" || die "could not write $1."
+  if cmp -s "$1.new" "$1"; then rm -f "$1.new"; else mv "$1.new" "$1"; fi
+}
+# One word for /bin/sh: the text in single quotes (its own single quotes escaped).
+shell_quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 
 # ---------------------------------------------------------------------------
 step "Checking this Mac"
@@ -98,6 +106,11 @@ fi
 command -v brew >/dev/null || die "Homebrew is needed (https://brew.sh)."
 xcode-select -p >/dev/null 2>&1 || die "the Xcode command line tools are needed: xcode-select --install"
 [ -n "$SDK_COMMIT" ] || die "could not read the SDK commit from scripts/setup.ps1."
+# The folder's path goes into CMake files, clang's config file and scripts as
+# text, where these characters have a meaning of their own.
+case "$ROOT" in
+  *[\;\"\$\`\\]*) die "the path of $ROOT has one of ; \" \$ \` \\ in it. Move the SaintsReborn folder to a path without them." ;;
+esac
 [ -d "$SDK_PATCHES" ] || die "the SDK patches ($SDK_PATCHES) are missing. Download Saints Reborn again."
 FREE_GB=$(df -g "$ROOT" | awk 'NR==2 {print $4}')
 note "Free disk space: ${FREE_GB} GB"
@@ -176,19 +189,20 @@ fi
 # (macOS file systems ignore case by default, so the Linux case overlay of the
 # Setup app is not needed.)
 mkdir -p "$TOOLS/bin"
-cat > "$TOOLS/win.cfg" <<EOF
+write_file "$TOOLS/win.cfg" <<EOF
 -Xmicrosoft-windows-sys-root "$WINSYSROOT"
 -fuse-ld=lld
 -Wno-unused-command-line-argument
 EOF
 for t in clang clang++; do
-  printf '#!/bin/sh\nexec "%s/%s" --config="%s/win.cfg" "$@"\n' "$LLVM_BIN" "$t" "$TOOLS" > "$TOOLS/bin/$t"
+  printf '#!/bin/sh\nexec %s --config=%s "$@"\n' "$(shell_quote "$LLVM_BIN/$t")" \
+    "$(shell_quote "$TOOLS/win.cfg")" | write_file "$TOOLS/bin/$t"
   chmod +x "$TOOLS/bin/$t"
 done
 for t in llvm-rc llvm-ar llvm-ranlib llvm-mt llvm-lib llvm-profdata; do ln -sf "$LLVM_BIN/$t" "$TOOLS/bin/$t"; done
 for t in lld lld-link ld.lld; do ln -sf "$LLD_BIN/$t" "$TOOLS/bin/$t"; done
 CROSS="$TOOLS/windows-x64.cmake"
-cat > "$CROSS" <<EOF
+write_file "$CROSS" <<EOF
 # Builds Windows x64 programs with clang + lld + the xwin headers/libraries.
 set(CMAKE_SYSTEM_NAME Windows)
 set(CMAKE_SYSTEM_PROCESSOR AMD64)
@@ -251,24 +265,37 @@ if [ ! -f "$MS_RUNTIME_MARK" ]; then
   rm -f "$BUILD/downloads/vc_redist.x64.exe"
 fi
 # Wine's Mac driver keeps Option for typing special characters unless told
-# otherwise, so the game never saw Alt and Option+Return did nothing.
+# otherwise, so the game never saw Alt and Option+Return did nothing. Set once.
+# Setup never stops Wine: a game or mod loader that is open keeps running.
 for v in LeftOptionIsAlt RightOptionIsAlt; do
-  run "$GPTK_BIN/wine64" reg add 'HKCU\Software\Wine\Mac Driver' /v "$v" /t REG_SZ /d Y /f
+  grep -q "\"$v\"=\"Y\"" "$PREFIX/user.reg" 2>/dev/null ||
+    run "$GPTK_BIN/wine64" reg add 'HKCU\Software\Wine\Mac Driver' /v "$v" /t REG_SZ /d Y /f
 done
-"$GPTK_BIN/wineserver" -k >/dev/null 2>&1 || true
 [ -f "$MS_RUNTIME_MARK" ] || die "the Visual C++ runtime was not installed into the Wine prefix."
 
 # ---------------------------------------------------------------------------
-# The patch series: every .patch of every topic folder, both in name order.
+# The patch series as setup.ps1 and the Setup app read it: every topic folder
+# (hidden ones too), every .patch file in it (any case), both in byte order.
+# One "topic<tab>file" line per patch, in the order they are applied.
+series_list() (
+  export LC_ALL=C
+  shopt -s nullglob dotglob nocaseglob
+  for topic in "$SDK_PATCHES"/*/; do
+    for p in "$topic"*.patch; do
+      [ -f "$p" ] && printf '%s\t%s\n' "$(basename "$topic")" "$p"
+    done
+  done
+  true
+)
+SERIES="$(series_list)"
 SERIES_KEY=""
 TOPICS=()
-for topic in "$SDK_PATCHES"/*/; do
-  topic="$(basename "$topic")"
-  TOPICS+=("$topic")
-  for p in "$SDK_PATCHES/$topic"/*.patch; do
-    [ -f "$p" ] && SERIES_KEY="$SERIES_KEY$topic/$(basename "$p") $(sha1_of "$p")"$'\n'
-  done
-done
+last=""
+while IFS=$'\t' read -r topic p; do
+  [ -n "$p" ] || continue
+  SERIES_KEY="$SERIES_KEY$topic/$(basename "$p") $(sha1_of "$p")"$'\n'
+  if [ "$topic" != "$last" ]; then TOPICS+=("$topic"); last="$topic"; fi
+done <<< "$SERIES"
 SDK_KEY="$SDK_COMMIT $(printf '%s' "$SERIES_KEY" | shasum -a 1 | cut -d' ' -f1) $TOOLCHAIN_KEY"
 [ "$PGO_ON" = "1" ] && [ -f "$GPU_PGO" ] && SDK_KEY="$SDK_KEY $(sha1_of "$GPU_PGO")"
 
@@ -328,7 +355,9 @@ if ! done_stamp sdk "$SDK_KEY"; then
   mkdir -p "$BUILD/git-no-hooks"
   for topic in ${TOPICS[@]+"${TOPICS[@]}"}; do
     patches=()
-    for p in "$SDK_PATCHES/$topic"/*.patch; do [ -f "$p" ] && patches+=("$p"); done
+    while IFS=$'\t' read -r t p; do
+      if [ "$t" = "$topic" ]; then patches+=("$p"); fi
+    done <<< "$SERIES"
     [ ${#patches[@]} -gt 0 ] || continue
     note "Applying the Saints Row SDK patches: $topic (${#patches[@]})"
     if ! env -u GIT_COMMITTER_DATE GIT_COMMITTER_NAME="Saints Reborn setup" \
@@ -363,9 +392,9 @@ fi
 # passes go to it as Z:/... (Wine's drive for /). It names the files it read
 # the same way in the dependency file; ninja needs the Mac's paths there.
 REXGLUE="$TOOLS/bin/rexglue"
-cat > "$REXGLUE" <<EOF
+write_file "$REXGLUE" <<EOF
 #!/bin/sh
-export WINEPREFIX="$PREFIX" WINEDEBUG=-all WINEDLLOVERRIDES="$WINE_OVERRIDES"
+export WINEPREFIX=$(shell_quote "$PREFIX") WINEDEBUG=-all WINEDLLOVERRIDES=$(shell_quote "$WINE_OVERRIDES")
 depfile=""
 prev=""
 for a in "\$@"; do
@@ -377,7 +406,7 @@ for a in "\$@"; do
     *) set -- "\$@" "\$a" ;;
   esac
 done
-"$GPTK_BIN/wine64" "$SDK_INSTALL/bin/rexglue.exe" "\$@" || exit \$?
+$(shell_quote "$GPTK_BIN/wine64") $(shell_quote "$SDK_INSTALL/bin/rexglue.exe") "\$@" || exit \$?
 if [ -n "\$depfile" ] && [ -f "\$depfile" ]; then
   sed -i '' -e 's#[Zz]:/#/#g' "\$depfile"
 fi
@@ -399,9 +428,8 @@ PGO_ARGS=()
 [ "$PGO_ON" = "1" ] && [ -f "$GAME_PGO" ] && PGO_ARGS=(-DSR_PGO=use -DSR_PGO_PROFILE="$GAME_PGO")
 export REXSDK="$SDK_INSTALL"
 # Older Saints Reborn named a v2 build saintsrow_compat.exe; newer ones name
-# it saintsrow.exe (SR_COMPAT_EXE off). Remove both first, so a program left
-# over from an earlier build can never be taken for this one.
-rm -f "$GAME_BUILD/saintsrow.exe" "$GAME_BUILD/saintsrow_compat.exe"
+# it saintsrow.exe (SR_COMPAT_EXE off). The old name is not used any more.
+rm -f "$GAME_BUILD/saintsrow_compat.exe"
 run cmake -S "$ROOT/project" -B "$GAME_BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release "${CMAKE_COMMON[@]}" \
   -Drexglue_DIR="$SDK_INSTALL/lib/cmake/rexglue" -DCMAKE_FIND_PACKAGE_NO_PACKAGE_REGISTRY=ON \
   -DSR_REXGLUE_TOOL="$REXGLUE" -DSR_CPU_LEVEL=v2 -DSR_COMPAT_EXE=OFF ${PGO_ARGS[@]+"${PGO_ARGS[@]}"}
@@ -465,16 +493,16 @@ if [ "$NO_ONLINE" = "1" ]; then
 elif ! command -v python3 >/dev/null; then
   note "python3 not found - online pack skipped."
 else
-  WANTED="$(python3 "$ROOT/scripts/mac/online_stamp.py" "$ROOT" "$SDK_COMMIT")"
   mkdir -p "$BUILD/downloads"
   ZIP="$BUILD/downloads/SaintsReborn-Online.zip"
   rm -f "$ZIP"
-  if curl -fsL --retry 3 -o "$ZIP" "$ONLINE_PACK_URL" &&
+  if WANTED="$(python3 "$ROOT/scripts/mac/online_stamp.py" "$ROOT" "$SDK_COMMIT" 2>>"$LOG")" && [ -n "$WANTED" ] &&
+     curl -fsL --retry 3 -o "$ZIP" "$ONLINE_PACK_URL" &&
      python3 "$ROOT/scripts/mac/online_install.py" "$ZIP" "$DIST" "$WANTED" >>"$LOG" 2>&1
   then
     note "On (online pack installed)."
   else
-    note "The online pack does not match this source (or could not be downloaded): online play stays off."
+    note "The online pack does not match this source (or could not be checked or downloaded): online play stays off."
     note "System Link on a LAN and co-op by IP still work."
   fi
   rm -f "$ZIP"

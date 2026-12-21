@@ -138,6 +138,9 @@ Options, set by creating a file next to `saintsrow.exe`:
 | `res_scale.txt` | Internal resolution scale: `1` (720p), `2` (default) or `3`. |
 | `start_windowed` | Start in a window instead of fullscreen. The file can be empty. |
 | `mouse_sensitivity.txt` | Mouse sensitivity, `1.0` by default. |
+| `aa.txt` | Anti-aliasing of the finished picture: `none` (the default on a PC), `fxaa` (the default on a Mac) or `fxaa_extreme`. |
+| `look.txt` | The picture's look, as mods set it with `set_look`: the 14 numbers described in `modding/include/wml.h`, or `off`. Off by default on a PC; on a Mac a little sharpening and contrast. |
+| `audio_gain.txt` | Sound volume as a factor from `0.05` to `2.0`; `1.0` is the game's own mix. |
 | `fps_cap.txt` | Frame rate cap. F10 writes it for you. |
 | `gpu_queue.txt` | How many GPU command buffers may be queued, `4` by default. `0` waits for every buffer (slower, for troubleshooting). |
 | `gpu_max_lag.txt` | How far the GPU thread may fall behind the game, in microseconds, `4000` by default. `0` means no limit. |
