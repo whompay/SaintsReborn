@@ -248,6 +248,43 @@ add_library(example_native_mod SHARED ../modding/examples/ExampleNative/example_
 target_include_directories(example_native_mod PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../modding/include)
 set_target_properties(example_native_mod PROPERTIES OUTPUT_NAME "ExampleNative" PREFIX "")
 
+# Native mods built with the game. They see the game's registers through
+# rex/ppc/context.h (PPCContext, the layout of WmlContext), so they are built
+# against this SDK and must be rebuilt with it. (rex::sdk defines NOMINMAX and
+# WIN32_LEAN_AND_MEAN, which the mods also define for their own builds.)
+add_library(whompays_trainer SHARED ../modding/mods/WhompaysTrainer/trainer.cpp)
+target_include_directories(whompays_trainer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../modding/include)
+target_link_libraries(whompays_trainer PRIVATE rex::sdk user32 gdi32)
+target_compile_options(whompays_trainer PRIVATE -msse4.1 -Wno-macro-redefined)
+set_target_properties(whompays_trainer PROPERTIES OUTPUT_NAME "WhompaysTrainer" PREFIX "")
+
+# Co-op (built in: dist/core/WhompaysCoop). Online co-op by join code needs the
+# Epic Online Services SDK (SR_EOS = folder with SDK\ and eos.ini, kept out of
+# the repository); without it co-op works by direct IP only.
+add_library(whompays_coop SHARED ../core/WhompaysCoop/coop.cpp)
+target_include_directories(whompays_coop PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../modding/include)
+target_compile_definitions(whompays_coop PRIVATE _CRT_SECURE_NO_WARNINGS)
+target_link_libraries(whompays_coop PRIVATE rex::sdk ws2_32 user32)
+target_compile_options(whompays_coop PRIVATE -msse4.1 -Wno-macro-redefined)
+set(SR_EOS "" CACHE PATH "Epic Online Services folder (SDK\\ + eos.ini), optional")
+if(SR_EOS AND EXISTS "${SR_EOS}/SDK/Include/eos_sdk.h")
+    target_compile_definitions(whompays_coop PRIVATE WHOMPAYS_EOS)
+    target_include_directories(whompays_coop PRIVATE ${SR_EOS}/SDK/Include)
+endif()
+set_target_properties(whompays_coop PROPERTIES OUTPUT_NAME "WhompaysCoop" PREFIX "")
+
+# Zombies (built in: multiplayer Mode "Zombies"). Built next to its mod.ini in
+# core/Zombies, so setup's copy of core\ into dist takes it along.
+add_library(zombies SHARED ../core/Zombies/zombies.cpp)
+target_include_directories(zombies PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../modding/include)
+target_compile_definitions(zombies PRIVATE _CRT_SECURE_NO_WARNINGS)
+target_link_libraries(zombies PRIVATE rex::sdk)
+target_compile_options(zombies PRIVATE -msse4.1 -Wno-macro-redefined)
+set_target_properties(zombies PROPERTIES OUTPUT_NAME "Zombies" PREFIX "")
+add_custom_command(TARGET zombies POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:zombies>
+            ${CMAKE_CURRENT_SOURCE_DIR}/../core/Zombies/Zombies.dll)
+
 # Keyboard/mouse button pictures: setup runs glyphgen on the player's own game
 # files to make dist/kbm_ui.bin (see tools/glyphgen/README.md).
 add_executable(glyphgen ../tools/glyphgen/glyphgen.cpp src/wml/packfile.cpp)
