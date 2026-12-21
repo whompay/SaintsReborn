@@ -79,7 +79,8 @@ starts the game.
 
 ## SDK changes
 
-`patches/rexglue-sdk.patch`:
+The patch series in `tools/sdk015/sdk-patches` (one folder per topic; some of the
+changes below were made upstream by SDK v0.15 and are no longer carried):
 
 - **Nested indirect buffers.** Indirect buffers were read through a ring buffer
   exactly as large as the data, so its write position wrapped to zero and every

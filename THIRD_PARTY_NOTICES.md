@@ -9,8 +9,8 @@ files, you are responsible for complying with them.
 
 ## ReXGlue SDK
 
-https://github.com/rexglue/rexglue-sdk — `patches/rexglue-sdk.patch` is a
-modification of this software and is distributed under the same license:
+https://github.com/rexglue/rexglue-sdk — the patches in `tools/sdk015/sdk-patches` are
+a modification of this software and is distributed under the same license:
 
 ```
 Copyright (c) 2026, Tom Clay <tomc@tctechstuff.com>

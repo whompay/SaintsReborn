@@ -18,10 +18,12 @@ fine.
 
 - Game-specific behaviour goes in `project/src/stubs.cpp` (function overrides)
   or `project/saintsrow_manifest.toml` (recompiler configuration).
-- Changes to the SDK go in `patches/rexglue-sdk.patch`. To update it, edit the
-  SDK checkout in `build/rexglue-sdk` and run
-  `git -C build/rexglue-sdk diff > patches/rexglue-sdk.patch`, then rebuild with
-  `del build\stamps\sdk` followed by `setup.bat`.
+- Changes to the SDK are a patch series in `tools/sdk015/sdk-patches`, one
+  folder per topic, applied with `git am` in folder order (see
+  `tools/sdk015/README.md`). To change one, commit in the SDK checkout in
+  `build/rexglue-sdk` (setup leaves it on the patched commit) and export the
+  topic again with `git format-patch`, then run `setup.bat`, which rebuilds the
+  SDK when the series changes.
 - After changing the manifest, run `setup.bat -Clean` so the code is
   regenerated.
 - Keep comments short and factual: what a hook does and why it is needed.

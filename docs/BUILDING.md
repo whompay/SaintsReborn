@@ -16,11 +16,10 @@ where it stopped.
 
 | Step | Output |
 |---|---|
-| 1. Find Visual Studio 2022 and load its x64 build environment | – |
+| 1. Find Visual Studio 2022 (C++ libraries, Windows SDK, CMake, Ninja) and load its x64 build environment; download LLVM/clang 22.1.8 once (checked by SHA-256) unless `-Llvm` or `SR_LLVM` names one | `build/toolchain` |
 | 2. Build `tools/xiso_extract` and extract your `.iso` | `dist/game` |
-| 3. Download the ReXGlue SDK at the pinned commit, apply `patches/rexglue-sdk.patch`, build and install it | `build/rexglue-sdk`, `build/sdk` |
-| 4. Recompile `dist/game/default.xex` with `config/saintsrow_manifest.toml` | `build/generated` |
-| 5. Compile the game and copy it with the SDK's DLLs | `build/game`, `dist/saintsrow.exe` |
+| 3. Download the ReXGlue SDK (v0.15.0), apply the patch series in `tools/sdk015/sdk-patches` with `git am`, build and install it | `build/rexglue-sdk`, `build/sdk` |
+| 4. Compile the game: the build first recompiles `dist/game/default.xex` with `project/saintsrow_manifest.toml`, then copies it with the SDK's module DLLs | `build/game`, `project/generated`, `dist/saintsrow.exe` |
 
 A log of the last run is written to `build/setup.log`.
 

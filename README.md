@@ -159,7 +159,7 @@ input. This repository adds the Saints Row-specific parts:
 | `tools/glyphgen` | Makes the keyboard button pictures from your game files during setup |
 | `project/src/wml`, `project/launcher` | Whompay's Mod Loader and its launcher |
 | `modding` | Mod API header, examples and documentation |
-| `patches/rexglue-sdk.patch` | Changes to the SDK that the game needs |
+| `tools/sdk015/sdk-patches` | Changes to the SDK that the game needs (a patch series per topic) |
 | `tools/xiso_extract` | Xbox disc image (XDVDFS) extractor |
 | `scripts/setup.ps1` | The build script behind `setup.bat` |
 
