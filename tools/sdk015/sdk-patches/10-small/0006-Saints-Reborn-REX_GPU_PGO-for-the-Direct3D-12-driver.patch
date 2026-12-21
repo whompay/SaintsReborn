@@ -1,6 +1,6 @@
-From 70f32e229ccea55a1b3d2c38505f10575070c487 Mon Sep 17 00:00:00 2001
+From 447cde98a8a385a01ae4d70a77a1b475a3bf2e1a Mon Sep 17 00:00:00 2001
 From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
-Date: Sun, 20 Dec 2026 16:52:26 -0700
+Date: Sun, 20 Dec 2026 20:28:25 -0700
 Subject: [PATCH 6/6] Saints Reborn: REX_GPU_PGO for the Direct3D 12 driver
 
 Port of the v0.10 patch's REX_GPU_PGO option (src/graphics/CMakeLists.txt,
@@ -10,8 +10,8 @@ REX_GPU_PGO = gen | use, REX_GPU_PGO_PROFILE = merged .profdata for use.
 
 v0.10 had one GPU plugin; on v0.15 the D3D12 driver's code is in
 rexgpu-xenos-base (static) and rexgpu-xenos-d3d12, so both get the flags,
-and every driver that links the instrumented base links the profile
-runtime. The instrumented driver writes pgo_rexgpu.profraw every 30 s and
+and whatever links the instrumented base (the three drivers, unit_tests)
+links the profile runtime through an INTERFACE link option. The instrumented driver writes pgo_rexgpu.profraw every 30 s and
 at shutdown, from its own thread (v0.10 did it on the GPU thread).
 
 The gen build writes its libraries to out/<platform>-pgo-gen: v0.15 sends
@@ -24,9 +24,9 @@ Not ported: WINDOWS_EXPORT_ALL_SYMBOLS (a profiling aid) and the two
 v0.15 has no cvars, settings go through the registry.
 ---
  CMakeLists.txt                                |  6 +++
- src/gpu/xenos/CMakeLists.txt                  | 24 +++++++++
+ src/gpu/xenos/CMakeLists.txt                  | 22 ++++++++
  .../d3d12/d3d12_xenos_graphics_driver.cpp     | 51 +++++++++++++++++++
- 3 files changed, 81 insertions(+)
+ 3 files changed, 79 insertions(+)
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
 index 7cb5de8f..e3d28314 100644
@@ -46,10 +46,10 @@ index 7cb5de8f..e3d28314 100644
  set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${REX_OUTPUT_DIR}")
  set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${REX_OUTPUT_DIR}")
 diff --git a/src/gpu/xenos/CMakeLists.txt b/src/gpu/xenos/CMakeLists.txt
-index 958fff92..973072ec 100644
+index 958fff92..7e294564 100644
 --- a/src/gpu/xenos/CMakeLists.txt
 +++ b/src/gpu/xenos/CMakeLists.txt
-@@ -221,3 +221,27 @@ if (REXGLUE_GPU_D3D12)
+@@ -221,3 +221,25 @@ if (REXGLUE_GPU_D3D12)
      )
    endif ()
  endif ()
@@ -57,16 +57,14 @@ index 958fff92..973072ec 100644
 +# Saints Reborn (v0.10 patch, src/graphics/CMakeLists.txt): profile-guided
 +# optimisation of the Direct3D 12 driver (REX_GPU_PGO = gen | use,
 +# REX_GPU_PGO_PROFILE = merged .profdata for "use"). The driver's code is in
-+# rexgpu-xenos-base and rexgpu-xenos-d3d12. Every driver that links the
-+# instrumented base links the profile runtime too.
++# rexgpu-xenos-base and rexgpu-xenos-d3d12. Whatever links the instrumented
++# base (the three drivers, unit_tests) links the profile runtime too.
 +if (REXGLUE_GPU_D3D12 AND REX_GPU_PGO STREQUAL "gen")
 +  foreach (target rexgpu-xenos-base rexgpu-xenos-d3d12)
 +    target_compile_options(${target} PRIVATE -fprofile-instr-generate)
 +    target_compile_definitions(${target} PRIVATE REX_GPU_PGO_GEN)
 +  endforeach ()
-+  foreach (target rexgpu-xenos-null rexgpu-xenos-vulkan rexgpu-xenos-d3d12)
-+    target_link_options(${target} PRIVATE -fprofile-instr-generate)
-+  endforeach ()
++  target_link_options(rexgpu-xenos-base INTERFACE -fprofile-instr-generate)
 +elseif (REXGLUE_GPU_D3D12 AND REX_GPU_PGO STREQUAL "use")
 +  foreach (target rexgpu-xenos-base rexgpu-xenos-d3d12)
 +    target_compile_options(
