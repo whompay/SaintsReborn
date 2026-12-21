@@ -742,7 +742,6 @@ protected:
                                             PAGE_NOACCESS) != nullptr;
         }
 #endif
-        sr::LoadFpsCap();
         return rex::Ok();
     }
 
@@ -753,6 +752,10 @@ protected:
         const std::filesystem::path game_dir = rex::string::to_path(game_root);
         REXLOG_INFO("Saints Row starting");
         REXLOG_INFO("  Game directory: {}", game_root);
+        // The frame rate cap (fps_cap.txt in app.root): read here, not in
+        // OnConfigure, where an app.root from the command line or the config
+        // file is not known yet.
+        sr::LoadFpsCap();
         // An updated v0.10 install: its saves, profile and achievements are in
         // the game folder; v0.15 reads them from app.user_root.
         sr::MigrateV010UserData(game_dir, REX_PATHS().user_root.Get());

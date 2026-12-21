@@ -17,6 +17,7 @@
 #include "sr_settings.h"
 
 #include <filesystem>
+#include <fstream>
 #include <iterator>
 
 #ifdef _WIN32
@@ -403,18 +404,22 @@ void ApplyFpsCap(int cap) {
   // the game never waits for one; the frame limiter is off.
   SetSetting("gpu.vblank_rate", std::to_string(cap == 0 ? 1000 : cap > 60 ? cap : 0));
 }
+
+void WriteFpsCapFile(int cap) {
+  std::ofstream(FpsCapFile()) << cap << "\n";
+}
 }  // namespace
 
 void LoadFpsCap() {
   int cap = 60;
-  if (FILE* f = std::fopen(FpsCapFile().string().c_str(), "r")) {
+  if (std::ifstream f(FpsCapFile()); f) {
     int v = 0;
-    if (std::fscanf(f, "%d", &v) == 1) {
+    if (f >> v) {
       for (int c : kFpsCaps) if (c == v) cap = v;
     }
-    std::fclose(f);
   }
   ApplyFpsCap(cap);
+  REXLOG_INFO("Frame rate cap: {}", cap ? std::to_string(cap) : std::string("off"));
 }
 
 void SetFpsCap(int cap) {
@@ -422,10 +427,7 @@ void SetFpsCap(int cap) {
   for (int c : kFpsCaps) known |= c == cap;
   if (!known) return;
   ApplyFpsCap(cap);
-  if (FILE* f = std::fopen(FpsCapFile().string().c_str(), "w")) {
-    std::fprintf(f, "%d\n", cap);
-    std::fclose(f);
-  }
+  WriteFpsCapFile(cap);
   REXLOG_INFO("FPS cap: {}", cap ? std::to_string(cap) : std::string("off"));
 }
 
@@ -436,10 +438,7 @@ int CycleFpsCap() {
     if (kFpsCaps[i] == cur) { next = kFpsCaps[(i + 1) % std::size(kFpsCaps)]; break; }
   }
   ApplyFpsCap(next);
-  if (FILE* f = std::fopen(FpsCapFile().string().c_str(), "w")) {
-    std::fprintf(f, "%d\n", next);
-    std::fclose(f);
-  }
+  WriteFpsCapFile(next);
   REXLOG_INFO("FPS cap: {}", next ? std::to_string(next) : std::string("off"));
   return next;
 }
