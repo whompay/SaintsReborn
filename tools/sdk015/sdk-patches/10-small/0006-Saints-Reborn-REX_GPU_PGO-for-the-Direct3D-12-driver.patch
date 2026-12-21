@@ -1,4 +1,4 @@
-From cc0186cb4b3d7f8867508a325e8f6df724e0876e Mon Sep 17 00:00:00 2001
+From 70f32e229ccea55a1b3d2c38505f10575070c487 Mon Sep 17 00:00:00 2001
 From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 16:52:26 -0700
 Subject: [PATCH 6/6] Saints Reborn: REX_GPU_PGO for the Direct3D 12 driver
@@ -14,14 +14,37 @@ and every driver that links the instrumented base links the profile
 runtime. The instrumented driver writes pgo_rexgpu.profraw every 30 s and
 at shutdown, from its own thread (v0.10 did it on the GPU thread).
 
+The gen build writes its libraries to out/<platform>-pgo-gen: v0.15 sends
+every build folder's output to out/<platform>/<Config>, so an instrumented
+build in a second build folder overwrote the normal rexgpu-xenos-*.dll
+(seen while testing). v0.10's REX_OUT_DIR did this job.
+
 Not ported: WINDOWS_EXPORT_ALL_SYMBOLS (a profiling aid) and the two
 /EXPORT: lines for the cvars saintsrow.exe imported from the plugin;
 v0.15 has no cvars, settings go through the registry.
 ---
+ CMakeLists.txt                                |  6 +++
  src/gpu/xenos/CMakeLists.txt                  | 24 +++++++++
  .../d3d12/d3d12_xenos_graphics_driver.cpp     | 51 +++++++++++++++++++
- 2 files changed, 75 insertions(+)
+ 3 files changed, 81 insertions(+)
 
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 7cb5de8f..e3d28314 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -276,6 +276,12 @@ set(REX_OUTPUT_DIR "${REXGLUE_ROOT}/out/${REX_PLATFORM}")
+ if (REXGLUE_ENABLE_TSAN)
+   string(APPEND REX_OUTPUT_DIR "-tsan")
+ endif ()
++# Saints Reborn (v0.10 patch, REX_OUT_DIR): an instrumented GPU driver build
++# (REX_GPU_PGO=gen, src/gpu/xenos/CMakeLists.txt) gets its own output folder,
++# so it never overwrites the libraries of the normal build.
++if (REX_GPU_PGO STREQUAL "gen")
++  string(APPEND REX_OUTPUT_DIR "-pgo-gen")
++endif ()
+ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${REX_OUTPUT_DIR}")
+ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${REX_OUTPUT_DIR}")
+ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${REX_OUTPUT_DIR}")
 diff --git a/src/gpu/xenos/CMakeLists.txt b/src/gpu/xenos/CMakeLists.txt
 index 958fff92..973072ec 100644
 --- a/src/gpu/xenos/CMakeLists.txt
