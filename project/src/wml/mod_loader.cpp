@@ -449,10 +449,11 @@ int InstallHook(uint32_t guest_address, HostFunction hook, HostFunction* origina
   auto head_it = g_hook_heads.find(guest_address);
   void* head = head_it != g_hook_heads.end() ? head_it->second : reinterpret_cast<void*>(target);
   void* trampoline = nullptr;
-  if (MH_CreateHook(head, reinterpret_cast<void*>(hook), &trampoline) != MH_OK ||
-      (g_hook_batch ? MH_QueueEnableHook(head) : MH_EnableHook(head)) != MH_OK) {
-    char text[96];
-    std::snprintf(text, sizeof(text), "Hook failed at %08X", guest_address);
+  MH_STATUS status = MH_CreateHook(head, reinterpret_cast<void*>(hook), &trampoline);
+  if (status == MH_OK) status = g_hook_batch ? MH_QueueEnableHook(head) : MH_EnableHook(head);
+  if (status != MH_OK) {
+    char text[128];
+    std::snprintf(text, sizeof(text), "Hook failed at %08X (%s)", guest_address, MH_StatusToString(status));
     Log("WML", text);
     return -4;
   }

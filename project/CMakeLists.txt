@@ -57,15 +57,40 @@ target_compile_definitions(wml_zlib PRIVATE _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC
 
 file(GLOB WML_LUA_SOURCES ${lua_SOURCE_DIR}/*.c)
 list(FILTER WML_LUA_SOURCES EXCLUDE REGEX "/(lua|luac|onelua|ltests)\\.c$")
-add_library(wml_lua STATIC ${WML_LUA_SOURCES})
+add_library(wml_lua STATIC ${WML_LUA_SOURCES} src/wml/lua_utf8_files.c)
 target_include_directories(wml_lua PUBLIC ${lua_SOURCE_DIR})
 target_compile_definitions(wml_lua PRIVATE _CRT_SECURE_NO_WARNINGS)
+# Lua opens files by UTF-8 name (mods in a folder with non-ASCII characters).
+target_compile_options(wml_lua PRIVATE "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/src/wml/lua_utf8_files.h")
+
+# MinHook decodes one instruction past the bytes it moves into a hook's
+# trampoline and gives up when its decoder (HDE64) does not know it. The
+# recompiled code has VEX (AVX) and MOVBE instructions right after the first
+# bytes of many functions, so WML could not hook them
+# (MH_ERROR_UNSUPPORTED_FUNCTION, e.g. 82138AE8, 8248DBB8). The copy of
+# trampoline.c built here only gives up on an instruction it has to move.
+file(READ ${minhook_SOURCE_DIR}/src/trampoline.c WML_MH_TRAMPOLINE)
+string(REPLACE "if (hs.flags & F_ERROR)" "if ((hs.flags & F_ERROR) && oldPos < sizeof(JMP_REL))"
+    WML_MH_TRAMPOLINE_FIXED "${WML_MH_TRAMPOLINE}")
+if(WML_MH_TRAMPOLINE_FIXED STREQUAL WML_MH_TRAMPOLINE)
+    message(FATAL_ERROR "MinHook's trampoline.c changed: check the decoder fix above")
+endif()
+set(WML_MH_TRAMPOLINE_C ${CMAKE_CURRENT_BINARY_DIR}/minhook/trampoline.c)
+set(WML_MH_TRAMPOLINE_OLD "")
+if(EXISTS ${WML_MH_TRAMPOLINE_C})
+    file(READ ${WML_MH_TRAMPOLINE_C} WML_MH_TRAMPOLINE_OLD)
+endif()
+if(NOT WML_MH_TRAMPOLINE_OLD STREQUAL WML_MH_TRAMPOLINE_FIXED)
+    file(WRITE ${WML_MH_TRAMPOLINE_C} "${WML_MH_TRAMPOLINE_FIXED}")
+endif()
 
 add_library(wml_minhook STATIC
     ${minhook_SOURCE_DIR}/src/buffer.c
     ${minhook_SOURCE_DIR}/src/hook.c
-    ${minhook_SOURCE_DIR}/src/trampoline.c
+    ${WML_MH_TRAMPOLINE_C}
     ${minhook_SOURCE_DIR}/src/hde/hde64.c)
+# The copied trampoline.c finds MinHook's own headers here.
+target_include_directories(wml_minhook PRIVATE ${minhook_SOURCE_DIR}/src)
 target_include_directories(wml_minhook PUBLIC ${minhook_SOURCE_DIR}/include)
 
 # ---------------------------------------------------------------------------
