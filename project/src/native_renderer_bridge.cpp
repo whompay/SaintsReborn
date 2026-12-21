@@ -142,8 +142,15 @@ constexpr uint32_t kDevSurface = 10240, kDevColorMask = 10332, kDevDepthControl 
 constexpr uint32_t kDevVertexDecl = 11552, kDevIndexBuffer = 12180, kDevPixelShader = 12432,
                    kDevVertexShader = 12436;
 
+// Host pointer of a guest address. Where the SDK applies the 0xE0000000 view's 0x1000 offset in code
+// (REX_PHYSICAL_OFFSET_IN_CODE, hosts with pages larger than 4 KB) it is added here; otherwise the host
+// mapping already applies it (rexglue v0.15 on Windows), as in saintsrow_config.h's SrHostOffset().
 inline const uint8_t* GuestPtr(const uint8_t* base, uint32_t a) {
+#if defined(REX_PHYSICAL_OFFSET_IN_CODE) && REX_PHYSICAL_OFFSET_IN_CODE
   return base + a + (a >= 0xE0000000u ? 0x1000u : 0u);
+#else
+  return base + a;
+#endif
 }
 inline uint32_t G32(const uint8_t* base, uint32_t a) {
   uint32_t v;
