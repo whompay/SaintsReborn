@@ -35,6 +35,8 @@
 #include <rex/path_settings.h>
 #include <rex/platform/file.h>
 #include <rex/platform/process.h>
+#include <rex/setting.h>
+#include <rex/settings_registry.h>
 #include <rex/string/text.h>
 #include <rex/ui/ui_event.h>
 #include <rex/ui/ui_system.h>
@@ -43,6 +45,7 @@
 #include <atomic>
 #include <cctype>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -606,20 +609,26 @@ protected:
         // body data need the console's whole memory, as on the v0.10 SDK,
         // which had no cap.
         sr::SetSetting("runtime.title_memory_mb", "0");
-        // The second 512 MB physical block (runtime.physical_ext): 0 off, 1
-        // only an allocation that asks for it gets it (the co-op mod's
-        // clothing and bodies), 2 also what does not fit below, 3 everything
-        // first (a test). physical_ext.txt next to the exe sets it. Off by
-        // default until the whole game has been tested with it on v0.15.
-        {
-            int physical_ext = 0;
-            if (FILE* pf = std::fopen("physical_ext.txt", "rb")) {
-                int v = 0;
-                if (std::fscanf(pf, "%d", &v) == 1 && v >= 0 && v <= 3) physical_ext = v;
-                std::fclose(pf);
+        // The second 512 MB physical block (runtime.physical_ext): 0 off (the
+        // console's layout), 1 only an allocation that asks for it gets it
+        // (the co-op mod's clothing and bodies), 2 also what does not fit
+        // below, 3 everything first (a test). 1 by default; physical_ext.txt
+        // in app.root (next to the exe in an install) sets another, 0 turns
+        // it off. A graphics driver that cannot read the block (Vulkan, and
+        // Direct3D 12 on GPUs other than AMD's) turns it off for the run.
+        // The memory is set up before OnInit with the value settled here, but
+        // an app.root from the command line or the config file applies after
+        // OnConfigure: the file is read again whenever app.root changes.
+        // --runtime.physical_ext wins over the file.
+        physical_ext_watch_ = root.Bind([this, exe_dir](const std::filesystem::path& dir) {
+            physical_ext_file_ = (dir.empty() ? exe_dir : dir) / "physical_ext.txt";
+            physical_ext_read_ = -1;
+            if (std::ifstream f(physical_ext_file_); f) {
+                int v = -1;
+                physical_ext_read_ = (f >> v) && v >= 0 && v <= 3 ? v : -2;
             }
-            sr::SetSetting("runtime.physical_ext", std::to_string(physical_ext));
-        }
+            sr::SetSetting("runtime.physical_ext", std::to_string(physical_ext_read_ >= 0 ? physical_ext_read_ : 1));
+        });
         // Every content license bit granted (XamContentGetLicenseMask).
         sr::SetSetting("kernel.license_mask", "4294967295");
         // Map packs (online map downloads) next to the exe, as before.
@@ -836,6 +845,9 @@ protected:
         // OnConfigure, where an app.root from the command line or the config
         // file is not known yet.
         sr::LoadFpsCap();
+        // The memory is set up: runtime.physical_ext no longer changes.
+        physical_ext_watch_.Reset();
+        LogPhysicalExt();
         // An updated v0.10 install: its saves, profile and achievements are in
         // the game folder; v0.15 reads them from app.user_root.
         sr::MigrateV010UserData(game_dir, REX_PATHS().user_root.Get());
@@ -1162,7 +1174,26 @@ protected:
     }
 
 private:
+    // The mode the memory was set up with, and where it came from.
+    void LogPhysicalExt() const {
+        const std::string mode = sr::GetSetting("runtime.physical_ext");
+        const std::string file = rex::string::PathToUTF8(physical_ext_file_);
+        std::string from;
+        auto setting = REX_SETTINGS().Find("runtime.physical_ext");
+        const rex::SettingLayer layer = setting ? (*setting)->GetLayer() : rex::SettingLayer::kTitle;
+        if (layer == rex::SettingLayer::kCommandLine) from = "the command line";
+        else if (layer == rex::SettingLayer::kFile) from = "the config file";
+        else if (layer == rex::SettingLayer::kEnvironment) from = "the environment";
+        else if (physical_ext_read_ >= 0) from = file;
+        else if (physical_ext_read_ == -2) from = "the default; " + file + " does not hold 0-3";
+        else from = "the default, no " + file;
+        REXLOG_INFO("Second physical block (runtime.physical_ext): mode {}, from {}", mode, from);
+    }
+
     rex::ScopeGuard ui_listener_;
+    rex::ScopeGuard physical_ext_watch_;
+    std::filesystem::path physical_ext_file_;
+    int physical_ext_read_ = -1;  // the file's mode, -1 no file, -2 not 0-3
     sr::FpsOverlay fps_overlay_;
     std::atomic<bool> fps_shown_{false};
     // Startup values logged once the log file is open (OnInit).

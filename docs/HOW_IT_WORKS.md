@@ -83,8 +83,7 @@ starts the game.
 
 The game runs on ReXGlue SDK v0.15.0 with a patch series in
 `tools/sdk015/sdk-patches`, one folder per topic, applied in folder order.
-The GPU and renderer fixes (`20-gpu`) and the 1 GB memory option (`50-bigmem`)
-join the list as they are merged.
+The GPU and renderer fixes (`20-gpu`) join the list as they are merged.
 
 - **`00-core`: calls to unknown functions** return 0 and are logged instead of
   terminating the program.
@@ -103,6 +102,16 @@ join the list as they are merged.
   Xbox Live and System Link over Epic Online Services) see and redirect the
   game's sockets.
 - **`40-perf`: guest memory commits** skip pages that are already committed.
+- **`50-bigmem`: a second 512 MB physical memory block** (`runtime.physical_ext`)
+  in the guest's 0xC0000000 range. Mode 1, the default, gives it only to the
+  allocations that ask for it: the co-op mod's clothing and bodies for other
+  players. `physical_ext.txt` next to the exe sets the mode (`0` is the
+  console's 512 MB only); `--runtime.physical_ext` overrides it. The Direct3D 12
+  driver reads the block on AMD GPUs; Vulkan, and Direct3D 12 on other GPUs,
+  turn it off for the run. The game's address conversions that know the block
+  come from `[entrypoint.physical_ext]` in `saintsrow_manifest.toml` and
+  `project/src/physical_ext.h`. Its first patch makes `MmQueryStatistics`
+  count the whole 512 MB when the title has no memory budget, as v0.10 did.
 
 The game's own overrides of SDK functions (kernel exports, XAM, the online
 layer) are project code: `REX_EXPORT` in `project/src/exports.cpp` and
