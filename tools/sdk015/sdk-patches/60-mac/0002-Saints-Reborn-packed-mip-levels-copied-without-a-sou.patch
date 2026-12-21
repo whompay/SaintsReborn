@@ -1,4 +1,4 @@
-From da90caf10c6a9f1fe03967b35d480ec17f66e34f Mon Sep 17 00:00:00 2001
+From a395fba73c51a8852835fa260a6a34788a871c59 Mon Sep 17 00:00:00 2001
 From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 00:50:29 -0700
 Subject: [PATCH 2/3] Saints Reborn: packed mip levels copied without a source
@@ -15,25 +15,26 @@ its size becomes the level's, the same data without a source box.
 3D textures keep the source box.
 
 Only taken under Wine on macOS; Windows, Proton and Wine on Linux keep
-the usual copy. A file named packed_mip_fix_off next to the exe turns
-it off.
+the usual copy. A file named packed_mip_fix_off in the working folder
+(dist, where Saints Reborn starts the game) turns it off.
 ---
- src/gpu/xenos/d3d12/texture_cache.cpp | 34 +++++++++++++++++++++++++++
- 1 file changed, 34 insertions(+)
+ src/gpu/xenos/d3d12/texture_cache.cpp | 35 +++++++++++++++++++++++++++
+ 1 file changed, 35 insertions(+)
 
 diff --git a/src/gpu/xenos/d3d12/texture_cache.cpp b/src/gpu/xenos/d3d12/texture_cache.cpp
-index 458f4f89..677ee4d5 100644
+index e7194c9a..9eef78fc 100644
 --- a/src/gpu/xenos/d3d12/texture_cache.cpp
 +++ b/src/gpu/xenos/d3d12/texture_cache.cpp
-@@ -1884,6 +1884,40 @@ bool D3D12TextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
+@@ -1884,6 +1884,41 @@ bool D3D12TextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
                                              host_block_height);
        source_box.back = source_box.front + std::max(depth >> level, static_cast<u32>(1));
        source_box_ptr = &source_box;
 +      // macOS (Wine with D3DMetal): copying a sub-box out of a block-compressed buffer footprint
 +      // returns partly empty data there, so the smallest levels (which share one packed tile) had
 +      // black blocks: stripes on distant roads, blocks on distant walls. Address the level's blocks
-+      // in the buffer directly instead - the same data, without a source box. File
-+      // "packed_mip_fix_off" next to the exe = the usual copy.
++      // in the buffer directly instead - the same data, without a source box. A file named
++      // "packed_mip_fix_off" in the working folder (dist, where Saints Reborn starts the game) =
++      // the usual copy.
 +      static const bool packed_mip_fix = [] {
 +        if (GetFileAttributesW(L"packed_mip_fix_off") != INVALID_FILE_ATTRIBUTES) {
 +          return false;

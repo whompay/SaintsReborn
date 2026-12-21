@@ -1,4 +1,4 @@
-From 959674fcef8d2e20422d4a8368b3916d2bfa9303 Mon Sep 17 00:00:00 2001
+From 766b5ab41f5b40771e2d458f75728548d33a4302 Mon Sep 17 00:00:00 2001
 From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 00:54:29 -0700
 Subject: [PATCH 3/3] Saints Reborn: Modern Look as pixel shaders when no
@@ -17,22 +17,25 @@ render target use. Viewport and scissor go through the cached state and
 the render target cache is told its targets are no longer bound, so the
 game's next draw sets its own again.
 
-The render target views are written once per set of textures, in two
-groups of three: the replay thread reads a view when it records the
-frame, so a resize never rewrites a view a queued frame still uses.
+The render target views are written once per set of textures, into a
+descriptor heap of their own. The replay thread reads a view when it
+records a frame, so when the textures are replaced the old heap stays
+until the GPU has finished the last submission that used it: no
+resize, however many come in a row, rewrites or frees a view that a
+queued frame still uses.
 
 Windows, Proton and Wine on Linux build the compute shaders and keep
 the compute path unchanged.
 ---
- src/gpu/xenos/d3d12/command_processor.h       |  14 +-
- .../d3d12/command_processor_mod_effects.cpp   | 281 ++++++++++++++++--
- 2 files changed, 263 insertions(+), 32 deletions(-)
+ src/gpu/xenos/d3d12/command_processor.h       |  19 +-
+ .../d3d12/command_processor_mod_effects.cpp   | 295 ++++++++++++++++--
+ 2 files changed, 280 insertions(+), 34 deletions(-)
 
 diff --git a/src/gpu/xenos/d3d12/command_processor.h b/src/gpu/xenos/d3d12/command_processor.h
-index 7af5b406..55516bfd 100644
+index 279f6c23..21155562 100644
 --- a/src/gpu/xenos/d3d12/command_processor.h
 +++ b/src/gpu/xenos/d3d12/command_processor.h
-@@ -920,11 +920,23 @@ class D3D12CommandProcessor : public CommandProcessor {
+@@ -927,11 +927,28 @@ class D3D12CommandProcessor : public CommandProcessor {
    Microsoft::WRL::ComPtr<ID3D12PipelineState> look_bright_pipeline_;
    Microsoft::WRL::ComPtr<ID3D12PipelineState> look_blur_pipeline_;
    Microsoft::WRL::ComPtr<ID3D12PipelineState> look_final_pipeline_;
@@ -52,13 +55,18 @@ index 7af5b406..55516bfd 100644
 +   */
 +  bool look_graphics_ = false;
 +  Microsoft::WRL::ComPtr<ID3D12Resource> look_out_;
++  /** Render target views of the pixel shader path: bloom A, bloom B, look_out_. */
 +  Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> look_rtv_heap_;
-+  u32 look_rtv_group_ = 0;
++  /**
++   * Views of textures that were replaced, with the last submission that used them. The replay
++   * thread reads a view when it records a frame, so they stay until the GPU has finished it.
++   */
++  std::deque<std::pair<u64, Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>>> look_rtv_heaps_retired_;
  
    /**
     * Photo mode: the finished frame (after the look, before any overlay) copied into a readback
 diff --git a/src/gpu/xenos/d3d12/command_processor_mod_effects.cpp b/src/gpu/xenos/d3d12/command_processor_mod_effects.cpp
-index 3b46f79e..c886596c 100644
+index 3b46f79e..8887d5b4 100644
 --- a/src/gpu/xenos/d3d12/command_processor_mod_effects.cpp
 +++ b/src/gpu/xenos/d3d12/command_processor_mod_effects.cpp
 @@ -297,6 +297,108 @@ float3 Shoulder(float3 x) {
@@ -170,17 +178,18 @@ index 3b46f79e..c886596c 100644
  constexpr char kBeamShader[] = R"(
  cbuffer BeamConstants : register(b0) {
    float4 proj;           // x scale (signed), y scale, x shift, y shift (per unit depth)
-@@ -467,6 +569,9 @@ void D3D12CommandProcessor::ShutdownModEffects() {
+@@ -467,6 +569,10 @@ void D3D12CommandProcessor::ShutdownModEffects() {
    look_blur_pipeline_.Reset();
    look_bright_pipeline_.Reset();
    look_root_signature_.Reset();
 +  look_graphics_ = false;
 +  look_out_.Reset();
 +  look_rtv_heap_.Reset();
++  look_rtv_heaps_retired_.clear();
  
    capture_readback_.Reset();
    capture_pending_ = false;
-@@ -587,11 +692,59 @@ bool D3D12CommandProcessor::LookInitialize() {
+@@ -587,11 +693,52 @@ bool D3D12CommandProcessor::LookInitialize() {
                                                look_root_signature_.Get()));
      return out != nullptr;
    };
@@ -231,23 +240,33 @@ index 3b46f79e..c886596c 100644
      return false;
    }
 -  REXGPU_INFO("Modern look: initialized");
-+  D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {};
-+  heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-+  heap_desc.NumDescriptors = 6;  // two groups of three, see LookApply
-+  if (FAILED(device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&look_rtv_heap_)))) {
-+    REXGPU_ERROR("Modern look: failed to create the render target descriptors");
-+    return false;
-+  }
 +  look_graphics_ = true;
 +  REXGPU_INFO("Modern look: initialized (pixel shaders)");
    return true;
  }
  
-@@ -635,8 +788,16 @@ void D3D12CommandProcessor::LookApply(ID3D12Resource* guest_output, u32 width, u
+@@ -618,6 +765,12 @@ void D3D12CommandProcessor::LookApply(ID3D12Resource* guest_output, u32 width, u
+   ID3D12Device* device = provider.GetDevice();
+   const u32 bw = std::max(1u, width / 4), bh = std::max(1u, height / 4);
+ 
++  // Render target views of replaced textures whose frames the GPU has finished.
++  while (!look_rtv_heaps_retired_.empty() &&
++         look_rtv_heaps_retired_.front().first <= submission_completed_) {
++    look_rtv_heaps_retired_.pop_front();
++  }
++
+   // Work textures: a copy of the frame and two quarter size bloom buffers.
+   auto retire = [&](Microsoft::WRL::ComPtr<ID3D12Resource>& resource) {
+     if (!resource) {
+@@ -635,8 +788,20 @@ void D3D12CommandProcessor::LookApply(ID3D12Resource* guest_output, u32 width, u
        retire(look_copy_);
        retire(look_bloom_a_);
        retire(look_bloom_b_);
 +      retire(look_out_);
++      if (look_rtv_heap_ && submission_completed_ < look_textures_submission_) {
++        look_rtv_heaps_retired_.emplace_back(look_textures_submission_, std::move(look_rtv_heap_));
++      }
++      look_rtv_heap_.Reset();
      }
    }
 +  // Pixel shader path: the passes read in pixel shaders and write render targets.
@@ -260,7 +279,7 @@ index 3b46f79e..c886596c 100644
    auto create = [&](Microsoft::WRL::ComPtr<ID3D12Resource>& resource, u32 texture_width,
                      u32 texture_height, DXGI_FORMAT format, bool uav) {
      D3D12_RESOURCE_DESC texture_desc = {};
-@@ -648,25 +809,50 @@ void D3D12CommandProcessor::LookApply(ID3D12Resource* guest_output, u32 width, u
+@@ -648,26 +813,57 @@ void D3D12CommandProcessor::LookApply(ID3D12Resource* guest_output, u32 width, u
      texture_desc.Format = format;
      texture_desc.SampleDesc.Count = 1;
      texture_desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
@@ -277,45 +296,54 @@ index 3b46f79e..c886596c 100644
    const DXGI_FORMAT out_format = D3D12Presenter::kGuestOutputFormat;
    const DXGI_FORMAT bloom_format = DXGI_FORMAT_R16G16B16A16_FLOAT;
    if (!look_copy_) {
-     if (!create(look_copy_, width, height, out_format, false) ||
-         !create(look_bloom_a_, bw, bh, bloom_format, true) ||
+-    if (!create(look_copy_, width, height, out_format, false) ||
+-        !create(look_bloom_a_, bw, bh, bloom_format, true) ||
 -        !create(look_bloom_b_, bw, bh, bloom_format, true)) {
-+        !create(look_bloom_b_, bw, bh, bloom_format, true) ||
-+        (look_graphics_ && !create(look_out_, width, height, out_format, true))) {
++    bool created = create(look_copy_, width, height, out_format, false) &&
++                   create(look_bloom_a_, bw, bh, bloom_format, true) &&
++                   create(look_bloom_b_, bw, bh, bloom_format, true);
++    if (created && look_graphics_) {
++      // The render target views, written once into a heap of their own for each set of
++      // textures: the views of replaced textures stay in look_rtv_heaps_retired_.
++      D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {};
++      heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
++      heap_desc.NumDescriptors = 3;
++      created = create(look_out_, width, height, out_format, true) &&
++                SUCCEEDED(device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&look_rtv_heap_)));
++      if (created) {
++        const UINT rtv_size =
++            device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
++        ID3D12Resource* targets[3] = {look_bloom_a_.Get(), look_bloom_b_.Get(), look_out_.Get()};
++        for (u32 i = 0; i < 3; ++i) {
++          D3D12_CPU_DESCRIPTOR_HANDLE view = look_rtv_heap_->GetCPUDescriptorHandleForHeapStart();
++          view.ptr += SIZE_T(rtv_size) * i;
++          device->CreateRenderTargetView(targets[i], nullptr, view);
++        }
++      }
++    }
++    if (!created) {
        REXGPU_ERROR("Modern look: could not create its textures; switched off");
        look_copy_.Reset();
        look_bloom_a_.Reset();
        look_bloom_b_.Reset();
 +      look_out_.Reset();
++      look_rtv_heap_.Reset();
        look_init_ok_ = false;
        return;
      }
-+    // Render target views of the pixel shader path (bloom A, bloom B, the result), written once
-+    // per set of textures. The replay thread reads a view when it records the frame, so new
-+    // textures get the other group of three and an earlier frame still in the queue keeps its own.
-+    if (look_graphics_) {
-+      look_rtv_group_ ^= 1;
-+      const UINT rtv_size =
-+          device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-+      ID3D12Resource* targets[3] = {look_bloom_a_.Get(), look_bloom_b_.Get(), look_out_.Get()};
-+      for (u32 i = 0; i < 3; ++i) {
-+        D3D12_CPU_DESCRIPTOR_HANDLE view = look_rtv_heap_->GetCPUDescriptorHandleForHeapStart();
-+        view.ptr += SIZE_T(rtv_size) * (look_rtv_group_ * 3 + i);
-+        device->CreateRenderTargetView(targets[i], nullptr, view);
-+      }
-+    }
-+  }
+   }
 +  D3D12_CPU_DESCRIPTOR_HANDLE rtv[3] = {};
 +  if (look_graphics_) {
 +    const UINT rtv_size = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
 +    for (u32 i = 0; i < 3; ++i) {
 +      rtv[i] = look_rtv_heap_->GetCPUDescriptorHandleForHeapStart();
-+      rtv[i].ptr += SIZE_T(rtv_size) * (look_rtv_group_ * 3 + i);
++      rtv[i].ptr += SIZE_T(rtv_size) * i;
 +    }
-   }
++  }
  
    // Descriptors for the four passes: (dst, src0, src1) each.
-@@ -686,6 +872,9 @@ void D3D12CommandProcessor::LookApply(ID3D12Resource* guest_output, u32 width, u
+   objects::DescriptorCPUGPUHandlePair h[12];
+@@ -686,6 +882,9 @@ void D3D12CommandProcessor::LookApply(ID3D12Resource* guest_output, u32 width, u
      device->CreateShaderResourceView(resource, &view_desc, at);
    };
    auto uav = [&](ID3D12Resource* resource, DXGI_FORMAT format, D3D12_CPU_DESCRIPTOR_HANDLE at) {
@@ -325,7 +353,7 @@ index 3b46f79e..c886596c 100644
      D3D12_UNORDERED_ACCESS_VIEW_DESC view_desc = {};
      view_desc.Format = format;
      view_desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-@@ -708,14 +897,14 @@ void D3D12CommandProcessor::LookApply(ID3D12Resource* guest_output, u32 width, u
+@@ -708,14 +907,14 @@ void D3D12CommandProcessor::LookApply(ID3D12Resource* guest_output, u32 width, u
    // The frame so far -> look_copy_.
    const D3D12_RESOURCE_STATES out_state = D3D12Presenter::kGuestOutputInternalState;
    PushTransitionBarrier(guest_output, out_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -346,7 +374,7 @@ index 3b46f79e..c886596c 100644
  
    struct {
      u32 size[2], bloom_size[2];
-@@ -728,10 +917,29 @@ void D3D12CommandProcessor::LookApply(ID3D12Resource* guest_output, u32 width, u
+@@ -728,10 +927,29 @@ void D3D12CommandProcessor::LookApply(ID3D12Resource* guest_output, u32 width, u
    for (size_t i = 0; i < 12; ++i) {
      k.p[i] = v[i];
    }
@@ -378,7 +406,7 @@ index 3b46f79e..c886596c 100644
      deferred_command_list_.D3DSetComputeRoot32BitConstants(0, 20, &k, 0);
      deferred_command_list_.D3DSetComputeRootDescriptorTable(1, h[first].second);
      deferred_command_list_.D3DSetComputeRootDescriptorTable(2, h[first + 1].second);
-@@ -742,23 +950,34 @@ void D3D12CommandProcessor::LookApply(ID3D12Resource* guest_output, u32 width, u
+@@ -742,23 +960,34 @@ void D3D12CommandProcessor::LookApply(ID3D12Resource* guest_output, u32 width, u
    };
    if (v[1] > 0.0f) {
      // Bloom.

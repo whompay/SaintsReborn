@@ -46,7 +46,9 @@ them in `dist/game`; the game copies them over the first time it starts.
 
 On a Mac the game draws at 1x resolution with FXAA and a little sharpening by default. To change that, put files next
 to `saintsrow.exe` in `dist`: `aa.txt` containing `none`, `fxaa` or `fxaa_extreme`, and `look.txt` containing `off`
-(or the 14 picture values mods use with `set_look`).
+(or the 14 picture values mods use with `set_look`). `audio_gain.txt` sets the volume (a factor, `1.0` = the game's
+mix). These files work the same on a PC, where nothing changes without them (see the options table in the
+[README](../../README.md)).
 
 Co-op by direct IP needs macOS's Local Network permission for the app; join codes work without it.
 
@@ -58,9 +60,10 @@ Co-op by direct IP needs macOS's Local Network permission for the app; join code
 | `scripts/mac/` | The app's launcher, the app builder, the release ZIP, the online pack's stamp and install, a performance summary of a session's log |
 | `tools/sdk015/sdk-patches/60-mac/` | The SDK changes for the Mac: Objective-C only for a macOS target (so the Windows build configures on a Mac), a texture copy fix, and the picture passes as pixel shaders (Wine's shader compiler). Every platform applies them; the two run time changes are taken only under Wine on a Mac |
 | `project/src/kbm.cpp` | Raw mouse input with the cursor pinned, under Wine only |
-| `project/src/main.cpp` | DirectSound audio under Wine, the Mac keys, FXAA and 1x draw resolution on Apple silicon |
+| `project/src/main.cpp` | DirectSound audio under Wine, the Mac keys, FXAA, the look and 1x draw resolution on Apple silicon; on every platform `aa.txt`, `look.txt` and `audio_gain.txt` when they exist |
 | `project/src/hw_profile.cpp` | The GPU memory budget on Apple silicon (one pool for CPU and GPU) |
 
-The source changes are chosen at run time (Wine on a Mac, Apple silicon), so the Windows game behaves as before.
+The source changes are chosen at run time (Wine on a Mac, Apple silicon), so the Windows game behaves as before as
+long as none of those three files is put next to it.
 
 The release ZIP is made with `scripts/mac/make_release.sh` (it holds only `Install Saints Reborn.command`).

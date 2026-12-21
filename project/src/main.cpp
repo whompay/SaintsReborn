@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include "chat.h"
+#include "coop_menu.h"
 #include "photo_mode.h"
 #include "world_studio_bridge.h"
 #include "online_integrity.h"
@@ -960,7 +961,7 @@ protected:
     // F11 toggles between fullscreen and windowed, F1 shows the frame rate,
     // F10 cycles the frame rate cap (30/60/90/120/off). On a Mac keyboard the
     // function keys need fn, so under Wine there the same things are also on
-    // Option+Return, ` and P (not while typing in the chat).
+    // Option+Return, ` and P (not while typing in the chat or a co-op box).
     void OnInputEvent(rex::InputEvent& event) override {
         if (event.type == rex::InputEvent::Type::kWheel) {
             sr::AddMouseWheel(event.scroll_y > 0 ? 1 : event.scroll_y < 0 ? -1 : 0);
@@ -969,7 +970,7 @@ protected:
         }
         if (event.type != rex::InputEvent::Type::kKeyDown || event.repeat) return;
         const bool mac = sr::WineOnMac();
-        const bool mac_letters = mac && !sr::ChatTyping();
+        const bool mac_letters = mac && !sr::ChatTyping() && !sr::CoopDialogOpen();
         if (event.key == rex::VirtualKey::kF11 ||
             (mac && event.key == rex::VirtualKey::kReturn &&
              rex::HasFlags(event.modifiers, rex::KeyModifiers::kAlt))) {
