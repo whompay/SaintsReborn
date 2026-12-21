@@ -1,4 +1,5 @@
 #include "native_renderer_bridge.h"
+#include "saintsrow_config.h"
 
 #include <rex/logging/log_category.h>
 
@@ -142,15 +143,22 @@ constexpr uint32_t kDevSurface = 10240, kDevColorMask = 10332, kDevDepthControl 
 constexpr uint32_t kDevVertexDecl = 11552, kDevIndexBuffer = 12180, kDevPixelShader = 12432,
                    kDevVertexShader = 12436;
 
-// Host pointer of a guest address. Where the SDK applies the 0xE0000000 view's 0x1000 offset in code
-// (REX_PHYSICAL_OFFSET_IN_CODE, hosts with pages larger than 4 KB) it is added here; otherwise the host
-// mapping already applies it (rexglue v0.15 on Windows), as in saintsrow_config.h's SrHostOffset().
-inline const uint8_t* GuestPtr(const uint8_t* base, uint32_t a) {
-#if defined(REX_PHYSICAL_OFFSET_IN_CODE) && REX_PHYSICAL_OFFSET_IN_CODE
-  return base + a + (a >= 0xE0000000u ? 0x1000u : 0u);
-#else
-  return base + a;
-#endif
+// Host pointer of a guest address (the 0xE0000000 view's offset as SrHostOffset applies it).
+inline const uint8_t* GuestPtr(const uint8_t* base, uint32_t a) { return base + a + SrHostOffset(a); }
+// Whether the host pages behind guest [a, a + bytes) are committed and readable (guest views the title has not
+// mapped are reserved only).
+bool GuestRangeReadable(const uint8_t* base, uint32_t a, uint32_t bytes) {
+  const uint8_t* p = GuestPtr(base, a);
+  const uint8_t* const end = p + bytes;
+  while (p < end) {
+    MEMORY_BASIC_INFORMATION info;
+    if (!VirtualQuery(p, &info, sizeof(info)) || info.State != MEM_COMMIT ||
+        (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
+      return false;
+    }
+    p = static_cast<const uint8_t*>(info.BaseAddress) + info.RegionSize;
+  }
+  return true;
 }
 inline uint32_t G32(const uint8_t* base, uint32_t a) {
   uint32_t v;
@@ -650,11 +658,20 @@ bool ApplyPackets(const uint8_t* base, StreamMirror& m, uint32_t from, uint32_t 
         const uint32_t t = (ot >> 16) & 0xFFu;
         if (t < 5 && addr) {
           const uint32_t reg0 = kTypeBase[t] + (ot & 0x7FFu);
-          // Source as the SDK reads it: rexglue v0.15's command processor reads the physical view only. (v0.10 with
-          // our patch fell back to the virtual view when the physical one's first words were all zero; reading that
-          // virtual address here faults when the title has not mapped it. g_load_alu_virtual stays 0.)
+          // Source as the SDK reads it: rexglue v0.15's command processor reads the physical view only. v0.10 with
+          // our patch fell back to the virtual view when the physical one's first words were all zero and the
+          // virtual one's were not; such loads are counted (g_load_alu_virtual), reading the virtual view only
+          // where the title has it committed.
           const uint32_t src = PhysView(addr);
           for (uint32_t i = 0; i < n; ++i) m.Write(reg0 + i, G32(base, src + i * 4));
+          const uint32_t probe = n < 64u ? n : 64u;
+          bool phys_any = false;
+          for (uint32_t i = 0; i < probe && !phys_any; ++i) phys_any = G32(base, src + i * 4) != 0;
+          if (!phys_any && probe && GuestRangeReadable(base, addr, probe * 4)) {
+            bool virt_any = false;
+            for (uint32_t i = 0; i < probe && !virt_any; ++i) virt_any = G32(base, addr + i * 4) != 0;
+            if (virt_any) g_load_alu_virtual.fetch_add(1, std::memory_order_relaxed);
+          }
         }
         if (!t_kick_walk) {
           g_load_alu.fetch_add(1, std::memory_order_relaxed);
