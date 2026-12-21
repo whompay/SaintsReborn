@@ -53,6 +53,21 @@ To update, run Setup again or use the **Update Saints Reborn** shortcut. Only
 what changed is rebuilt, and your saves and mod list are kept. Installs made
 with the old Setup can be updated the same way.
 
+**Updating to the ReXGlue SDK v0.15 build:** the Setup from before it can't
+build it. If an update stops with *could not read …\patches\rexglue-sdk.patch*,
+download the newest **SaintsReborn-Setup.exe** from the
+[latest release](https://github.com/whompay/SaintsReborn/releases/latest), run
+it and choose your Saints Reborn folder. From then on Setup fetches a newer Setup
+by itself whenever an update needs one. The first update rebuilds everything,
+about as long as a first install. Your saves are copied into the new build's
+`dist\user` folder, and the old game is kept in `dist-v0.10` (Start menu:
+**Saints Reborn (v0.10)**) in case the new one has trouble on your PC; delete
+that folder once you don't need it. Native mods made for the old build need a
+new version for mod API 2 (see [modding](modding/README.md)).
+
+To try a test version before it's released, run
+`SaintsReborn-Setup.exe --update --branch <name>`; `--branch main` goes back.
+
 Co-op and multiplayer are built in, so they don't appear in the mod loader's
 list. They are always on.
 
