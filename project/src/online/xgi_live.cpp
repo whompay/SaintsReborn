@@ -304,7 +304,7 @@ uint32_t FillSearchResults(Mem* memory, uint32_t results_ptr, uint32_t buffer_si
   std::vector<Advert> found;
   std::vector<std::pair<uint32_t, uint32_t>> wanted;
   for (uint32_t i = 0; ctx_ptr && i < num_ctx && i < 32; ++i) {
-    auto* c = memory->TranslateVirtual<uint8_t*>(ctx_ptr + i * 8);
+    auto* c = memory->template TranslateVirtual<uint8_t*>(ctx_ptr + i * 8);
     wanted.push_back({rex::memory::load_and_swap<uint32_t>(c), rex::memory::load_and_swap<uint32_t>(c + 4)});
   }
   const bool me_modded = Modded();
@@ -365,7 +365,7 @@ uint32_t FillSearchResults(Mem* memory, uint32_t results_ptr, uint32_t buffer_si
   ONLINE_INFO("LIVE {}: {} advert(s) online, {} match (search contexts:{}; this game {})", what, texts.size(),
               found.size(), wanted_text, me_modded ? "modded" : "unmodded");
   if (!results_ptr || buffer_size < 8) return 0;
-  uint8_t* base = memory->TranslateVirtual<uint8_t*>(results_ptr);
+  uint8_t* base = memory->template TranslateVirtual<uint8_t*>(results_ptr);
   std::memset(base, 0, buffer_size);
   uint32_t count = 0;
   uint32_t tail = buffer_size;  // extra arrays grow down from the end

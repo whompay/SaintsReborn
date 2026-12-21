@@ -29,9 +29,10 @@ namespace sr::online {
 
 using namespace rex::kernel;
 
+// Kept for the whole run: the settings registry may outlive static objects.
 OnlineSettings& Settings() {
-  static OnlineSettings settings;
-  return settings;
+  static auto* settings = new OnlineSettings();
+  return *settings;
 }
 
 rex::Result<void> Configure(rex::SettingsRegistry& settings) {

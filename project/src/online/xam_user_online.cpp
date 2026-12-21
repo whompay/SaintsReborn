@@ -60,7 +60,10 @@ u32 XamUserGetXUID(u32 user_index, u32 type_mask, u32 xuid_ptr) {
 u32 XamUserGetSigninState(u32 user_index) {
   static const ExportFn sdk = SdkExport("__imp__XamUserGetSigninState");
   const u32 state = u32(CallSdkExport(sdk, {user_index}));
-  return state && SignedInToLive() ? kSignedInToLive : state;
+  const u32 answer = state && SignedInToLive() ? kSignedInToLive : state;
+  static std::atomic<int> told{0};
+  if (told++ < 8) ONLINE_INFO("LIVE XamUserGetSigninState(user {}) -> {}", user_index, answer);
+  return answer;
 }
 
 // X_USER_SIGNIN_INFO: xuid, unk, signin_state @12, unk, unk, name[16] @24.

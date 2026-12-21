@@ -42,6 +42,7 @@ target_include_directories(saintsrow_common PRIVATE ${SR_PROJECT_SRC})
 if(SR_EOS AND EXISTS "${SR_EOS}/SDK/Include/eos_sdk.h")
     target_include_directories(saintsrow_common PRIVATE ${SR_EOS}/SDK/Include)
 endif()
+target_compile_definitions(saintsrow_common PRIVATE _CRT_SECURE_NO_WARNINGS)
 target_link_libraries(saintsrow_common PRIVATE ws2_32 bcrypt winhttp)
 
 add_executable(saintsrow WIN32 src/main.cpp)
