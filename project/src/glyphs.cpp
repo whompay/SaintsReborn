@@ -228,8 +228,14 @@ void ScanView(uint8_t* base, uint32_t view, size_t& scanned) {
 }
 
 void Scan(uint8_t* base) {
+  // Without the second physical block 0xC0000000 is one more view of the first 512 MB (its fonts are found
+  // through 0xA0000000); with it, it is the block.
   const uint32_t views[3] = {0xA0000000u, 0xC0000000u, 0xE0000000u};
-  for (int i = 0; i < 3; ++i) { g_scanned_bytes[i] = 0; ScanView(base, views[i], g_scanned_bytes[i]); }
+  for (int i = 0; i < 3; ++i) {
+    g_scanned_bytes[i] = 0;
+    if (views[i] == 0xC0000000u && !sr::SecondBlockMapped()) continue;
+    ScanView(base, views[i], g_scanned_bytes[i]);
+  }
 }
 
 // Scanning reads a little of every committed physical page (about 1.5 GB of
@@ -308,6 +314,7 @@ void GlyphsNoteInput(uint8_t* base, bool controller_used, bool kbm_used, GlyphCo
     if (LoadFonts()) std::thread(Worker).detach();
   });
   if (g_fonts.empty()) return;
+  sr::SecondBlockMapped();  // decided here, on a game thread, for the scan thread
   g_base.store(base, std::memory_order_relaxed);
   if (controller_used && !kbm_used) g_device.store(0, std::memory_order_relaxed);
   else if (kbm_used && !controller_used) g_device.store(1, std::memory_order_relaxed);

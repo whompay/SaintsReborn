@@ -32,7 +32,7 @@ Copy-Item -Force (Join-Path $PSScriptRoot "..\bare\src\*") $src
 Copy-Item -Force (Join-Path $PSScriptRoot "src\*") $src
 $projectSrc = Join-Path $Root "project\src"
 foreach ($f in "native_renderer_bridge.cpp", "native_renderer_bridge.h", "native_capture_full.inc",
-               "native_m3.inc", "saintsrow_config.h") {
+               "native_m3.inc", "physical_ext.h", "saintsrow_config.h") {
     Copy-Item -Force (Join-Path $projectSrc $f) $src
 }
 

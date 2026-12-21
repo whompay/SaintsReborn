@@ -653,7 +653,7 @@ bool ApplyPackets(const uint8_t* base, StreamMirror& m, uint32_t from, uint32_t 
         for (uint32_t i = 1; i < body; ++i) m.Write(reg0 + i - 1, G32(base, p + 4 + i * 4));
         if (!t_kick_walk) g_set_const.fetch_add(1, std::memory_order_relaxed);
       } else if (opcode == 0x2F && body >= 3) {  // LOAD_ALU_CONSTANT
-        // The source as the SDK converts it (GPUPhysicalAddress): a 30-bit mask would turn an 0xA0000000-view
+        // The source as the SDK converts it (sr::GpuPhysical): a 30-bit mask would turn an 0xA0000000-view
         // address into one of the second physical block. addr is the address as given (the virtual view probe).
         const uint32_t raw = G32(base, p + 4);
         const uint32_t addr = raw & 0x3FFFFFFFu;
@@ -666,7 +666,7 @@ bool ApplyPackets(const uint8_t* base, StreamMirror& m, uint32_t from, uint32_t 
           // our patch fell back to the virtual view when the physical one's first words were all zero and the
           // virtual one's were not; such loads are counted (g_load_alu_virtual), reading the virtual view only
           // where the title has it committed.
-          const uint32_t src = PhysView(sr::PhysMask(raw));
+          const uint32_t src = PhysView(sr::GpuPhysical(raw));
           for (uint32_t i = 0; i < n; ++i) m.Write(reg0 + i, G32(base, src + i * 4));
           const uint32_t probe = n < 64u ? n : 64u;
           bool phys_any = false;
@@ -2082,7 +2082,7 @@ bool LeanApply(const uint8_t* base, LeanMirror& m, uint32_t from, uint32_t to, i
         const uint32_t t = (ot >> 16) & 0xFFu;
         if (t < 5 && (raw & 0x3FFFFFFFu)) {
           // Physical view only, as the v0.15 command processor reads it (see the writer mirror above).
-          m.WriteRun(base, kTypeBase[t] + (ot & 0x7FFu), PhysView(sr::PhysMask(raw)), n);
+          m.WriteRun(base, kTypeBase[t] + (ot & 0x7FFu), PhysView(sr::GpuPhysical(raw)), n);
         }
       } else if ((opcode == 0x3F || opcode == 0x37) && body >= 2) {
         const uint32_t ib = G32(base, p + 4);
