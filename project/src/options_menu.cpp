@@ -21,6 +21,9 @@
 //   aim_assist_off (file = aim assist off).
 
 #include "options_menu.h"
+#include "sr_call_frame.h"
+#include "sr_settings.h"
+#include "sr_runtime.h"
 
 #include "coop_menu.h"
 #include "kbm.h"
@@ -35,11 +38,7 @@
 #include <string>
 #include <vector>
 
-#include <rex/cvar.h>
-#include <rex/hook.h>
-#include <rex/logging.h>
-#include <rex/ppc/function.h>
-#include <rex/system/kernel_state.h>
+#include <rex/logging/log_category.h>
 
 namespace {
 
@@ -143,13 +142,13 @@ constexpr double kSensitivities[] = {0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 
 
 constexpr uint32_t kShadowSetting = 0x827D6C90u;  // r_shadows (u32)
 uint32_t GuestShadowSetting() {
-  uint8_t* base = REX_KERNEL_STATE()->memory()->virtual_membase();
+  uint8_t* base = sr::GuestBase();
   uint32_t v;
   std::memcpy(&v, base + kShadowSetting, 4);
   return __builtin_bswap32(v);
 }
 void SetGuestShadowSetting(uint32_t v) {
-  uint8_t* base = REX_KERNEL_STATE()->memory()->virtual_membase();
+  uint8_t* base = sr::GuestBase();
   const uint32_t be = __builtin_bswap32(v);
   std::memcpy(base + kShadowSetting, &be, 4);
 }
@@ -208,8 +207,8 @@ std::vector<Row>& Rows() {
          }
          if (scale == g_running_scale) return;
          g_running_scale = scale;
-         rex::cvar::SetFlagByName("draw_resolution_scale_x", std::to_string(scale));
-         rex::cvar::SetFlagByName("draw_resolution_scale_y", std::to_string(scale));
+         sr::SetSetting("gpu.resolution_scale_x", std::to_string(scale));
+         sr::SetSetting("gpu.resolution_scale_y", std::to_string(scale));
        },
        true},
       {"Display Mode", {"Fullscreen", "Windowed"},
@@ -220,10 +219,10 @@ std::vector<Row>& Rows() {
        },
        false},
       {"V-Sync", {"Off", "On"},
-       [] { return rex::cvar::GetFlagByName("present_vsync") == "true" ? 1 : 0; },
+       [] { return sr::GetSetting("gpu.vsync") == "true" ? 1 : 0; },
        [](int c) {
          SetFileExists("vsync", c == 1);
-         rex::cvar::SetFlagByName("present_vsync", c == 1 ? "true" : "false");
+         sr::SetSetting("gpu.vsync", c == 1 ? "true" : "false");
        },
        false},
       {"Frame Rate Cap", {"30", "60", "90", "120", "Unlimited"},
@@ -285,7 +284,7 @@ std::vector<Row>& Rows() {
          } else if (FILE* f = std::fopen("aim_assist_off", "wb")) {
            std::fclose(f);
          }
-         SetGuestAimAssist(REX_KERNEL_STATE()->memory()->virtual_membase(), g_aim_assist == 1);
+         SetGuestAimAssist(sr::GuestBase(), g_aim_assist == 1);
        },
        false},
       {"Mouse Sensitivity", {"0.25", "0.5", "0.75", "1.0", "1.25", "1.5", "2.0", "2.5", "3.0", "4.0"},
@@ -313,7 +312,7 @@ bool g_built = false;        // guest memory set up
 // The game's widescreen flag: off below 16:10, as on a 4:3 TV.
 bool g_widescreen_off = sr::AspectRatioValue() < 1.5f;
 
-uint8_t* Host(uint8_t* base, uint32_t a) { return base + a + (a >= 0xE0000000u ? 0x1000u : 0u); }
+uint8_t* Host(uint8_t* base, uint32_t a) { return base + a + SrHostOffset(a); }
 void W32(uint8_t* base, uint32_t a, uint32_t v) {
   const uint32_t be = __builtin_bswap32(v);
   std::memcpy(Host(base, a), &be, 4);
@@ -338,7 +337,7 @@ uint32_t PutText(uint8_t* base, uint32_t& at, const std::string& text) {
 bool EnsureMemory(uint8_t* base) {
   if (g_built) return true;
   auto& rows = Rows();
-  const uint32_t block = REX_KERNEL_STATE()->memory()->SystemHeapAlloc(kRowMemory * uint32_t(rows.size()));
+  const uint32_t block = sr::SystemHeapAlloc(kRowMemory * uint32_t(rows.size()));
   if (!block) return false;
   std::memset(Host(base, block), 0, kRowMemory * rows.size());
   for (size_t r = 0; r < rows.size(); ++r) {
@@ -394,7 +393,7 @@ void sr::ApplyStartupGraphics(bool weak_gpu) {
     std::fclose(f);
   }
   SetGuestShadowSetting(uint32_t(shadows));
-  SetGuestAimAssist(REX_KERNEL_STATE()->memory()->virtual_membase(), AimAssistOn());
+  SetGuestAimAssist(sr::GuestBase(), AimAssistOn());
   REXLOG_INFO("Aim assist: {}", AimAssistOn() ? "on" : "off (aim_assist_off)");
   REXLOG_INFO("Shadows: {} ({})",
               shadows == 2 ? "High" : shadows == 3 ? "Low (shadow maps only)" : shadows == 1 ? "stencil only" : "Off",
@@ -443,7 +442,7 @@ PPC_FUNC(sub_8228BAB0) {
   W32(base, 0x8370EB28u, 0);
   for (Row& row : Rows()) {
     BuildItem(base, row);
-    rex::CallFrame frame(ctx);
+    sr::CallFrame frame(ctx);
     frame.ctx.r3.u64 = row.label_text;
     frame.ctx.r4.u64 = row.item;
     frame.ctx.r5.u64 = 0;
@@ -474,10 +473,12 @@ void sr::OptionsMenuPoll(uint8_t* base) {
     presenter_set = true;
     const bool own = g_aspect_running == kAspectDefault && g_frame_running < 0;
     const bool four_three = g_frame_running >= 0;
-    rex::cvar::SetFlagByName("present_aspect_x",
-                             std::to_string(own ? 0 : four_three ? 4 : kAspects[g_aspect_running].x));
-    rex::cvar::SetFlagByName("present_aspect_y",
-                             std::to_string(own ? 0 : four_three ? 3 : kAspects[g_aspect_running].y));
+    // gpu.xenos.present_aspect: "W:H", empty = the video mode's own shape.
+    sr::SetSetting("gpu.xenos.present_aspect",
+                   own ? std::string()
+                       : four_three ? std::string("4:3")
+                                    : std::to_string(kAspects[g_aspect_running].x) + ":" +
+                                          std::to_string(kAspects[g_aspect_running].y));
   }
   // Widescreen: the game sets the flag once at start-up from the video mode
   // (1 for 16:9). Aspect ratios below 16:10 force 0.
@@ -515,7 +516,7 @@ constexpr uint32_t kMenuPointer = 0x8370DDC4u;    // lis 0x8371, -8764: current 
 constexpr uint32_t kInputLeft = 39, kInputRight = 40;
 
 bool GuestBool(PPCContext& parent, uint8_t* base, void (*fn)(PPCContext&, uint8_t*), uint32_t arg) {
-  rex::CallFrame frame(parent);
+  sr::CallFrame frame(parent);
   frame.ctx.r3.u64 = arg;
   fn(frame.ctx, base);
   return (frame.ctx.r3.u32 & 0xFF) != 0;
@@ -544,7 +545,7 @@ PPC_FUNC(sub_82347BD0) {
       const bool left = GuestBool(ctx, base, __imp__sub_8216ED48, kInputLeft);
       const bool right = !left && GuestBool(ctx, base, __imp__sub_8216ED48, kInputRight);
       if (left || right) {
-        rex::CallFrame frame(ctx);
+        sr::CallFrame frame(ctx);
         frame.ctx.r3.u64 = row.item;
         frame.ctx.r4.u64 = 1;
         if (left) __imp__sub_82292CC8(frame.ctx, base);

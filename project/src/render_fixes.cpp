@@ -26,13 +26,18 @@
 //    Street-level rendering is unchanged. File "pvs_original" = original behaviour.
 
 #include "saintsrow_config.h"
+#include "sr_runtime.h"
 #include "saintsrow_init.h"
 #include "options_menu.h"
 #include "native_renderer_bridge.h"
 #include "wml/mod_loader.h"
 
-#include <rex/logging.h>
-#include <rex/ppc/function.h>
+#include <rex/kernel/heap.h>
+#include <rex/kernel/object/kernel_thread.h>
+#include <rex/kernel/thread_state.h>
+#include <rex/logging/log_category.h>
+
+#include <format>
 
 #include <cstdint>
 #include <intrin.h>
@@ -45,8 +50,6 @@
 #include <atomic>
 #include <chrono>
 #include <map>
-#include <rex/system/kernel_state.h>
-#include <rex/system/xthread.h>
 extern "C" __declspec(dllimport) unsigned long long __stdcall GetTickCount64(void);
 #include <unordered_map>
 #include <vector>
@@ -252,7 +255,7 @@ std::string RecentEvents(int ms) {
     std::string out;
     for (const auto& e : g_events) {
         const auto age = std::chrono::duration_cast<std::chrono::milliseconds>(now - e.t).count();
-        if (age <= ms) out += fmt::format(" [-{} ms {}]", age, e.text);
+        if (age <= ms) out += std::format(" [-{} ms {}]", age, e.text);
     }
     return out;
 }
@@ -499,7 +502,7 @@ uint32_t Build(uint8_t* base, uint32_t grid, int32_t ix, int32_t iy, int32_t iz,
     built_grid = grid; built_x = ix; built_y = iy; built_z = iz; built_radius = radius;
     built_ok = false;
     if (!mem) {
-        mem = REX_KERNEL_STATE()->memory()->SystemHeapAlloc(kMemSize);
+        mem = sr::SystemHeapAlloc(kMemSize);
         if (!mem) return 0;
     }
     const uint32_t cells = Rd32(base, grid + 4);
@@ -620,7 +623,7 @@ uint32_t TwoCells(uint8_t* base, uint32_t grid, int32_t a, int32_t b) {
     built = want;
     built_ok = false;
     if (!two_mem) {
-        two_mem = REX_KERNEL_STATE()->memory()->SystemHeapAlloc(kMemSize);
+        two_mem = sr::SystemHeapAlloc(kMemSize);
         if (!two_mem) return 0;
     }
     const uint32_t cells = Rd32(base, grid + 4);
@@ -643,7 +646,7 @@ uint32_t TwoCells(uint8_t* base, uint32_t grid, int32_t a, int32_t b) {
     Wr32(base, two_mem + 40, uint32_t(sb.size()));
     Wr32(base, two_mem + 44, stream_b);
     built_ok = true;
-    AddEvent(fmt::format("PVS street set: {} cells", want.size()));
+    AddEvent(std::format("PVS street set: {} cells", want.size()));
     return two_mem;
 }
 }  // namespace pvs_union
@@ -958,10 +961,10 @@ void CensusLog() {  // once per frame (82194BD8)
         std::string t;
         uint64_t ti = 0, td = 0;
         for (int g = 0; g < 4; ++g) {
-            t += fmt::format(" | {}", kGrp[g]);
+            t += std::format(" | {}", kGrp[g]);
             for (int b = 0; b < 6; ++b) {
                 const int c = g * 6 + b;
-                t += fmt::format(" {:.0f}/{:.0f}", v[0][p][c] / f, v[1][p][c] / f);
+                t += std::format(" {:.0f}/{:.0f}", v[0][p][c] / f, v[1][p][c] / f);
                 ti += v[0][p][c]; td += v[1][p][c];
             }
         }
@@ -1770,14 +1773,17 @@ PPC_FUNC(sub_82128848) {
         if (mem_lines < 40 && tnow >= next_mem) {
             next_mem = tnow + std::chrono::seconds(10);
             ++mem_lines;
-            auto* memory = REX_KERNEL_STATE()->memory();
-            const rex::memory::BaseHeap* heaps[3] = {memory->LookupHeapByType(true, 0x1000),
-                                                     memory->LookupHeapByType(true, 0x10000),
-                                                     memory->LookupHeapByType(true, 0x1000000)};
+            auto* state = rex::kernel::ThreadState::Get();
+            auto* memory = state ? state->GetAddressSpace() : nullptr;
             uint32_t unreserved = 0, reserved = 0, used = 0, reserved_bytes = 0;
-            memory->GetHeapsPageStatsSummary(heaps, 3, unreserved, reserved, used, reserved_bytes);
+            if (memory) {
+                const rex::kernel::BaseHeap* heaps[3] = {memory->LookupHeapByType(true, 0x1000),
+                                                         memory->LookupHeapByType(true, 0x10000),
+                                                         memory->LookupHeapByType(true, 0x1000000)};
+                memory->GetHeapsPageStats(heaps, 3, unreserved, reserved, used, reserved_bytes);
+            }
             std::string pool;
-            for (uint32_t off = 0; off < 0x40; off += 4) pool += fmt::format(" {:08X}", Rd32(base, 0x838B4D90 + off));
+            for (uint32_t off = 0; off < 0x40; off += 4) pool += std::format(" {:08X}", Rd32(base, 0x838B4D90 + off));
             REXLOG_INFO("MEMORY guest physical: used {} MB of 512, reserved {} MB | city page pool:{}",
                         uint64_t(used) * 4096 >> 20, uint64_t(reserved_bytes) >> 20, pool);
             // The detailed-chunk mempools picked by 8211D940 (max 2 detailed
@@ -1785,7 +1791,7 @@ PPC_FUNC(sub_82128848) {
             if (mem_lines <= 3) {
                 for (uint32_t obj : {0x827DD37Cu, 0x827DD3C0u, 0x827DD438u, 0x827DD48Cu}) {
                     std::string d;
-                    for (uint32_t off = 0; off < 0x44; off += 4) d += fmt::format(" {:08X}", Rd32(base, obj + off));
+                    for (uint32_t off = 0; off < 0x44; off += 4) d += std::format(" {:08X}", Rd32(base, obj + off));
                     REXLOG_INFO("MEMPOOL {:08X}:{}", obj, d);
                 }
             }
@@ -1807,7 +1813,7 @@ PPC_FUNC(sub_82128848) {
                 const uint32_t c = Rd32(base, 0x829A97E8 + 16 + i * 4);
                 if (!c) continue;
                 const uint32_t id = base[c + 8], al = base[c + 9];
-                line += fmt::format(" [{} fl {:02X} vis {} own_draw {} al_draw {}]", ChunkName(base, c), base[c + 20],
+                line += std::format(" [{} fl {:02X} vis {} own_draw {} al_draw {}]", ChunkName(base, c), base[c + 20],
                                     base[c + 228], int(base[0x829ABE10 + id * 8]),
                                     al < 255 ? int(base[0x829ABE10 + al * 8]) : -1);
             }
@@ -1877,7 +1883,7 @@ PPC_FUNC(sub_82128848) {
             auto desc = [&](uint32_t c) {
                 if (!c) return std::string("-");
                 const uint8_t id = base[c + 8], al = base[c + 9];
-                return fmt::format("{} fl {:02X} vis {} own {} al {}", ChunkName(base, c), base[c + 20],
+                return std::format("{} fl {:02X} vis {} own {} al {}", ChunkName(base, c), base[c + 20],
                                    base[c + 228], int(base[0x829ABE10 + id * 8]),
                                    al < 255 ? int(base[0x829ABE10 + al * 8]) : -1);
             };
@@ -1949,7 +1955,7 @@ PPC_FUNC(sub_82128848) {
             for (uint32_t j = 0; j < prev_count; ++j) {
                 bool found = false;
                 for (uint32_t i = 0; i < count && !found; ++i) found = prev_list[j] == list[i];
-                if (!found && removed.size() < 300) removed += fmt::format(" {:08X}", prev_list[j]);
+                if (!found && removed.size() < 300) removed += std::format(" {:08X}", prev_list[j]);
             }
         }
         std::memcpy(prev_list, list, count * 4);
@@ -1965,11 +1971,11 @@ PPC_FUNC(sub_82128848) {
             if (cs->have) {
                 if (cs->own[id] != own) {
                     ++own_flips[id];
-                    AddEvent(fmt::format("{} detailed {}", ChunkName(base, c), own ? "shown" : "hidden"));
+                    AddEvent(std::format("{} detailed {}", ChunkName(base, c), own ? "shown" : "hidden"));
                 }
                 if (al < 255 && cs->al[al] != ald) {
                     ++al_flips[id];
-                    AddEvent(fmt::format("{} low-detail {}", ChunkName(base, c), ald ? "shown" : "hidden"));
+                    AddEvent(std::format("{} low-detail {}", ChunkName(base, c), ald ? "shown" : "hidden"));
                 }
             }
             cs->own[id] = own;
@@ -2010,7 +2016,7 @@ PPC_FUNC(sub_82128848) {
         if (!c) continue;
         const uint8_t id = base[c + 8];
         if (own_flips[id] || al_flips[id])
-            flips += fmt::format(" [{} own {} al {}]", ChunkName(base, c), own_flips[id], al_flips[id]);
+            flips += std::format(" [{} own {} al {}]", ChunkName(base, c), own_flips[id], al_flips[id]);
     }
     const uint32_t tests = fade_hysteresis::g_fade_tests.exchange(0);
     const uint32_t fflips = fade_hysteresis::g_fade_flips.exchange(0);
@@ -2018,21 +2024,21 @@ PPC_FUNC(sub_82128848) {
     for (int i = 0; i < 4; ++i) {
         const uint32_t lr_i = fade_hysteresis::g_caller_lr[i].load();
         if (!lr_i) continue;
-        per_caller += fmt::format(" [{:08X} tests {} changes {} rapid {}]", lr_i,
+        per_caller += std::format(" [{:08X} tests {} changes {} rapid {}]", lr_i,
                                   fade_hysteresis::g_c_tests[i].exchange(0), fade_hysteresis::g_c_flips[i].exchange(0),
                                   fade_hysteresis::g_c_rapid[i].exchange(0));
     }
     {
         std::string rj;
-        for (int i = 0; i < 10; ++i) rj += fmt::format(" {}", fade_hysteresis::g_reject[i].exchange(0));
+        for (int i = 0; i < 10; ++i) rj += std::format(" {}", fade_hysteresis::g_reject[i].exchange(0));
         rj += " | flag bits 40000000/200000/100000/80000/8000/20 detailed:";
-        for (int b = 0; b < 6; ++b) rj += fmt::format(" {}", fade_hysteresis::g_flagbit[0][b].exchange(0));
-        rj += fmt::format(" | fade stamps: same frame {}, previous frame {}, GAP {}, restarts prevented {}, counter +{}/s",
+        for (int b = 0; b < 6; ++b) rj += std::format(" {}", fade_hysteresis::g_flagbit[0][b].exchange(0));
+        rj += std::format(" | fade stamps: same frame {}, previous frame {}, GAP {}, restarts prevented {}, counter +{}/s",
                           fade_hysteresis::g_st_same.exchange(0), fade_hysteresis::g_st_next.exchange(0),
                           fade_hysteresis::g_st_gap.exchange(0), fade_hysteresis::g_st_fixed.exchange(0),
                           fade_hysteresis::g_counter_steps.exchange(0));
         rj += " al:";
-        for (int b = 0; b < 6; ++b) rj += fmt::format(" {}", fade_hysteresis::g_flagbit[1][b].exchange(0));
+        for (int b = 0; b < 6; ++b) rj += std::format(" {}", fade_hysteresis::g_flagbit[1][b].exchange(0));
         static int rl = 0;
         if (far_clip::g_air_view && rl++ < 400)
             REXLOG_INFO("AIRFLICKER near (<80 m) objects 1s: {} tests, {} drawn | rejected by reason 0-9:{}",
@@ -2093,7 +2099,7 @@ PPC_FUNC(sub_82121F60) {
                     }
                 }
                 const uint32_t id = base[c + 8], al = base[c + 9];
-                line += fmt::format(" [{} id {} al {} fl {:02X} vis {} al_draw {}]", name, id, al, base[c + 20],
+                line += std::format(" [{} id {} al {} fl {:02X} vis {} al_draw {}]", name, id, al, base[c + 20],
                                     base[c + 228], al < 255 ? int(base[0x829ABE10 + al * 8]) : -1);
             }
             REXLOG_INFO("CHUNKS (camera {:.0f} {:.0f} {:.0f}): {} loaded:{}", RdF(base, pos + 0), RdF(base, pos + 4),
@@ -2234,7 +2240,7 @@ PPC_FUNC(sub_82184260) {
         __imp__sub_82716618(ctx, base);
         mem = ctx.r3.u32;
     }
-    uint32_t obj = mem ? REX_KERNEL_STATE()->memory()->SystemHeapAlloc(0x80) : 0;
+    uint32_t obj = mem ? sr::SystemHeapAlloc(0x80) : 0;
     if (mem && obj) {
         std::memcpy(base + obj, base + chunk_pool::kChunk1, 0x44);  // fresh pool: vtable, alignment, sizes
         Wr32(base, obj + 4, mem);
@@ -2658,9 +2664,9 @@ struct Hist {
         std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.second > b.second; });
         std::string s;
         for (int i = 0; i < n && v[i].second; ++i)
-            s += hex64 ? fmt::format(" {:016X}x{}", v[i].first, v[i].second)
-                       : fmt::format(" {:08X}x{}", uint32_t(v[i].first), v[i].second);
-        if (other) s += fmt::format(" other x{}", other);
+            s += hex64 ? std::format(" {:016X}x{}", v[i].first, v[i].second)
+                       : std::format(" {:08X}x{}", uint32_t(v[i].first), v[i].second);
+        if (other) s += std::format(" other x{}", other);
         return s;
     }
     void Clear() { e = {}; other = 0; }
@@ -2720,9 +2726,9 @@ void MaybeLog() {  // mutex held
         uint64_t shared = 0, max_share = 0;
         for (auto& [m, n] : meshes) { if (n > f) shared += n; max_share = std::max<uint64_t>(max_share, n); }
         std::string ip, mp, th;
-        for (auto& [p, n] : inst_pass) ip += fmt::format(" p{}:{:.0f}", p, n / fr);
-        for (auto& [p, n] : mesh_pass) mp += fmt::format(" p{}:{:.0f}", p, n / fr);
-        for (auto& [t, n] : threads) th += fmt::format(" {:X}:{:.0f}", t, n / fr);
+        for (auto& [p, n] : inst_pass) ip += std::format(" p{}:{:.0f}", p, n / fr);
+        for (auto& [p, n] : mesh_pass) mp += std::format(" p{}:{:.0f}", p, n / fr);
+        for (auto& [t, n] : threads) th += std::format(" {:X}:{:.0f}", t, n / fr);
         REXLOG_INFO("MESH CENSUS {} frames: per frame instance renders {:.0f} ({:.2f} ms) by pass{} | mesh draws "
                     "{:.0f} ({:.2f} ms, {:.1f} submeshes each) by pass{} | DrawIndexed {:.0f} ({:.2f} ms), from the "
                     "mesh path {:.0f} ({:.2f} ms) | vertex-fetch patcher {:.0f} ({:.2f} ms) | threads{}",
@@ -2813,15 +2819,15 @@ void Record(const char* kind, PPCContext& ctx, uint8_t* base) {
         chain[i] = ret;
         sp = next;
     }
-    fmt::format_to(std::back_inserter(s), "{}\t{}\t{:X}\t{}\t{}\t{:08X},{:08X},{:08X},{:08X},{:08X}\t{:X}\t{:X}\t{:X}\t{:X}\t{:X}\t{:X}",
+    std::format_to(std::back_inserter(s), "{}\t{}\t{:X}\t{}\t{}\t{:08X},{:08X},{:08X},{:08X},{:08X}\t{:X}\t{:X}\t{:X}\t{:X}\t{:X}\t{:X}",
                    kind, tick.load(std::memory_order_relaxed), GetCurrentThreadId(), depth, my_seq, chain[0], chain[1],
                    chain[2], chain[3], chain[4], ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32, ctx.r8.u32,
                    ctx.r9.u32);
-    fmt::format_to(std::back_inserter(s), "\tinst {:X} p{:X} mesh {:X} p{:X}", inst, inst_pass, mesh_p, mesh_pass);
+    std::format_to(std::back_inserter(s), "\tinst {:X} p{:X} mesh {:X} p{:X}", inst, inst_pass, mesh_p, mesh_pass);
     const uint32_t known = device.load(std::memory_order_relaxed);
     if (IsDevice(dev)) {
         // render target / pass state from the device shadow (what the next flush sends)
-        fmt::format_to(std::back_inserter(s), "\trt {:08X} {:08X} {:08X} {:08X} cmask {:08X} zctl {:08X} mode {:08X}",
+        std::format_to(std::back_inserter(s), "\trt {:08X} {:08X} {:08X} {:08X} cmask {:08X} zctl {:08X} mode {:08X}",
                        Rd32(base, dev + 10240), Rd32(base, dev + 10244), Rd32(base, dev + 10248),
                        Rd32(base, dev + 10252), Rd32(base, dev + 10332), Rd32(base, dev + 10420),
                        Rd32(base, dev + 10452));
@@ -2829,12 +2835,12 @@ void Record(const char* kind, PPCContext& ctx, uint8_t* base) {
         uint32_t vsa = 0, vsn = 0, psa = 0, psn = 0;
         if (vs) { vsa = Rd32(base, vs + 48); vsn = Rd32(base, vs + 600); }
         if (ps) { psa = Rd32(base, ps + 24); psn = Rd32(base, ps + 64); }
-        fmt::format_to(std::back_inserter(s), "\tvs {:X} {:X}/{} {:016X} ps {:X} {:X}/{} {:016X}", vs, vsa, vsn,
+        std::format_to(std::back_inserter(s), "\tvs {:X} {:X}/{} {:016X} ps {:X} {:X}/{} {:016X}", vs, vsa, vsn,
                        UcodeHash(base, vsa, vsn), ps, psa, psn, UcodeHash(base, psa, psn));
         const uint32_t ib = Rd32(base, dev + 12180);
-        fmt::format_to(std::back_inserter(s), "\tib {:X} {:08X} {:08X} decl {:X}", ib, ib ? Rd32(base, ib) : 0,
+        std::format_to(std::back_inserter(s), "\tib {:X} {:08X} {:08X} decl {:X}", ib, ib ? Rd32(base, ib) : 0,
                        ib ? Rd32(base, ib + 24) : 0, Rd32(base, dev + 11552));
-        fmt::format_to(std::back_inserter(s), "\tdirty {:016X} {:016X} {:016X} {:016X} {:016X}",
+        std::format_to(std::back_inserter(s), "\tdirty {:016X} {:016X} {:016X} {:016X} {:016X}",
                        __builtin_bswap64(*reinterpret_cast<uint64_t*>(base + dev + 0)),
                        __builtin_bswap64(*reinterpret_cast<uint64_t*>(base + dev + 8)),
                        __builtin_bswap64(*reinterpret_cast<uint64_t*>(base + dev + 16)),
@@ -2846,7 +2852,7 @@ void Record(const char* kind, PPCContext& ctx, uint8_t* base) {
             const uint32_t f = dev + 1024 + slot * 24;
             const uint32_t d0 = Rd32(base, f);
             if ((d0 & 3) == 2)
-                fmt::format_to(std::back_inserter(s), " {}:{:08X}:{:08X}:{:08X}", slot, Rd32(base, f + 4),
+                std::format_to(std::back_inserter(s), " {}:{:08X}:{:08X}:{:08X}", slot, Rd32(base, f + 4),
                                Rd32(base, f + 8), Rd32(base, f + 12));
         }
         s += "\tvf";
@@ -2855,13 +2861,13 @@ void Record(const char* kind, PPCContext& ctx, uint8_t* base) {
             const uint32_t f = dev + 1024 + i * 8;
             const uint32_t d0 = Rd32(base, f);
             if ((d0 & 3) == 3)
-                fmt::format_to(std::back_inserter(s), " {}:{:08X}:{:08X}", i, d0, Rd32(base, f + 4));
+                std::format_to(std::back_inserter(s), " {}:{:08X}:{:08X}", i, d0, Rd32(base, f + 4));
         }
-        fmt::format_to(std::back_inserter(s), "\tc0-31 {:016X} c4 {:08X} {:08X} {:08X} {:08X}",
+        std::format_to(std::back_inserter(s), "\tc0-31 {:016X} c4 {:08X} {:08X} {:08X} {:08X}",
                        Fnv(base + dev + 1792, 32 * 16), Rd32(base, dev + 1856), Rd32(base, dev + 1860),
                        Rd32(base, dev + 1864), Rd32(base, dev + 1868));
     } else {
-        fmt::format_to(std::back_inserter(s), "\tr3 {:X} (not the device {:X})", dev, known);
+        std::format_to(std::back_inserter(s), "\tr3 {:X} (not the device {:X})", dev, known);
     }
     std::lock_guard lock(mutex);
     lines.push_back(std::move(s));
@@ -2880,7 +2886,7 @@ void Frame() {
         { std::lock_guard lock(mutex); out.swap(lines); n = seq.exchange(0); }
         std::error_code ec;
         std::filesystem::create_directories("framecap_out", ec);
-        const std::string name = fmt::format("framecap_out/cap_{}.tsv", captures);
+        const std::string name = std::format("framecap_out/cap_{}.tsv", captures);
         FILE* f = std::fopen(name.c_str(), "wb");
         if (!f) { REXLOG_INFO("FRAMECAP {}: could not write {}", captures, name); return; }
         {
@@ -3065,9 +3071,9 @@ void MaybeLog() {
             const uint64_t tk = ticks[i][t].exchange(0), c = calls[i][t].exchange(0);
             if (first || !f) continue;
             const double ms = tk * us / 1000.0 / f;
-            if (ms >= 0.03) part += fmt::format(" {:08X}<{:08X} {:.3f}ms x{:.1f}", addr[i], parent[i], ms, double(c) / f);
+            if (ms >= 0.03) part += std::format(" {:08X}<{:08X} {:.3f}ms x{:.1f}", addr[i], parent[i], ms, double(c) / f);
         }
-        if (!part.empty()) s += fmt::format(" || thread {:X}:{}", tids[t].load(), part);
+        if (!part.empty()) s += std::format(" || thread {:X}:{}", tids[t].load(), part);
     }
     if (!first && f) REXLOG_INFO("RT BREAKDOWN {} frames (inclusive ms per frame, child<parent){}", f, s);
 }
@@ -3121,7 +3127,7 @@ void Frame() {  // main thread, once per frame (82194BD8)
         if (e.tid != cur) { flush(); cur = e.tid; }
         const double a = (double(int64_t(e.t0 - t_begin))) * us / 1000.0, d = (e.t1 - e.t0) * us / 1000.0;
         if (d < 0.05 && e.id != 1) continue;
-        line += e.extra ? fmt::format(" {:08X}({:X})@{:.2f}+{:.2f}", e.id, e.extra, a, d) : fmt::format(" {:08X}@{:.2f}+{:.2f}", e.id, a, d);
+        line += e.extra ? std::format(" {:08X}({:X})@{:.2f}+{:.2f}", e.id, e.extra, a, d) : std::format(" {:08X}@{:.2f}+{:.2f}", e.id, a, d);
         if (++n_in_line >= 60) flush();
     }
     flush();
@@ -3202,7 +3208,7 @@ void Frame(uint8_t* base) {  // main thread, 82194BD8
         for (int i = 0; i < kModes; ++i) {
             const double f = double(frames[i].load());
             if (f < 1) continue;
-            s += fmt::format(" | batch {}: {:.0f} frames, frame {:.2f} ms, 821938B8 {:.2f} ms, 82193A20 {:.2f} ms", kValues[i], f,
+            s += std::format(" | batch {}: {:.0f} frames, frame {:.2f} ms, 821938B8 {:.2f} ms, 82193A20 {:.2f} ms", kValues[i], f,
                              frame_ticks[i] * us / 1000.0 / f, t938[i] * us / 1000.0 / f, t3a20[i] * us / 1000.0 / f);
         }
         REXLOG_INFO("LIST BATCH A/B (cumulative){}", s);
@@ -3637,7 +3643,7 @@ PPC_FUNC(sub_82194BD8) {
         if (lines < 400) {
             std::string ls;
             for (int l = 0; l < 4; ++l)
-                ls += fmt::format(" [{} max: fullest {}, frames at max {}]", chunk_order_lists::kMax[l],
+                ls += std::format(" [{} max: fullest {}, frames at max {}]", chunk_order_lists::kMax[l],
                                   chunk_order_lists::max_count[l].exchange(0), chunk_order_lists::full_frames[l].exchange(0));
             REXLOG_INFO("RENDER LISTS 10 s:{} | air budget: size/distance cut {:.4f}, skipped {}", ls,
                         fade_hysteresis::g_budget_k.load(), fade_hysteresis::g_budget_skipped.exchange(0));
@@ -3859,7 +3865,7 @@ bool Original() { return true; }
 uint32_t Block() {
     static const uint32_t block = [] {
         const uint32_t size = 1500 * 36 + 512 * 36 + 256 * 36;
-        const uint32_t b = REX_KERNEL_STATE()->memory()->SystemHeapAlloc(size + 64);
+        const uint32_t b = sr::SystemHeapAlloc(size + 64);
         REXLOG_INFO("Render lists: small lists moved to {:08X} ({} bytes), main list {} entries", b, size,
                     b ? 4768 : 2500);
         return b ? ((b + 15) & ~15u) : 0u;
@@ -3950,8 +3956,8 @@ template <void (*Orig)(PPCContext&, uint8_t*)>
 void ShadowLockGuard(PPCContext& ctx, uint8_t* base, uint32_t lock_off, uint32_t buf_off) {
     static const bool off = FileExists("shadow_lock_fix_off");
     const uint32_t inst = ctx.r3.u32, cs = inst + lock_off;
-    const auto* thread = rex::system::XThread::GetCurrentThread();
-    const uint32_t me = thread ? thread->guest_object() : 0;
+    const auto* thread = rex::kernel::KernelThread::GetCallingThread();
+    const uint32_t me = thread ? thread->GetGuestObject() : 0;
     const uint32_t owner_before = Rd32(base, cs + 24), depth_before = Rd32(base, cs + 20);
     Orig(ctx, base);
     if (off || ctx.r3.u32 || !me || Rd32(base, inst + buf_off) || Rd32(base, cs + 24) != me ||

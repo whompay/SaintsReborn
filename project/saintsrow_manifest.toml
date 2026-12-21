@@ -1,5 +1,7 @@
 # Saints Row (Xbox 360, 2006) - ReXGlue codegen manifest.
 # Paths are relative to this file. setup.ps1 extracts the ISO to dist/game.
+# The build runs codegen (rexglue_project in CMakeLists.txt) when this file or
+# the game executable changes.
 
 [project]
 sdk_version = "0.15.0"
@@ -7,7 +9,7 @@ name = "saintsrow"
 
 [entrypoint]
 file_path = "../dist/game/default.xex"
-out_directory_path = "../build/generated"
+out_directory_path = "generated/default"
 includes = []
 
 [entrypoint.functions]

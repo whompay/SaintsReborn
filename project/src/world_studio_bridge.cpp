@@ -5,11 +5,9 @@
 
 #include <windows.h>
 
-#include <rex/logging.h>
-#include <rex/audio/audio_system.h>
-#include <rex/chrono/clock.h>
-#include <rex/runtime.h>
-#include <rex/system/kernel_state.h>
+#include <rex/logging/log_category.h>
+#include <rex/chrono.h>
+#include <rex/kernel/title_runtime.h>
 
 #include "wml/packfile.h"
 
@@ -136,7 +134,7 @@ bool HostEnvironmentEnabled() {
 }
 
 uint8_t* GuestPtr(uint8_t* base, uint32_t address) {
-  return base + address + (address >= 0xE0000000u ? 0x1000u : 0u);
+  return base + address + SrHostOffset(address);
 }
 
 bool Readable(uint8_t* base, uint32_t address, size_t length) {
@@ -1644,12 +1642,10 @@ void SetAudioPaused(bool pause) {
   static bool audio_paused = false;
   if (audio_paused == pause) return;
   audio_paused = pause;
-  auto* runtime = REX_KERNEL_STATE() ? REX_KERNEL_STATE()->emulator() : nullptr;
-  auto* audio = runtime ? static_cast<rex::audio::AudioSystem*>(runtime->audio_system()) : nullptr;
-  if (!audio) return;
+  if (!REX_RUNTIME()) return;
   // Pause waits for the audio thread; never block the game thread on it.
-  std::thread([audio, pause] {
-    if (pause) audio->Pause(); else audio->Resume();
+  std::thread([pause] {
+    if (auto* runtime = REX_RUNTIME()) runtime->SetAudioPaused(pause);
     REXLOG_INFO("World Studio: audio {}", pause ? "paused" : "resumed");
   }).detach();
 }
@@ -1670,9 +1666,9 @@ void UpdateWorldPause(uint8_t* base) {
       // Game-side real time (mftb / KeQueryPerformanceCounter through the
       // SDK clock) nearly stands still: the cutscene clock runs on it.
       // The clock accumulates, so there is no jump on resume.
-      g_saved_time_scalar = rex::chrono::Clock::guest_time_scalar();
+      g_saved_time_scalar = rex::Clock::GetGuestTimeScalar();
       if (!(g_saved_time_scalar > 0.0) || g_saved_time_scalar > 100.0) g_saved_time_scalar = 1.0;
-      rex::chrono::Clock::set_guest_time_scalar(0.0001);
+      rex::Clock::SetGuestTimeScalar(0.0001);
       SetAudioPaused(true);
       REXLOG_INFO("World Studio: world paused (time divisor was {}, fixed step {} at {})", g_saved_divisor,
                   g_saved_fixed_flag, g_saved_fixed_rate);
@@ -1687,13 +1683,13 @@ void UpdateWorldPause(uint8_t* base) {
       g_clock_a += 33; g_clock_b += 33;
     }
     // Step One Frame: normal time for this frame only.
-    rex::chrono::Clock::set_guest_time_scalar(step ? g_saved_time_scalar : 0.0001);
+    rex::Clock::SetGuestTimeScalar(step ? g_saved_time_scalar : 0.0001);
     HoldCutsceneClock(base);
   } else if (g_world_frozen) {
     WriteF32(base, kTimeDivisor, g_saved_divisor);
     PPC_STORE_U8(kFixedStepFlag, g_saved_fixed_flag);
     WriteF32(base, kFixedStepRate, g_saved_fixed_rate);
-    rex::chrono::Clock::set_guest_time_scalar(g_saved_time_scalar);
+    rex::Clock::SetGuestTimeScalar(g_saved_time_scalar);
     SetAudioPaused(false);
     g_clock_held = false;
     g_world_frozen = false;

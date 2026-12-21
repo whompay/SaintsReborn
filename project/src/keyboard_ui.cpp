@@ -15,8 +15,7 @@
 #include <cstring>
 #include <string>
 
-#include <rex/logging.h>
-#include <rex/ppc/function.h>
+#include <rex/logging/log_category.h>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -24,7 +23,7 @@
 
 namespace {
 
-uint8_t* Host(uint8_t* base, uint32_t a) { return base + a + (a >= 0xE0000000u ? 0x1000u : 0u); }
+uint8_t* Host(uint8_t* base, uint32_t a) { return base + a + SrHostOffset(a); }
 void W32(uint8_t* base, uint32_t a, uint32_t v) {
   const uint32_t be = __builtin_bswap32(v);
   std::memcpy(Host(base, a), &be, 4);

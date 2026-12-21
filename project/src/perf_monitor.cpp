@@ -11,17 +11,21 @@
 #include <unordered_map>
 #include <vector>
 
-#include <rex/logging.h>
-#include <rex/cvar.h>
-#include <rex/filesystem.h>
-#include <rex/graphics/flags.h>
+#include <rex/logging/log_category.h>
+#include <rex/platform/file.h>
+
+#include "sr_settings.h"
 
 #include <filesystem>
 #include <iterator>
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #include <psapi.h>
 #include <tlhelp32.h>
@@ -386,18 +390,18 @@ namespace {
 constexpr int kFpsCaps[] = {30, 60, 90, 120, 0};
 
 std::filesystem::path FpsCapFile() {
-  return rex::filesystem::GetExecutableFolder() / "fps_cap.txt";
+  return AppRoot() / "fps_cap.txt";
 }
 
-// The game presents on the guest's vertical blank, which comes at the video
-// mode's 60 Hz. Above 60, vertical blanks come at the cap's rate instead (as
-// on a faster display) and the limiter paces the frames.
+// The game presents on the guest's vertical blank. With V-Sync on
+// (gpu.vsync), vertical blanks come at the video mode's 60 Hz, or above 60 at
+// the cap's rate (as on a faster display). With V-Sync off the SDK raises one
+// every millisecond and the limiter alone paces the frames.
 void ApplyFpsCap(int cap) {
   g_fps_cap.store(cap, std::memory_order_relaxed);
-  REXCVAR_SET(vsync, true);
   // No cap: vertical blanks every millisecond (the vblank thread's tick), so
   // the game never waits for one; the frame limiter is off.
-  REXCVAR_SET(guest_vblank_rate, cap == 0 ? 1000.0 : cap > 60 ? double(cap) : 0.0);
+  SetSetting("gpu.vblank_rate", std::to_string(cap == 0 ? 1000 : cap > 60 ? cap : 0));
 }
 }  // namespace
 

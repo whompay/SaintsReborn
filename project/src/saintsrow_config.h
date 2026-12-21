@@ -13,8 +13,9 @@
 #define PPC_FUNC(x) extern "C" void x(PPCContext& __restrict ctx, uint8_t* base)
 
 // Guest memory access (base-relative, byte-swapped); aliases of the
-// generated code's REX_LOAD_* / REX_STORE_* macros.
-#define PPC_LOAD_U8(x)      REX_LOAD_U8(x)
+// generated code's REX_LOAD_* / REX_STORE_* macros. A byte load is a value,
+// not the volatile byte itself (so it formats and compares as uint8_t).
+#define PPC_LOAD_U8(x)      static_cast<uint8_t>(REX_LOAD_U8(x))
 #define PPC_LOAD_U16(x)     REX_LOAD_U16(x)
 #define PPC_LOAD_U32(x)     REX_LOAD_U32(x)
 #define PPC_LOAD_U64(x)     REX_LOAD_U64(x)

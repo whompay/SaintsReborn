@@ -19,6 +19,9 @@
 // sub_8228BAB0 like the PC rows in options_menu.cpp.
 
 #include "coop_menu.h"
+#include "sr_call_frame.h"
+#include "sr_online.h"
+#include "sr_runtime.h"
 #include "online_players.h"
 #include "photo_mode.h"
 
@@ -37,11 +40,7 @@
 #include <string>
 #include <vector>
 
-#include <rex/cvar.h>
-#include <rex/hook.h>
-#include <rex/logging.h>
-#include <rex/ppc/function.h>
-#include <rex/system/kernel_state.h>
+#include <rex/logging/log_category.h>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -159,7 +158,7 @@ void StartAfterResume(int action, const std::string& code) {
   g_resume_clock = false;
 }
 
-uint8_t* Host(uint8_t* base, uint32_t a) { return base + a + (a >= 0xE0000000u ? 0x1000u : 0u); }
+uint8_t* Host(uint8_t* base, uint32_t a) { return base + a + SrHostOffset(a); }
 uint32_t R32(uint8_t* base, uint32_t a) {
   uint32_t v;
   std::memcpy(&v, Host(base, a), 4);
@@ -240,7 +239,7 @@ std::string CoopLastJoin() {
 // cvar xam_player_name at start): the name other players see in co-op, System
 // Link and the Xbox Live menus. Up to 15 characters.
 std::string PlayerName() {
-  std::string n = rex::cvar::GetFlagByName("xam_player_name");
+  std::string n = sr::PlayerName();
   return n;
 }
 // Reserved names ("Whompay" and look-alikes, sr_reserved_names.h) only on
@@ -259,7 +258,7 @@ std::string NameRowText() {
   return "Player Name: " + (name.empty() ? std::string("(not set)") : name);
 }
 void SetPlayerName(const std::string& name) {
-  rex::cvar::SetFlagByName("xam_player_name", name);
+  sr::SetPlayerName(name);
   if (FILE* f = std::fopen("player_name.txt", "wb")) {
     std::fwrite(name.data(), 1, name.size(), f);
     std::fclose(f);
@@ -320,7 +319,7 @@ std::string MinPlayersRowText() {
 
 bool EnsureTexts(uint8_t* base) {
   if (g_text[0]) return true;
-  const uint32_t block = REX_KERNEL_STATE()->memory()->SystemHeapAlloc(256 + kInfoChars * 14);
+  const uint32_t block = sr::SystemHeapAlloc(256 + kInfoChars * 14);
   if (!block) return false;
   g_info_text = block + 256;
   W16(base, g_info_text, 0);
@@ -347,7 +346,7 @@ bool EnsureTexts(uint8_t* base) {
 }
 
 bool GuestBool(PPCContext& parent, uint8_t* base, void (*fn)(PPCContext&, uint8_t*), uint32_t arg) {
-  rex::CallFrame frame(parent);
+  sr::CallFrame frame(parent);
   frame.ctx.r3.u64 = arg;
   fn(frame.ctx, base);
   return (frame.ctx.r3.u32 & 0xFF) != 0;
@@ -482,7 +481,7 @@ namespace {
 void ShowDialog(PPCContext& ctx, uint8_t* base, DialogFor why) {
   if (g_dialog_state != DialogState::kClosed) return;
   if (!g_dialog) {
-    const uint32_t block = REX_KERNEL_STATE()->memory()->SystemHeapAlloc(kDialogSize + kTitleSize + kTextSize);
+    const uint32_t block = sr::SystemHeapAlloc(kDialogSize + kTitleSize + kTextSize);
     if (!block) return;
     g_dialog = block;
     g_dialog_title = block + kDialogSize;
@@ -513,7 +512,7 @@ void ShowDialog(PPCContext& ctx, uint8_t* base, DialogFor why) {
   g_dialog_for = why;
   g_dialog_state = DialogState::kOpen;
   g_dialog_open.store(true);
-  rex::CallFrame frame(ctx);
+  sr::CallFrame frame(ctx);
   frame.ctx.r3.u64 = g_dialog;
   frame.ctx.r4.u64 = 0;
   __imp__sub_8229B6C8(frame.ctx, base);
@@ -530,7 +529,7 @@ extern "C" void __imp__sub_822B7D68(PPCContext& ctx, uint8_t* base);
 
 namespace {
 void AddRow(PPCContext& ctx, uint8_t* base, uint32_t text, bool selectable = true) {
-  rex::CallFrame frame(ctx);
+  sr::CallFrame frame(ctx);
   frame.ctx.r3.u64 = text;
   frame.ctx.r4.u64 = 0;  // plain text row
   frame.ctx.r5.u64 = 0;
@@ -595,7 +594,7 @@ uint16_t GameRow(uint16_t list_row) {
 }
 
 void Select(PPCContext& ctx, uint8_t* base, uint32_t row) {
-  rex::CallFrame frame(ctx);
+  sr::CallFrame frame(ctx);
   frame.ctx.r3.u64 = row;
   __imp__sub_8228BE98(frame.ctx, base);
 }
@@ -637,8 +636,8 @@ PPC_FUNC(sub_8228CAD8) {
       AddRow(ctx, base, g_name_text);
       // (Players to Start is in the lobby's GAME list only.)
       // Friends (runtime eos_lan.cpp): this player's code, and Add Friend.
-      rex::cvar::SetFlagByName("online_wanted", "true");
-      g_code_shown = rex::cvar::GetFlagByName("online_friend_code");
+      sr::SetOnlineValue("online_wanted", "true");
+      g_code_shown = sr::OnlineValue("online_friend_code");
       WriteText(base, g_code_text,
                 "Friend Code: " + (g_code_shown.empty() ? std::string("connecting...") : g_code_shown), kInfoChars * 2);
       AddRow(ctx, base, g_code_text, false);
@@ -687,11 +686,11 @@ namespace {
 bool CoopTabOn(uint8_t* base) { return Host(base, kMultiplayerFlag)[0] == 0 && CoopLoaded(); }
 
 void Call0(PPCContext& parent, uint8_t* base, void (*fn)(PPCContext&, uint8_t*)) {
-  rex::CallFrame frame(parent);
+  sr::CallFrame frame(parent);
   fn(frame.ctx, base);
 }
 void Call1(PPCContext& parent, uint8_t* base, void (*fn)(PPCContext&, uint8_t*), uint64_t r3) {
-  rex::CallFrame frame(parent);
+  sr::CallFrame frame(parent);
   frame.ctx.r3.u64 = r3;
   fn(frame.ctx, base);
 }
@@ -705,7 +704,7 @@ void BuildCoopTab(PPCContext& ctx, uint8_t* base) {
   W32(base, 0x82FFE3E0u, 0x8203C19Cu);  // as OPTIONS in the story (no subtitle)
   Host(base, 0x82FFE3DCu)[0] = 0;
   {
-    rex::CallFrame frame(ctx);
+    sr::CallFrame frame(ctx);
     frame.ctx.r3.u64 = 0;
     frame.ctx.r4.u64 = 0;
     frame.ctx.r5.u64 = 0;
@@ -746,7 +745,7 @@ void BuildCoopTab(PPCContext& ctx, uint8_t* base) {
     float f;
     const uint32_t bits = R32(base, 0x820875ECu);
     std::memcpy(&f, &bits, 4);
-    rex::CallFrame frame(ctx);
+    sr::CallFrame frame(ctx);
     frame.ctx.r3.u64 = 0xFFFFFFFFFFFFFFFFull;
     frame.ctx.r4.u64 = 0xFFFFFFFFFFFFFFFFull;
     frame.ctx.r6.u64 = 1;
@@ -790,7 +789,7 @@ void UpdateCoopTab(PPCContext& ctx, uint8_t* base) {
           const Action a = g_pause_actions[size_t(row)];
           REXLOG_INFO("Co-op menu: {}", a == kHost ? "host" : a == kJoin ? "join" : a == kName ? "name" : a == kZombies ? "zombies" : "end");
           {
-            rex::CallFrame frame(ctx);
+            sr::CallFrame frame(ctx);
             frame.ctx.r3.u64 = R32(base, 0x827B05B8u);  // the menu's select sound
             frame.ctx.r4.u64 = 1;
             frame.ctx.r5.u64 = 1;
@@ -832,7 +831,7 @@ PPC_FUNC(sub_822903E8) {
   if (!EnsureTexts(base)) return;
   for (uint32_t i = 0; i < 4; ++i)
     W32(base, kMenuTable + kCoopId * 16 + i * 4, R32(base, kMenuTable + kOptionsId * 16 + i * 4));
-  rex::CallFrame frame(ctx);
+  sr::CallFrame frame(ctx);
   frame.ctx.r3.u64 = g_text[kTabLabel];
   frame.ctx.r4.u64 = 0;
   frame.ctx.r5.u64 = kCoopId;
@@ -864,7 +863,7 @@ PPC_FUNC(sub_822B7D68) {
     if (menu && int(R16(base, menu + 62)) == g_photo_row && g_photo_row < int(R16(base, menu + 58)) &&
         Host(base, menu + 64 + uint32_t(g_photo_row))[0] && ConfirmPressed(ctx, base)) {
       {
-        rex::CallFrame frame(ctx);
+        sr::CallFrame frame(ctx);
         frame.ctx.r3.u64 = R32(base, 0x827B05B8u);  // the menu's select sound
         frame.ctx.r4.u64 = 1;
         frame.ctx.r5.u64 = 1;
@@ -911,7 +910,7 @@ PPC_FUNC(sub_82349018) {
         g_name_changed = false;
         g_mp_reselect = true;
         W32(base, kMenuRequested, kMpOptionsId);  // build the list again (new name)
-      } else if (rex::cvar::GetFlagByName("online_friend_code") != g_code_shown) {
+      } else if (sr::OnlineValue("online_friend_code") != g_code_shown) {
         W32(base, kMenuRequested, kMpOptionsId);  // the friend code arrived: show it
       } else if (g_mp_minp_row >= 0 && R16(base, menu + 62) == uint16_t(g_mp_minp_row) &&
                  MainConfirmPressed(ctx, base)) {
@@ -922,7 +921,7 @@ PPC_FUNC(sub_82349018) {
         SetMinPlayers(v);
         ApplyMinPlayers(base);
         {
-          rex::CallFrame frame(ctx);
+          sr::CallFrame frame(ctx);
           frame.ctx.r3.u64 = R32(base, 0x827B05B8u);  // the menu's select sound
           frame.ctx.r4.u64 = 1;
           frame.ctx.r5.u64 = 1;
@@ -935,7 +934,7 @@ PPC_FUNC(sub_82349018) {
       } else if (g_mp_add_row >= 0 && R16(base, menu + 62) == uint16_t(g_mp_add_row) && MainConfirmPressed(ctx, base)) {
         REXLOG_INFO("Co-op menu: add friend (multiplayer options)");
         {
-          rex::CallFrame frame(ctx);
+          sr::CallFrame frame(ctx);
           frame.ctx.r3.u64 = R32(base, 0x827B05B8u);  // the menu's select sound
           frame.ctx.r4.u64 = 1;
           frame.ctx.r5.u64 = 1;
@@ -946,7 +945,7 @@ PPC_FUNC(sub_82349018) {
       } else if (R16(base, menu + 62) == uint16_t(g_mp_name_row) && MainConfirmPressed(ctx, base)) {
         REXLOG_INFO("Co-op menu: name (multiplayer options)");
         {
-          rex::CallFrame frame(ctx);
+          sr::CallFrame frame(ctx);
           frame.ctx.r3.u64 = R32(base, 0x827B05B8u);  // the menu's select sound
           frame.ctx.r4.u64 = 1;
           frame.ctx.r5.u64 = 1;
@@ -1009,7 +1008,7 @@ uint32_t g_lobby_selectors_menu = 0;
 bool EnsureLobbyItems(uint8_t* base) {
   for (auto& sel : g_lobby_selectors) {
     if (sel.item) continue;
-    const uint32_t block = REX_KERNEL_STATE()->memory()->SystemHeapAlloc(kSelectorSize + 64 + uint32_t(sel.choices.size()) * 16);
+    const uint32_t block = sr::SystemHeapAlloc(kSelectorSize + 64 + uint32_t(sel.choices.size()) * 16);
     if (!block) return false;
     sel.item = block;
     sel.label_text = block + kSelectorSize;
@@ -1049,7 +1048,7 @@ PPC_FUNC(sub_82399828) {
     if (row >= 64) break;
     BuildLobbyItem(base, sel);
     W32(base, kLobbyRowTypes + uint32_t(row) * 4, 3);
-    rex::CallFrame frame(ctx);
+    sr::CallFrame frame(ctx);
     frame.ctx.r3.u64 = sel.label_text;
     frame.ctx.r4.u64 = sel.item;
     frame.ctx.r5.u64 = 0;
@@ -1110,7 +1109,7 @@ void ShowZombieMode(uint8_t* base, bool on) {
   const uint32_t i = R32(base, g_mode_item + 788);
   if (on) {
     if (!g_zombies_label) {
-      g_zombies_label = REX_KERNEL_STATE()->memory()->SystemHeapAlloc(32);
+      g_zombies_label = sr::SystemHeapAlloc(32);
       if (!g_zombies_label) return;
       WriteText(base, g_zombies_label, "Zombies", 32);
     }
@@ -1282,7 +1281,7 @@ PPC_FUNC(sub_823963D0) {
         if (sel.row < 0 || int(R16(base, menu + 58)) <= sel.row) continue;
         if (RowItemAt(base, menu, sel.row) != sel.item) continue;  // a sub page uses the list now
         if (cursor == sel.row && (left || right)) {
-          rex::CallFrame frame(ctx);
+          sr::CallFrame frame(ctx);
           frame.ctx.r3.u64 = sel.item;
           frame.ctx.r4.u64 = 1;
           if (left) __imp__sub_82292CC8(frame.ctx, base);
@@ -1325,7 +1324,7 @@ uint32_t ZombieText(uint8_t* base, int which) {
       "Zombies: Survive the rounds - every hit on a zombie earns points!"};
   if (!texts[which]) {
     const uint32_t size = uint32_t(std::strlen(kTexts[which]) + 1) * 2;
-    texts[which] = REX_KERNEL_STATE()->memory()->SystemHeapAlloc(size);
+    texts[which] = sr::SystemHeapAlloc(size);
     if (texts[which]) WriteText(base, texts[which], kTexts[which], size * 2);
   }
   return texts[which];
@@ -1342,7 +1341,7 @@ uint32_t DynamicText(uint8_t* base, int slot, const std::string& text) {
   static std::string shown[4];
   constexpr uint32_t kChars = 64;
   if (slot < 0 || slot >= 4) return 0;
-  if (!buf[slot]) buf[slot] = REX_KERNEL_STATE()->memory()->SystemHeapAlloc(kChars * 2);
+  if (!buf[slot]) buf[slot] = sr::SystemHeapAlloc(kChars * 2);
   if (!buf[slot]) return 0;
   if (shown[slot] != text) {
     WriteText(base, buf[slot], text.substr(0, kChars - 1).c_str(), kChars * 2);
@@ -1498,7 +1497,7 @@ void SoloStartPoll(uint8_t* base) {
       next_merge = now + std::chrono::seconds(2);
       using MergeFn = int (*)();
       static const MergeFn merge = [] {
-        HMODULE m = GetModuleHandleW(L"rexruntime.dll");
+        HMODULE m = GetModuleHandleW(nullptr);
         return m ? reinterpret_cast<MergeFn>(GetProcAddress(m, "SrMatchmakingMerge")) : nullptr;
       }();
       if (merge && merge()) return;
@@ -1649,7 +1648,7 @@ void DialogDone(bool ok) {
   for (char c : g_typed)
     if (c != ' ') code += c;
   if (g_dialog_for == DialogFor::kFriend) {
-    if (ok && !code.empty()) rex::cvar::SetFlagByName("online_friend_add", code);
+    if (ok && !code.empty()) sr::SetOnlineValue("online_friend_add", code);
     REXLOG_INFO("Co-op menu: friend code box {}", ok && !code.empty() ? "sent" : "cancelled");
     g_dialog_for = DialogFor::kNone;
     return;
@@ -1703,7 +1702,7 @@ PPC_FUNC(sub_8229F288) {
       std::memcpy(&fade, Host(base, object + 600), 4);
       const uint8_t shown = Host(base, object + 597)[0];
       WriteText(base, g_dialog_text, DialogBody(), kTextSize);
-      rex::CallFrame frame(ctx);
+      sr::CallFrame frame(ctx);
       frame.ctx.r3.u64 = object;
       __imp__sub_8229EF58(frame.ctx, base);
       std::memcpy(Host(base, object + 600), &fade, 4);

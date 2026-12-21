@@ -1,14 +1,16 @@
-# SDK v0.15 port, stage 2: codegen with rexglue v0.15 and build project/ (the
-# game with the port's own host code) against the SDK from build_sdk.ps1.
+# SDK v0.15 port, stage 2: build project/ (the game with the port's own host
+# code) against the SDK from build_sdk.ps1, the way setup.ps1 configures it.
 # Usage: powershell -File tools\sdk015\build_project.ps1 -Game <folder with default.xex>
-#            [-CodegenOnly] [-Reconfigure] [-Target <cmake target>]
+#            [-Reconfigure] [-Target <cmake target>]
 #
-# Writes build\sdk015-project\ (manifest copy, generated code) and
-# build\sdk015-project\out\ (the build, saintsrow.exe and the SDK DLLs).
-# Nothing outside build\ is changed. Waits while another game or build runs.
+# The build runs codegen itself (project/saintsrow_manifest.toml reads
+# dist\game\default.xex and writes build\generated\default); -Game's
+# default.xex is copied to the worktree's dist\game (git-ignored) when it is
+# missing or differs. The build folder is build\sdk015-project\game.
+# Nothing outside dist\game and build\ is changed. Waits while another game or
+# build runs.
 param(
     [Parameter(Mandatory = $true)][string]$Game,
-    [switch]$CodegenOnly,
     [switch]$Reconfigure,
     [string]$Target = ""
 )
@@ -17,10 +19,8 @@ param(
 $ErrorActionPreference = "Continue"  # native tools write warnings to stderr
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $Install = Join-Path $Root "build\rexglue-sdk-v015-install"
-$Work = Join-Path $Root "build\sdk015-project"
-$Out = Join-Path $Work "out"
-$Rexglue = Join-Path $Install "bin\rexglue.exe"
-if (-not (Test-Path $Rexglue)) { throw "SDK not installed; run build_sdk.ps1 first" }
+$Out = Join-Path $Root "build\sdk015-project\game"
+if (-not (Test-Path (Join-Path $Install "bin\rexglue.exe"))) { throw "SDK not installed; run build_sdk.ps1 first" }
 $Xex = Join-Path (Resolve-Path $Game).Path "default.xex"
 if (-not (Test-Path $Xex)) { throw "default.xex not found in $Game" }
 
@@ -31,37 +31,18 @@ while (Get-Process -Name saintsrow, saintsrow_compat, ninja, clang, "clang++", l
     Start-Sleep -Seconds 10
 }
 
-# Manifest: the project's own, with this game path and an output folder in
-# build\. Codegen runs only when the manifest copy or the SDK changed.
-New-Item -ItemType Directory -Force $Work | Out-Null
-$manifest = Get-Content -Raw (Join-Path $Root "config\saintsrow_manifest.toml")
-$manifest = $manifest -replace '(?m)^file_path = .*$', "file_path = `"$($Xex.Replace('\', '/'))`""
-$manifest = $manifest -replace '(?m)^out_directory_path = .*$', 'out_directory_path = "generated"'
-$manifestPath = Join-Path $Work "saintsrow_manifest.toml"
-$key = $manifest + "`n" + (Get-Item $Rexglue).LastWriteTimeUtc.Ticks
-$keyPath = Join-Path $Work "codegen.key"
-$generated = Join-Path $Work "generated"
-if (-not (Test-Path (Join-Path $generated "sources.cmake")) -or -not (Test-Path $keyPath) -or
-    (Get-Content -Raw $keyPath) -ne $key) {
-    [IO.File]::WriteAllText($manifestPath, $manifest)  # UTF-8, no BOM
-    $t0 = Get-Date
-    Push-Location $Work
-    & $Rexglue codegen $manifestPath 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath (Join-Path $Work "codegen.log")
-    $code = $LASTEXITCODE
-    Pop-Location
-    if ($code -ne 0) { throw "codegen failed (exit $code)" }
-    [IO.File]::WriteAllText($keyPath, $key)
-    Write-Host ("codegen: {0:n0} s" -f ((Get-Date) - $t0).TotalSeconds)
-} else {
-    Write-Host "codegen: up to date"
+$localXex = Join-Path $Root "dist\game\default.xex"
+if (-not (Test-Path $localXex) -or (Get-FileHash $localXex).Hash -ne (Get-FileHash $Xex).Hash) {
+    New-Item -ItemType Directory -Force (Split-Path $localXex) | Out-Null
+    Copy-Item -Force $Xex $localXex
+    Write-Host "copied $Xex to $localXex"
 }
-if ($CodegenOnly) { return }
 
-$env:CMAKE_PREFIX_PATH = $Install
+$env:REXSDK = $Install
 if ($Reconfigure -or -not (Test-Path (Join-Path $Out "build.ninja"))) {
     cmake -S (Join-Path $Root "project") -B $Out -G Ninja -DCMAKE_BUILD_TYPE=Release `
         -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ "-Drexglue_DIR=$Install\lib\cmake\rexglue" `
-        "-DSR_GENERATED_DIR=$generated"
+        -DCMAKE_FIND_PACKAGE_NO_PACKAGE_REGISTRY=ON
     if ($LASTEXITCODE -ne 0) { throw "configure failed" }
 }
 $t0 = Get-Date

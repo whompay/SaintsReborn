@@ -12,11 +12,15 @@
 #include <unordered_map>
 #include <vector>
 
-#include <rex/logging.h>
+#include <rex/logging/log_category.h>
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #include <tlhelp32.h>
 #include <timeapi.h>
@@ -95,8 +99,8 @@ void LoadModules() {
     g_modules.push_back(std::move(m));
   }
   CloseHandle(snap);
-  for (const PPCFuncMapping* f = PPCFuncMappings; f->host; ++f) {
-    g_guest.emplace_back(uintptr_t(f->host), uint32_t(f->guest));
+  for (const PPCFuncMapping* f = kPPCFuncMappings; f->host; ++f) {
+    g_guest.emplace_back(uintptr_t(f->host), uint32_t(f->address));
   }
   std::sort(g_guest.begin(), g_guest.end());
   LoadMap();
@@ -309,12 +313,13 @@ void Loop() {
         return n.rfind("sub_", 0) == 0 || n.rfind("exe!__imp__sub_", 0) == 0;
       };
       if (!is_game(leaf)) {
-        // The nearest runtime (rexruntime) frame says which kernel service
-        // it was; the nearest game function says who asked for it.
+        // The nearest SDK kernel / XAM frame says which kernel service it
+        // was; the nearest game function says who asked for it.
         const std::string* runtime = nullptr;
         for (int i = 1; i < n; ++i) {
           const std::string& s = name_of(frames[i]);
-          if (!runtime && s.rfind("rexruntime.dll!", 0) == 0 && s.find("HostToGuest") == std::string::npos &&
+          if (!runtime && (s.rfind("rexkernel.dll!", 0) == 0 || s.rfind("rexxam.dll!", 0) == 0) &&
+              s.find("HostToGuest") == std::string::npos &&
               s.find("thread::Wait") == std::string::npos)
             runtime = &s;
           if (is_game(s)) {

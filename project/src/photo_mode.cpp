@@ -18,12 +18,9 @@
 #include <shlobj.h>
 #include <wincodec.h>
 
-#include <rex/audio/audio_system.h>
-#include <rex/chrono/clock.h>
-#include <rex/logging.h>
-#include <rex/ppc/function.h>
-#include <rex/runtime.h>
-#include <rex/system/kernel_state.h>
+#include <rex/chrono.h>
+#include <rex/kernel/title_runtime.h>
+#include <rex/logging/log_category.h>
 
 #include <algorithm>
 #include <atomic>
@@ -201,18 +198,16 @@ void SetAudioPaused(bool pause) {
   static bool paused = false;
   if (paused == pause) return;
   paused = pause;
-  auto* runtime = REX_KERNEL_STATE() ? REX_KERNEL_STATE()->emulator() : nullptr;
-  auto* audio = runtime ? static_cast<rex::audio::AudioSystem*>(runtime->audio_system()) : nullptr;
-  if (!audio) return;
+  if (!REX_RUNTIME()) return;
   // Pause waits for the audio thread: never block the game thread on it.
-  std::thread([audio, pause] {
-    if (pause) audio->Pause(); else audio->Resume();
+  std::thread([pause] {
+    if (auto* runtime = REX_RUNTIME()) runtime->SetAudioPaused(pause);
   }).detach();
 }
 
 template <class F>
 F GpuFunction(const char* name) {
-  HMODULE gpu = GetModuleHandleW(L"rexgpu-xenos.dll");
+  HMODULE gpu = GetModuleHandleW(L"rexgpu-xenos-d3d12.dll");
   return gpu ? reinterpret_cast<F>(reinterpret_cast<void*>(GetProcAddress(gpu, name))) : nullptr;
 }
 void SendLook(const float* v) {
@@ -366,7 +361,7 @@ void Start(uint8_t* base) {
   g_saved_fixed_flag = PPC_LOAD_U8(kFixedStepFlag);
   const float rate = ReadF32(base, kFixedStepRate);
   g_saved_fixed_rate = std::isfinite(rate) && rate > 0 && rate < 100000 ? rate : 30.0f;
-  g_saved_scalar = rex::chrono::Clock::guest_time_scalar();
+  g_saved_scalar = rex::Clock::GetGuestTimeScalar();
   if (!(g_saved_scalar > 0.0) || g_saved_scalar > 100.0) g_saved_scalar = 1.0;
   Trace("start: saved divisor %.3f fixed %d rate %.1f scalar %.4f, look from %s", g_saved_divisor, int(g_saved_fixed_flag),
         g_saved_fixed_rate, g_saved_scalar, g_base_from_mod ? "a mod" : "neutral");
@@ -396,7 +391,7 @@ void Stop(uint8_t* base, const char* why) {
   WriteF32(base, kTimeDivisor, g_saved_divisor);
   PPC_STORE_U8(kFixedStepFlag, g_saved_fixed_flag);
   WriteF32(base, kFixedStepRate, g_saved_fixed_rate);
-  rex::chrono::Clock::set_guest_time_scalar(g_saved_scalar);
+  rex::Clock::SetGuestTimeScalar(g_saved_scalar);
   PPC_STORE_U8(kHudVisible, g_saved_hud);
   WriteF32(base, kCamera + 188, g_fov_game);
   SetAudioPaused(false);
@@ -515,7 +510,7 @@ void Update(uint8_t* base) {
       g_capture_since = now;
       g_flash_at = now;
     } else {
-      Notice("Photos need the updated rexgpu-xenos.dll", 3.0);
+      Notice("Photos need the updated rexgpu-xenos-d3d12.dll", 3.0);
     }
   }
   std::memcpy(g_prev_keys, keys, sizeof(keys));
@@ -641,7 +636,7 @@ void Step(uint8_t* base) {
   WriteF32(base, kTimeDivisor, 100000.0f);  // game time stands still
   PPC_STORE_U8(kFixedStepFlag, 1);
   WriteF32(base, kFixedStepRate, 1000000.0f);
-  rex::chrono::Clock::set_guest_time_scalar(0.0001);
+  rex::Clock::SetGuestTimeScalar(0.0001);
   PPC_STORE_U8(kHudVisible, 0);
   WriteCamera(base);
 }

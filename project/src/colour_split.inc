@@ -52,11 +52,11 @@ bool CheckDevices(uint8_t* base) {
     const uint32_t objs[6] = {0x838EB3E0u, 0x838EC950u, 0x838EC950u + 5456, 0x838EC950u + 2 * 5456, 0x838F0960u, 0x838F0960u + 5456};
     const char* names[6] = {"A0 (colour)", "B0", "B1", "B2", "C0", "C1"};
     uint32_t dev[6];
-    std::string s = fmt::format("render thread default device {:08X}", Rd32(base, 0x837103A0u));
+    std::string s = std::format("render thread default device {:08X}", Rd32(base, 0x837103A0u));
     for (int i = 0; i < 6; ++i) {
         const uint32_t idx = Rd32(base, objs[i] + 5432);
         dev[i] = DeviceOf(base, idx);
-        s += fmt::format(" | {} handle {:08X} ctx {} device {:08X}", names[i], Rd32(base, objs[i] + 5428), idx, dev[i]);
+        s += std::format(" | {} handle {:08X} ctx {} device {:08X}", names[i], Rd32(base, objs[i] + 5428), idx, dev[i]);
     }
     const bool ok = dev[4] && dev[5] && dev[4] != dev[0] && dev[5] != dev[0] && dev[4] != dev[5] &&
                     dev[4] != Rd32(base, 0x837103A0u) && dev[5] != Rd32(base, 0x837103A0u);
@@ -119,7 +119,7 @@ loc_82191370:
 	// addi r9,r9,8
 	ctx.r9.s64 = ctx.r9.s64 + 8;
 	// cmplwi cr6,r10,0
-	ctx.cr6.compare<uint32_t>(ctx.r10.u32, 0, ctx.xer);
+	ctx.cr6.Compare<uint32_t>(ctx.r10.u32, 0, ctx.xer);
 	// bne cr6,0x82191370
 	if (!ctx.cr6.eq) goto loc_82191370;
 	// bl 0x8219e230
@@ -177,7 +177,7 @@ loc_82191370:
 	// lbz r11,27799(r11)
 	ctx.r11.u64 = REX_LOAD_U8(ctx.r11.u32 + 27799);
 	// cmplwi cr6,r11,0
-	ctx.cr6.compare<uint32_t>(ctx.r11.u32, 0, ctx.xer);
+	ctx.cr6.Compare<uint32_t>(ctx.r11.u32, 0, ctx.xer);
 	// beq cr6,0x821913f0
 	if (ctx.cr6.eq) goto loc_821913F0;
 	// li r11,1
@@ -190,14 +190,14 @@ loc_821913F0:
 	// addi r25,r11,-10636
 	ctx.r25.s64 = ctx.r11.s64 + -10636;
 	// lfs f1,200(r25)
-	ctx.fpscr.disableFlushMode();
+	ctx.fpscr.DisableFlushMode();
 	temp.u32 = REX_LOAD_U32(ctx.r25.u32 + 200);
 	ctx.f1.f64 = double(temp.f32);
 	// bl 0x82631bf0
 	ctx.lr = 0x82191400;
 	sub_82631BF0(ctx, base);
 	// lfs f1,204(r25)
-	ctx.fpscr.disableFlushMode();
+	ctx.fpscr.DisableFlushMode();
 	temp.u32 = REX_LOAD_U32(ctx.r25.u32 + 204);
 	ctx.f1.f64 = double(temp.f32);
 	// bl 0x82631dc8
@@ -210,7 +210,7 @@ loc_821913F0:
 	// lwz r11,-10392(r23)
 	ctx.r11.s64 = colour_split::FirstCount(REX_LOAD_U32(ctx.r23.u32 + -10392));  // PATCH: entries in this job's range
 	// cmpwi cr6,r11,0
-	ctx.cr6.compare<int32_t>(ctx.r11.s32, 0, ctx.xer);
+	ctx.cr6.Compare<int32_t>(ctx.r11.s32, 0, ctx.xer);
 	// ble cr6,0x8219158c
 	if (!ctx.cr6.gt) goto loc_8219158C;
 	// lis r11,-31860
@@ -233,7 +233,7 @@ loc_82191438:
 	// lbz r11,4(r28)
 	ctx.r11.u64 = REX_LOAD_U8(ctx.r28.u32 + 4);
 	// cmplwi cr6,r11,0
-	ctx.cr6.compare<uint32_t>(ctx.r11.u32, 0, ctx.xer);
+	ctx.cr6.Compare<uint32_t>(ctx.r11.u32, 0, ctx.xer);
 	// beq cr6,0x82191578
 	if (ctx.cr6.eq) goto loc_82191578;
 	// lwz r11,0(r28)
@@ -241,13 +241,13 @@ loc_82191438:
 	// rlwinm r10,r11,0,9,9
 	ctx.r10.u64 = __builtin_rotateleft64(ctx.r11.u32 | (ctx.r11.u64 << 32), 0) & 0x400000;
 	// cmplwi cr6,r10,0
-	ctx.cr6.compare<uint32_t>(ctx.r10.u32, 0, ctx.xer);
+	ctx.cr6.Compare<uint32_t>(ctx.r10.u32, 0, ctx.xer);
 	// bne cr6,0x82191578
 	if (!ctx.cr6.eq) goto loc_82191578;
 	// rlwinm r10,r11,0,25,25
 	ctx.r10.u64 = __builtin_rotateleft64(ctx.r11.u32 | (ctx.r11.u64 << 32), 0) & 0x40;
 	// cmplwi cr6,r10,0
-	ctx.cr6.compare<uint32_t>(ctx.r10.u32, 0, ctx.xer);
+	ctx.cr6.Compare<uint32_t>(ctx.r10.u32, 0, ctx.xer);
 	// bne cr6,0x82191578
 	if (!ctx.cr6.eq) goto loc_82191578;
 	// lbz r10,16(r28)
@@ -255,7 +255,7 @@ loc_82191438:
 	// rlwinm r10,r10,0,26,26
 	ctx.r10.u64 = __builtin_rotateleft64(ctx.r10.u32 | (ctx.r10.u64 << 32), 0) & 0x20;
 	// cmplwi cr6,r10,0
-	ctx.cr6.compare<uint32_t>(ctx.r10.u32, 0, ctx.xer);
+	ctx.cr6.Compare<uint32_t>(ctx.r10.u32, 0, ctx.xer);
 	// bne cr6,0x82191578
 	if (!ctx.cr6.eq) goto loc_82191578;
 	// lbz r10,-1585(r26)
@@ -263,18 +263,18 @@ loc_82191438:
 	// rlwinm r30,r11,21,30,31
 	ctx.r30.u64 = __builtin_rotateleft64(ctx.r11.u32 | (ctx.r11.u64 << 32), 21) & 0x3;
 	// cmplwi cr6,r10,0
-	ctx.cr6.compare<uint32_t>(ctx.r10.u32, 0, ctx.xer);
+	ctx.cr6.Compare<uint32_t>(ctx.r10.u32, 0, ctx.xer);
 	// bne cr6,0x82191488
 	if (!ctx.cr6.eq) goto loc_82191488;
 	// cmpwi cr6,r30,0
-	ctx.cr6.compare<int32_t>(ctx.r30.s32, 0, ctx.xer);
+	ctx.cr6.Compare<int32_t>(ctx.r30.s32, 0, ctx.xer);
 	// bne cr6,0x82191578
 	if (!ctx.cr6.eq) goto loc_82191578;
 loc_82191488:
 	// rlwinm r11,r11,0,24,24
 	ctx.r11.u64 = __builtin_rotateleft64(ctx.r11.u32 | (ctx.r11.u64 << 32), 0) & 0x80;
 	// cmplwi cr6,r11,0
-	ctx.cr6.compare<uint32_t>(ctx.r11.u32, 0, ctx.xer);
+	ctx.cr6.Compare<uint32_t>(ctx.r11.u32, 0, ctx.xer);
 	// beq cr6,0x821914e8
 	if (ctx.cr6.eq) goto loc_821914E8;
 	// lwz r11,0(r26)
@@ -294,7 +294,7 @@ loc_82191488:
 	// xori r11,r11,1
 	ctx.r11.u64 = ctx.r11.u64 ^ 1;
 	// cmplwi cr6,r11,0
-	ctx.cr6.compare<uint32_t>(ctx.r11.u32, 0, ctx.xer);
+	ctx.cr6.Compare<uint32_t>(ctx.r11.u32, 0, ctx.xer);
 	// lwzx r11,r29,r27
 	ctx.r11.u64 = REX_LOAD_U32(ctx.r29.u32 + ctx.r27.u32);
 	// beq cr6,0x821914dc
@@ -351,7 +351,7 @@ loc_821914E8:
 	// clrlwi r11,r3,24
 	ctx.r11.u64 = ctx.r3.u32 & 0xFF;
 	// cmplwi cr6,r11,0
-	ctx.cr6.compare<uint32_t>(ctx.r11.u32, 0, ctx.xer);
+	ctx.cr6.Compare<uint32_t>(ctx.r11.u32, 0, ctx.xer);
 	// beq cr6,0x82191524
 	if (ctx.cr6.eq) goto loc_82191524;
 	// addi r21,r21,1
@@ -362,7 +362,7 @@ loc_82191524:
 	// rlwinm r11,r11,0,24,24
 	ctx.r11.u64 = __builtin_rotateleft64(ctx.r11.u32 | (ctx.r11.u64 << 32), 0) & 0x80;
 	// cmplwi cr6,r11,0
-	ctx.cr6.compare<uint32_t>(ctx.r11.u32, 0, ctx.xer);
+	ctx.cr6.Compare<uint32_t>(ctx.r11.u32, 0, ctx.xer);
 	// beq cr6,0x82191578
 	if (ctx.cr6.eq) goto loc_82191578;
 	// lwz r11,0(r26)
@@ -380,7 +380,7 @@ loc_82191524:
 	// xori r11,r11,1
 	ctx.r11.u64 = ctx.r11.u64 ^ 1;
 	// cmplwi cr6,r11,0
-	ctx.cr6.compare<uint32_t>(ctx.r11.u32, 0, ctx.xer);
+	ctx.cr6.Compare<uint32_t>(ctx.r11.u32, 0, ctx.xer);
 	// beq cr6,0x82191564
 	if (ctx.cr6.eq) goto loc_82191564;
 	// li r4,1
@@ -410,14 +410,14 @@ loc_82191578:
 	// addi r28,r28,36
 	ctx.r28.s64 = ctx.r28.s64 + 36;
 	// cmpw cr6,r31,r11
-	ctx.cr6.compare<int32_t>(ctx.r31.s32, ctx.r11.s32, ctx.xer);
+	ctx.cr6.Compare<int32_t>(ctx.r31.s32, ctx.r11.s32, ctx.xer);
 	// blt cr6,0x82191438
 	if (ctx.cr6.lt) goto loc_82191438;
 loc_8219158C:
 	// lbz r11,80(r1)
 	ctx.r11.u64 = REX_LOAD_U8(ctx.r1.u32 + 80);
 	// cmplwi cr6,r11,0
-	ctx.cr6.compare<uint32_t>(ctx.r11.u32, 0, ctx.xer);
+	ctx.cr6.Compare<uint32_t>(ctx.r11.u32, 0, ctx.xer);
 	// beq cr6,0x821915a0
 	if (ctx.cr6.eq) goto loc_821915A0;
 	// bl 0x82631cf0
@@ -430,7 +430,7 @@ loc_821915A0:
 	// lbz r31,81(r1)
 	ctx.r31.u64 = REX_LOAD_U8(ctx.r1.u32 + 81);
 	// cmplwi cr6,r31,0
-	ctx.cr6.compare<uint32_t>(ctx.r31.u32, 0, ctx.xer);
+	ctx.cr6.Compare<uint32_t>(ctx.r31.u32, 0, ctx.xer);
 	// beq cr6,0x821915b8
 	if (ctx.cr6.eq) goto loc_821915B8;
 	// li r4,1
@@ -451,7 +451,7 @@ loc_821915B8:
 	ctx.lr = 0x821915C4;
 	sub_8219EF10(ctx, base);
 	// cmplwi cr6,r31,0
-	ctx.cr6.compare<uint32_t>(ctx.r31.u32, 0, ctx.xer);
+	ctx.cr6.Compare<uint32_t>(ctx.r31.u32, 0, ctx.xer);
 	// beq cr6,0x821915d8
 	if (ctx.cr6.eq) goto loc_821915D8;
 	// li r4,1
@@ -516,7 +516,7 @@ bool Submit(PPCContext& ctx, uint8_t* base) {
     if (!CheckDevices(base)) return false;
     if (!EnsureCmdMem(ctx, base)) return false;
     if (!slot_b) {
-        slot_b = REX_KERNEL_STATE()->memory()->SystemHeapAlloc(16);
+        slot_b = sr::SystemHeapAlloc(16);
         if (!slot_b) return false;
         Wr32(base, slot_b, 0);
     }
@@ -607,7 +607,7 @@ bool Half(PPCContext& ctx, uint8_t* base) {
                 std::string d;
                 for (size_t o = 0; o < 184; o += 4) {
                     uint32_t x, y; std::memcpy(&x, &snap_x[0][o], 4); std::memcpy(&y, &snap_x[1][o], 4);
-                    d += fmt::format(" +{}:{:08X}/{:08X}", o, __builtin_bswap32(x), __builtin_bswap32(y));
+                    d += std::format(" +{}:{:08X}/{:08X}", o, __builtin_bswap32(x), __builtin_bswap32(y));
                 }
                 REXLOG_INFO("COLOUR SPLIT command buffer descriptors A/C:{}", d);
             }
@@ -620,7 +620,7 @@ bool Half(PPCContext& ctx, uint8_t* base) {
                 std::string d; int n = 0;
                 for (size_t o = 0; o + 4 <= a.size(); o += 4) {
                     uint32_t x, y; std::memcpy(&x, &a[o], 4); std::memcpy(&y, &c[o], 4);
-                    if (x != y) { if (n < 150) d += fmt::format(" +{}:{:08X}/{:08X}", o, __builtin_bswap32(x), __builtin_bswap32(y)); ++n; }
+                    if (x != y) { if (n < 150) d += std::format(" +{}:{:08X}/{:08X}", o, __builtin_bswap32(x), __builtin_bswap32(y)); ++n; }
                 }
                 REXLOG_INFO("COLOUR SPLIT DIFF after begin, {} A/C ({} words differ):{}", w ? "DEVICE (offsets from +9984)" : "render struct", n, d);
             }

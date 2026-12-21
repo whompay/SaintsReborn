@@ -108,10 +108,10 @@ int CompareTo(size_t at, std::string* detail, std::map<std::string, uint64_t>* o
             if (std::memcmp(a + o, b + o, 4)) {
                 if (detail && bad < 4) {
                     u32 x, y; std::memcpy(&x, a + o, 4); std::memcpy(&y, b + o, 4);
-                    *detail += fmt::format(" {}+{} native {:08X} orig {:08X}", RegionName(r), o, __builtin_bswap32(x), __builtin_bswap32(y));
+                    *detail += std::format(" {}+{} native {:08X} orig {:08X}", RegionName(r), o, __builtin_bswap32(x), __builtin_bswap32(y));
                 }
                 ++bad;
-                if (offs) (*offs)[fmt::format("{}+{}", RegionName(r), o)]++;
+                if (offs) (*offs)[std::format("{}+{}", RegionName(r), o)]++;
             }
         }
     }
@@ -169,7 +169,7 @@ void ReplayCall(PPCContext& ctx, u8* base, u32 lr) {
     if (rp.diverged) { ctx.r3.u64 = 0; ctx.f1.u64 = 0; return; }
     if (rp.k >= rp.recs.size() || rp.recs[rp.k].lr != lr) {
         rp.diverged = true;
-        Example(fmt::format("DIVERGED at child #{}: native called from {:08X}, original from {:08X}", rp.k, lr,
+        Example(std::format("DIVERGED at child #{}: native called from {:08X}, original from {:08X}", rp.k, lr,
                             rp.k < rp.recs.size() ? rp.recs[rp.k].lr : 0));
         ctx.r3.u64 = 0; ctx.f1.u64 = 0;
         return;
@@ -178,15 +178,15 @@ void ReplayCall(PPCContext& ctx, u8* base, u32 lr) {
     const u32 mask = ArgMask(lr);
     std::string d;
     for (int i = 0; i < 8; ++i)
-        if ((mask >> i & 1) && Gpr(ctx, i).u64 != r.r[i]) d += fmt::format(" r{} native {:X} orig {:X}", i + 3, Gpr(ctx, i).u64, r.r[i]);
-    if ((mask >> 8 & 1) && ctx.f1.u64 != r.f1) d += fmt::format(" f1 native {:X} orig {:X}", ctx.f1.u64, r.f1);
-    if ((mask >> 9 & 1) && ctx.f2.u64 != r.f2) d += fmt::format(" f2 native {:X} orig {:X}", ctx.f2.u64, r.f2);
+        if ((mask >> i & 1) && Gpr(ctx, i).u64 != r.r[i]) d += std::format(" r{} native {:X} orig {:X}", i + 3, Gpr(ctx, i).u64, r.r[i]);
+    if ((mask >> 8 & 1) && ctx.f1.u64 != r.f1) d += std::format(" f1 native {:X} orig {:X}", ctx.f1.u64, r.f1);
+    if ((mask >> 9 & 1) && ctx.f2.u64 != r.f2) d += std::format(" f2 native {:X} orig {:X}", ctx.f2.u64, r.f2);
     if (!d.empty()) {
-        { std::lock_guard l(vs.m); ++vs.arg_bad; vs.by_kind[fmt::format("args@{:08X}", lr)]++;
-          std::string dk = fmt::format("{:08X}", lr);
-          for (int i = 0; i < 8; ++i) if ((mask >> i & 1) && Gpr(ctx, i).u64 != r.r[i]) dk += fmt::format(" r{}", i + 3);
+        { std::lock_guard l(vs.m); ++vs.arg_bad; vs.by_kind[std::format("args@{:08X}", lr)]++;
+          std::string dk = std::format("{:08X}", lr);
+          for (int i = 0; i < 8; ++i) if ((mask >> i & 1) && Gpr(ctx, i).u64 != r.r[i]) dk += std::format(" r{}", i + 3);
           vs.args_detail[dk]++; }
-        Example(fmt::format("ARGS at {:08X}:{} (P {:08X} pass {} spass {})", lr, d, rp.dbgP, rp.dbgPass, rp.dbgSpass));
+        Example(std::format("ARGS at {:08X}:{} (P {:08X} pass {} spass {})", lr, d, rp.dbgP, rp.dbgPass, rp.dbgSpass));
     }
     std::string sd;
     std::map<std::string, uint64_t> offs;
@@ -194,20 +194,20 @@ void ReplayCall(PPCContext& ctx, u8* base, u32 lr) {
         if (!offs.empty()) {
             std::lock_guard l(vs.m);
             for (auto& [k, v] : offs) {
-                if (!rp.indirect_in_segment) { vs.seg_offs[fmt::format("{:08X} {}", lr, k)] += v; continue; }
+                if (!rp.indirect_in_segment) { vs.seg_offs[std::format("{:08X} {}", lr, k)] += v; continue; }
                 // After sampler calls: device+16 (dirty bits) and the fetch constants (+1024..+1791) are expected.
                 int off = -1;
                 if (k.rfind("device+", 0) == 0) off = std::atoi(k.c_str() + 7);
                 if (off == 16 || off == 20 || (off >= 1024 && off < 1792)) continue;
-                vs.seg_offs_sampler[fmt::format("{:08X} {}", lr, k)] += v;
+                vs.seg_offs_sampler[std::format("{:08X} {}", lr, k)] += v;
             }
         }
         {
             std::lock_guard l(vs.m);
             rp.indirect_in_segment ? ++vs.seg_bad_indirect : ++vs.seg_bad;
-            vs.by_kind[fmt::format("state before {:08X}{}", lr, rp.indirect_in_segment ? " (after sampler calls)" : "")]++;
+            vs.by_kind[std::format("state before {:08X}{}", lr, rp.indirect_in_segment ? " (after sampler calls)" : "")]++;
         }
-        if (!rp.indirect_in_segment) Example(fmt::format("STATE before the call at {:08X}:{}", lr, sd));
+        if (!rp.indirect_in_segment) Example(std::format("STATE before the call at {:08X}:{}", lr, sd));
     }
     std::memcpy(rp.priv, rp.arena.data() + r.post, kTotal);  // the child's recorded effects
     rp.indirect_in_segment = false;
@@ -254,7 +254,7 @@ void RunT(PPCContext& ctx, u8* base) {
     }
     {
         const u32 pos = L32<R>(base, P + 8);
-        ctx.fpscr.disableFlushMode();
+        ctx.fpscr.DisableFlushMode();
         SF<R>(base, sp + 128, LF<R>(base, pos + 0) + LF<R>(base, a5 + 0));
         SF<R>(base, sp + 132, LF<R>(base, pos + 4) + LF<R>(base, a5 + 4));
         SF<R>(base, sp + 136, LF<R>(base, pos + 8) + LF<R>(base, a5 + 8));
@@ -264,7 +264,7 @@ void RunT(PPCContext& ctx, u8* base) {
         ctx.r3.u64 = sp + 160; ctx.r4.u64 = sp + 144; ctx.r5.u64 = sp + 128; ctx.r6.u64 = sp + 256;
         NM_CALL(sub_826446F8, 0x8223EA60);
     }
-    ctx.fpscr.disableFlushMode();
+    ctx.fpscr.DisableFlushMode();
     const double f31 = double(float(std::sqrt(ctx.f1.f64)));
     {
         const u32 vi = L32<R>(base, mesh + 8);
@@ -621,7 +621,7 @@ void AbTick() {  // once per frame (frame hook)
         std::string s;
         for (int m = 0; m < 2; ++m) {
             tot_t[m] += ab_ticks[m].exchange(0); tot_c[m] += ab_calls[m].exchange(0);
-            s += fmt::format(" | {}: {} mesh draws, {:.3f} us each", m ? "NATIVE" : "original", tot_c[m],
+            s += std::format(" | {}: {} mesh draws, {:.3f} us each", m ? "NATIVE" : "original", tot_c[m],
                              tot_c[m] ? tot_t[m] * us / tot_c[m] : 0.0);
         }
         REXLOG_INFO("NATIVE MESH A/B (cumulative, inclusive of child calls){}", s);
@@ -635,7 +635,7 @@ void MaybeLogLocked() {  // vs.m held
     vs.next = now + std::chrono::seconds(10);
     if (first) return;
     std::string s;
-    for (auto& [k, v] : vs.by_kind) s += fmt::format(" [{}: {}]", k, v);
+    for (auto& [k, v] : vs.by_kind) s += std::format(" [{}: {}]", k, v);
     REXLOG_INFO("NATIVE MESH VERIFY (replay): {} samples, {} CLEAN, {} child calls checked | diverged {}, bad args {}, "
                 "bad state {} (+{} right after sampler calls), bad final state {}, bad r3 {}, writes outside {}, "
                 "skipped {} |{}", vs.samples, vs.clean, vs.children, vs.diverged, vs.arg_bad, vs.seg_bad,
@@ -645,7 +645,7 @@ void MaybeLogLocked() {  // vs.m held
         for (auto& [k, c] : m) v.push_back({c, k});
         std::sort(v.rbegin(), v.rend());
         std::string o;
-        for (size_t i = 0; i < v.size() && i < n; ++i) o += fmt::format(" [{} x{}]", v[i].second, v[i].first);
+        for (size_t i = 0; i < v.size() && i < n; ++i) o += std::format(" [{} x{}]", v[i].second, v[i].first);
         return o;
     };
     REXLOG_INFO("NATIVE MESH VERIFY words differing before a call (no sampler call in between), top:{}", top(vs.seg_offs, 25));
@@ -684,7 +684,7 @@ void Verify(PPCContext& ctx, u8* base) {
         thread_local PPCContext rc;
         rc = in;
         RunT<true>(rc, base);
-        ctx.fpscr.setcsr(ctx.fpscr.csr);  // host MXCSR back in step with the live context
+        ctx.fpscr.SetCSR(ctx.fpscr.csr);  // host MXCSR back in step with the live context
         std::string fd;
         std::map<std::string, uint64_t> foffs;
         const int fbad = CompareTo(rp.final_snap, &fd, &foffs);
@@ -694,12 +694,12 @@ void Verify(PPCContext& ctx, u8* base) {
         if (rp.diverged || rp.k != rp.recs.size()) {
             ++vs.diverged; dirty = true;
             if (!rp.diverged && vs.examples.size() < 30)
-                vs.examples.push_back(fmt::format("native made {} child calls, original {}", rp.k, rp.recs.size()));
+                vs.examples.push_back(std::format("native made {} child calls, original {}", rp.k, rp.recs.size()));
         }
         if (fbad && !rp.diverged) {
             ++vs.final_bad; dirty = true;
             for (auto& [k, v] : foffs) vs.final_offs[k] += v;
-            if (vs.examples.size() < 30) vs.examples.push_back(fmt::format("FINAL STATE:{}", fd));
+            if (vs.examples.size() < 30) vs.examples.push_back(std::format("FINAL STATE:{}", fd));
         }
         if (rc.r3.u64 != rp.final_r3) { ++vs.ret_bad; dirty = true; }
         if (rp.writes_outside) { vs.outside += rp.writes_outside; dirty = true; }

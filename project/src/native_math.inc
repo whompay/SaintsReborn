@@ -18,7 +18,7 @@ int Mode() {
 }
 // Computes the 4 output rows (already byte-reversed for big-endian storing) into out[4].
 inline void Mul(u8* b, u32 ra, u32 rb, __m128i out[4]) {
-    const __m128i rev = _mm_load_si128(reinterpret_cast<const __m128i*>(rex::ppc::VectorMaskL));
+    const __m128i rev = _mm_load_si128(reinterpret_cast<const __m128i*>(rex::ppc::simd::kVectorMaskL));
     auto L = [&](u32 a) { return _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(G(b, a))), rev); };
     const __m128i B0 = L(rb), B1 = L(rb + 16), B2 = L(rb + 32), B3 = L(rb + 48);
     const __m128 A0 = _mm_castsi128_ps(L(ra)), A1 = _mm_castsi128_ps(L(ra + 16));
@@ -73,7 +73,7 @@ PPC_FUNC(sub_8219DFC0) {
         static thread_local uint32_t tick = 0;
         if ((++tick & 63) == 0) {
             __m128i o[4];
-            ctx.fpscr.enableFlushMode();
+            ctx.fpscr.EnableFlushMode();
             Mul(base, r4, r5, o);
             __imp__sub_8219DFC0(ctx, base);
             bool bad = false;
@@ -92,7 +92,7 @@ PPC_FUNC(sub_8219DFC0) {
     // The original's stack copies (B at r1-128, A at r1-64), then the product.
     std::memmove(G(base, r1 - 128), G(base, r5), 64);
     std::memmove(G(base, r1 - 64), G(base, r4), 64);
-    ctx.fpscr.enableFlushMode();
+    ctx.fpscr.EnableFlushMode();
     __m128i o[4];
     Mul(base, r1 - 64, r1 - 128, o);
     for (int k = 0; k < 4; ++k) _mm_store_si128(reinterpret_cast<__m128i*>(G(base, (r3 + 16 * k) & ~15u)), o[k]);

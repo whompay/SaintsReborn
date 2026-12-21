@@ -15,8 +15,7 @@
 extern "C" void __imp__sub_82637080(PPCContext& ctx, uint8_t* base);
 extern "C" void __imp__sub_82636980(PPCContext& ctx, uint8_t* base);
 
-// ppc_global_lock_depth_() (guest "interrupts off" depth; mfmsr reads 0 when > 0) comes from the generated saintsrow_pch.h,
-// which shadow_probe.cpp sees: the very function the generated mfmsr/mtmsrd code uses.
+// mfmsr reads ctx.msr and mtmsrd rS,1 writes its bits 0x8002 (SDK v0.15 generated code, REX_CHECK_GLOBAL_LOCK).
 
 namespace native_leaf3 {
 using namespace native_geom;
@@ -50,8 +49,8 @@ inline bool Verify() {
 inline u32* Raw(u8* b, u32 a) { return reinterpret_cast<u32*>(G(b, a)); }
 inline void W64(u8* b, u32 a, u64 v) { v = __builtin_bswap64(v); std::memcpy(G(b, a), &v, 8); }
 inline u64 U64(u8* b, u32 a) { u64 v; std::memcpy(&v, G(b, a), 8); return __builtin_bswap64(v); }
-inline u64 MsrCheck() { return ppc_global_lock_depth_() ? 0u : 0x8000u; }
-inline u32 MsrAfter(u32 msr0, u64 saved) { return (u32(saved) & 0x8020u) | (msr0 & ~0x8020u); }
+inline u64 MsrCheck(const PPCContext& ctx) { return u64(ctx.msr); }
+inline u32 MsrAfter(u32 msr0, u64 saved) { return (u32(saved) & 0x8002u) | (msr0 & ~0x8002u); }
 
 // 82637080: lwz r11,16(r3); addi r10,r3,4; addi r11,r11,1; stw r11,16(r3); loop { mfmsr r8; lwarx r9,0,r10; addi r9,r9,1;
 // stwcx. r9,0,r10 } until success. Registers left: r8 r9 r10 r11 cr0 msr reserved.
@@ -60,7 +59,7 @@ inline void IncrementPair(PPCContext& ctx, u8* base) {
     W(base, ctx.r3.u32 + 16, u32(r11));
     const u64 r10 = ctx.r3.u64 + 4;
     u32* const p = Raw(base, u32(r10));
-    const u64 r8 = MsrCheck();
+    const u64 r8 = MsrCheck(ctx);
     u32 raw; u64 r9; bool ok;
     do {
         raw = __atomic_load_n(p, __ATOMIC_RELAXED);
@@ -91,7 +90,7 @@ inline bool SignalFast(PPCContext& ctx, u8* base) {
     W64(base, sp - 24, ctx.r30.u64); W64(base, sp - 16, ctx.r31.u64);
     W(base, sp - 8, u32(r12));
     W(base, sp - 128, sp);
-    const u64 r9 = MsrCheck();
+    const u64 r9 = MsrCheck(ctx);
     const bool ok = __sync_bool_compare_and_swap(p, raw, raw);
     ctx.reserved.u32 = raw;
     ctx.r3.u64 = 0;
@@ -99,7 +98,7 @@ inline bool SignalFast(PPCContext& ctx, u8* base) {
     ctx.r10.u64 = 2;
     ctx.r11.u64 = obs;
     ctx.cr0.lt = 0; ctx.cr0.gt = 0; ctx.cr0.eq = ok ? 1 : 0; ctx.cr0.so = ctx.xer.so;
-    ctx.cr6.compare<int32_t>(int32_t(obs), 2, ctx.xer);
+    ctx.cr6.Compare<int32_t>(int32_t(obs), 2, ctx.xer);
     ctx.msr = MsrAfter(ctx.msr, r9);
     // __restgprlr_28 (reloads from the frame, exactly like the generated epilogue)
     ctx.r28.u64 = U64(base, sp - 40); ctx.r29.u64 = U64(base, sp - 32);
@@ -120,9 +119,9 @@ PPC_FUNC(sub_82637080) {
         const u64 r3 = ctx.r3.u64; const u32 msr0 = ctx.msr;
         // (+16 is a plain, racy counter in the original too -> r11 is not predicted here; the offline harness checks it)
         __imp__sub_82637080(ctx, base);
-        const bool bad = ctx.r11.u64 == 0 || ctx.r10.u64 != r3 + 4 || ctx.r8.u64 != nl::MsrCheck() ||
+        const bool bad = ctx.r11.u64 == 0 || ctx.r10.u64 != r3 + 4 || ctx.r8.u64 != u64(msr0) ||
                          ctx.r9.u64 != u64(__builtin_bswap32(ctx.reserved.u32)) + 1 || !ctx.cr0.eq || ctx.cr0.lt || ctx.cr0.gt ||
-                         ctx.msr != nl::MsrAfter(msr0, nl::MsrCheck());
+                         ctx.msr != nl::MsrAfter(msr0, u64(msr0));
         nl::Report("82637080", bad);
         return;
     }
@@ -142,8 +141,8 @@ PPC_FUNC(sub_82636980) {
         bool bad = ctx.r1.u64 != r1 || ctx.r28.u64 != r28 || ctx.r29.u64 != r29 || ctx.r30.u64 != r30 || ctx.r31.u64 != r31 ||
                    ctx.lr != u64(u32(lr)) || ctx.r12.u64 != u64(u32(lr)) || ctx.r3.u64 > 1;
         if (ctx.r3.u64 == 0)
-            bad = bad || ctx.r3.u64 != 0 || ctx.r10.u64 != 2 || ctx.r9.u64 != nl::MsrCheck() || ctx.r11.u64 != u64(__builtin_bswap32(ctx.reserved.u32)) ||
-                  ctx.msr != nl::MsrAfter(msr0, nl::MsrCheck()) || ctx.cr6.eq || ctx.cr6.lt != (int32_t(obs) < 2);
+            bad = bad || ctx.r3.u64 != 0 || ctx.r10.u64 != 2 || ctx.r9.u64 != u64(msr0) || ctx.r11.u64 != u64(__builtin_bswap32(ctx.reserved.u32)) ||
+                  ctx.msr != nl::MsrAfter(msr0, u64(msr0)) || ctx.cr6.eq || ctx.cr6.lt != (int32_t(obs) < 2);
         (void)r3;
         nl::Report("82636980", bad);
         return;

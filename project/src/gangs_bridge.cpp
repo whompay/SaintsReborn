@@ -19,6 +19,7 @@
 //  * gangs_off (file next to the exe) turns the whole bridge off.
 // Every frame is logged to gangs_frames.log (hex).
 #include "saintsrow_config.h"
+#include "sr_online.h"
 #include "saintsrow_init.h"
 
 #include <algorithm>
@@ -34,10 +35,7 @@
 #include <thread>
 #include <vector>
 
-#include <rex/cvar.h>
-#include <rex/hook.h>
-#include <rex/logging.h>
-#include <rex/ppc/function.h>
+#include <rex/logging/log_category.h>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -63,7 +61,7 @@ namespace {
 constexpr uint32_t kFakeIp = 0xC6336401u;  // 198.51.100.1 (TEST-NET-2, never a real host)
 constexpr uint16_t kDwPort = 1007;
 
-uint8_t* Host(uint8_t* base, uint32_t a) { return base + a + (a >= 0xE0000000u ? 0x1000u : 0u); }
+uint8_t* Host(uint8_t* base, uint32_t a) { return base + a + SrHostOffset(a); }
 uint32_t R32(uint8_t* base, uint32_t a) {
   uint32_t v;
   std::memcpy(&v, Host(base, a), 4);
@@ -211,7 +209,7 @@ bool Post(const std::string& url, const std::string& session, const std::vector<
     // friends list), the server maps that to the gang account.
     {
       using Fn = int (*)(char*, int);
-      HMODULE m = GetModuleHandleW(L"rexruntime.dll");
+      HMODULE m = GetModuleHandleW(nullptr);
       const Fn fn = m ? reinterpret_cast<Fn>(GetProcAddress(m, "SrMyPuid")) : nullptr;
       char puid[128] = {};
       if (fn && fn(puid, sizeof(puid)) > 0) h += std::string("X-SR-Puid: ") + puid + "\r\n";
@@ -487,7 +485,7 @@ void InviteNotice(uint8_t* base) {
   const std::string text = "\"" + who + "\" invited you to join the gang " + (gang.empty() ? std::string("") : gang + " ") +
                            "- accept or decline it in MULTIPLAYER > GANGS > Gang Invitations.";
   REXLOG_INFO("GANGS: invite from '{}' to gang '{}' ({:016X})", who, gang, team);
-  rex::cvar::SetFlagByName("online_notice", text);
+  sr::SetOnlineValue("online_notice", text);
 }
 }  // namespace
 

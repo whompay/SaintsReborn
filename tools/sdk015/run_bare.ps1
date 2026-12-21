@@ -6,14 +6,14 @@
 #                [-Keys 25:Down,27:Space] [-Extra --hid.mnk_mode=true,--log.level=info]
 #                [-Exe <saintsrow.exe>] [-Prepare <installed dist folder>]
 # -Exe: the exe to run (default: the bare title from stage1.ps1; the project
-# build is build\sdk015-project\out\saintsrow.exe from build_project.ps1).
+# build is build\sdk015-project\game\saintsrow.exe from build_project.ps1).
 # -Prepare: copy into -Out what a test of the project build needs from an
 # installed game's dist folder (copies, never links; the dist folder is only
 # read): the core parts, player_name.txt, kbm_ui.bin, the newest save and the
 # profile settings.
 # -Keys: "<second>:<key>" presses sent to the game window (keys: Down, Up, Left,
-# Right, Space, Return, Escape, Back, a letter or digit, optionally "Shift+"
-# first). With
+# Right, Space, Return, Escape, Back, Tab, F1-F12, a letter or digit,
+# optionally "Shift+" first). With
 # hid.mnk_mode on, Space = A, Return = Start, the arrows move the left stick
 # Shift+arrows are the D-pad (menus move with the D-pad), L = X, P = Y.
 param(
@@ -77,7 +77,8 @@ $gameArgs = @(
 ) + $extraList
 "$Exe $($gameArgs -join ' ')" | Set-Content (Join-Path $Out "command.txt")
 
-$vk = @{ Down = 0x28; Up = 0x26; Left = 0x25; Right = 0x27; Space = 0x20; Return = 0x0D; Escape = 0x1B; Back = 0x08 }
+$vk = @{ Down = 0x28; Up = 0x26; Left = 0x25; Right = 0x27; Space = 0x20; Return = 0x0D; Escape = 0x1B; Back = 0x08; Tab = 0x09 }
+foreach ($n in 1..12) { $vk["F$n"] = 0x6F + $n }  # F1 = 0x70
 $events = @()
 foreach ($k in $shotList) { $events += [pscustomobject]@{ T = [double]$k; Kind = "shot"; Key = "" } }
 foreach ($k in $keyList) { $t, $n = $k -split ":"; $events += [pscustomobject]@{ T = [double]$t; Kind = "key"; Key = $n } }

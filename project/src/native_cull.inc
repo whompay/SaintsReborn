@@ -67,7 +67,7 @@ PPC_FUNC(sub_82125E30) {
     using namespace native_cull;
     const int mode = Mode();
     if (mode == 0) { __imp__sub_82125E30(ctx, base); return; }
-    ctx.fpscr.disableFlushMode();
+    ctx.fpscr.DisableFlushMode();
     const u32 r = Frustum2(base, ctx.r3.u32, ctx.r4.u32);
     if (mode == 2) {
         static thread_local uint32_t tick = 0;
