@@ -43,6 +43,10 @@ SaintsReborn-Setup --sdk-only <source folder> --accept-license
 SaintsReborn-Setup --online-stamp <source folder>
 ```
 
+On Windows Setup is a window program, so a shell does not wait for it: run
+the command line with `start /wait` (cmd) or `Start-Process -Wait` (PowerShell)
+and read its log.
+
 `--sdk-only` builds the toolchain, SDK and recompiler without game files.
 CI uses it to test the Linux build (`.github/workflows/setup-app.yml`).
 

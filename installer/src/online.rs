@@ -94,6 +94,13 @@ pub fn install(
         r.log("Online play: on (online pack already installed).");
         return Ok(true);
     }
+    // The Epic files of a pack for another version (an older install, or a
+    // pack that no longer matches this source): gone before the new pack is
+    // fetched, so a refused or failed download leaves online play off. The
+    // game counts the Epic DLL alone as online play installed.
+    let coop = dist.join("core").join("WhompaysCoop");
+    let _ = fsx::remove_dir(&coop.join("eos"));
+    let _ = fs::remove_file(coop.join("eos.ini"));
     let zip_path = downloads.join("SaintsReborn-Online.zip");
     let _ = fs::remove_file(&zip_path);
     report::download(r, config::ONLINE_PACK_URL, &zip_path, None)?;

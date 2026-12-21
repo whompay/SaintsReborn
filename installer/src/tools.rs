@@ -397,6 +397,25 @@ pub fn ensure_all(r: &Reporter, accept_license: bool, install_dir: &Path) -> Res
             tc.clang().display()
         );
     }
+    // Clang folders of earlier versions (llvm-19.1.5 before the v0.15 SDK)
+    // in this toolchain folder: about 0.8 GB each, no longer used.
+    if let Some(current) = tc.clang().parent().and_then(|bin| bin.parent())
+        && let Ok(entries) = fs::read_dir(&root)
+    {
+        for e in entries.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            if name.starts_with("llvm-") && p.is_dir() && p != current {
+                match fsx::remove_dir(&p) {
+                    Ok(()) => r.log(format!("Removed the old clang {}", p.display())),
+                    Err(e) => r.log(format!(
+                        "Could not remove the old clang {}: {e}",
+                        p.display()
+                    )),
+                }
+            }
+        }
+    }
     // The old shared toolchain folder (%LOCALAPPDATA%\SaintsReborn\tools)
     // is no longer used: free its space.
     let old = platform::data_dir().join("tools");
