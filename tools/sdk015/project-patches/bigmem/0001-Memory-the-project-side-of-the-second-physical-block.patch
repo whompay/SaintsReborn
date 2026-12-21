@@ -1,6 +1,6 @@
-From b78b96091c3226928df50cef56be969f14e218e4 Mon Sep 17 00:00:00 2001
+From 632a664efd2ad58907fd4f4250f89814d8352d85 Mon Sep 17 00:00:00 2001
 From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
-Date: Sun, 20 Dec 2026 22:41:56 -0700
+Date: Sun, 20 Dec 2026 23:54:42 -0700
 Subject: [PATCH] Memory: the project side of the second physical block
 
 - project/src/physical_ext.h: the game's address conversions with the
@@ -86,16 +86,16 @@ index 6d91e2f..1730012 100644
      if (i32) control |= 0x800u;
      const uint32_t size = (i32 ? ((count << 1) & 0x00FFFFFEu) : (count & 0x00FFFFFFu)) | ((ib_flags << 1) & 0xC0000000u);
 diff --git a/project/src/native_renderer_bridge.cpp b/project/src/native_renderer_bridge.cpp
-index f8fd8ba..c052c2b 100644
+index 86446e0..db46a38 100644
 --- a/project/src/native_renderer_bridge.cpp
 +++ b/project/src/native_renderer_bridge.cpp
 @@ -1,4 +1,5 @@
  #include "native_renderer_bridge.h"
 +#include "physical_ext.h"
+ #include "saintsrow_config.h"
  
  #include <rex/logging/log_category.h>
- 
-@@ -396,10 +397,10 @@ StreamMirror& Mirror(uint32_t dev) {
+@@ -412,10 +413,10 @@ StreamMirror& Mirror(uint32_t dev) {
  }
  
  // Physical (GPU) address -> the guest view the CPU uses for physical memory.
@@ -108,7 +108,7 @@ index f8fd8ba..c052c2b 100644
  
  // What the writer's own stream mirror knew when it made a record (the rest came from the device shadow):
  // the kick merge keeps these and fills only the remainder from the kick mirror.
-@@ -674,7 +675,7 @@ bool ApplyPackets(const uint8_t* base, StreamMirror& m, uint32_t from, uint32_t
+@@ -689,7 +690,7 @@ bool ApplyPackets(const uint8_t* base, StreamMirror& m, uint32_t from, uint32_t
          // The SDK executes nested buffers up to depth 4.
          if (depth < 4 && ib && len && len <= 0xFFFFFu) {
            const uint32_t a = PhysView(ib);
@@ -117,7 +117,7 @@ index f8fd8ba..c052c2b 100644
            if (emit && !PacketsTile(base, a, a + len * 4)) {
              emit->failed = true;
              m.Reset();
-@@ -2520,13 +2521,13 @@ void OnKick(uint8_t* base, uint32_t r3, uint32_t gpu_addr, uint32_t dwords) {
+@@ -2527,13 +2528,13 @@ void OnKick(uint8_t* base, uint32_t r3, uint32_t gpu_addr, uint32_t dwords) {
    if (g_meta_only.load(std::memory_order_relaxed)) {
      ++Kick().epoch;  // writers spanning this kick drop their forward walk
      TickScope ts(g_t_meta, g_n_meta);
@@ -133,7 +133,7 @@ index f8fd8ba..c052c2b 100644
    }
    if (g_lean.load(std::memory_order_relaxed)) {
      if (!g_meta_index) g_meta_index = new MetaIndex();  // lives for the process (bridge on only)
-@@ -2594,14 +2595,14 @@ void OnKickWalk(uint8_t* base, uint32_t r3, uint32_t gpu_addr, uint32_t dwords)
+@@ -2601,14 +2602,14 @@ void OnKickWalk(uint8_t* base, uint32_t r3, uint32_t gpu_addr, uint32_t dwords)
    }
    const uint32_t from = PhysView(gpu_addr);
    const uint32_t to = from + dwords * 4u;

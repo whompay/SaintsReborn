@@ -1,4 +1,4 @@
-From f49aa825cbbd63d9efd26a1d64d1017aad24349d Mon Sep 17 00:00:00 2001
+From edc1d30bda9c4e09fac04ad9118e9f30a624880c Mon Sep 17 00:00:00 2001
 From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 17:06:09 -0700
 Subject: [PATCH 1/2] Saints Reborn: codegen [physical_ext] for the second
@@ -44,7 +44,7 @@ conversions are for 512 MB.
  create mode 100644 src/codegen/physical_ext.h
 
 diff --git a/docs/site/pages/reference/manifest.md b/docs/site/pages/reference/manifest.md
-index cb377918..57d19699 100644
+index cb377918..9058d5f4 100644
 --- a/docs/site/pages/reference/manifest.md
 +++ b/docs/site/pages/reference/manifest.md
 @@ -294,6 +294,30 @@ Declares memory accesses to the GPU and APU registers that codegen cannot find b
@@ -72,7 +72,7 @@ index cb377918..57d19699 100644
 +| `left` | The number of other 29 bit masks it must leave as they are. 0 for no check. |
 +
 +- Codegen fails when it finds other numbers. A title that uses the second block hangs without its conversions, so check the sites after a title or SDK update before you change the counts.
-+- The conversions give the same addresses as before for the first 512 MiB, so the code runs with `runtime.physical_ext` at 0 too.
++- With `runtime.physical_ext` at 0 the code runs, but it is not the code the title shipped with: GPU addresses convert back to `0xA0000000` view pointers instead of `0xC0000000` ones, and a GPU address at `0x20000000` or above converts differently. Test a title at 0 with its table too.
 +- In a manifest with variants, `[physical_ext]` goes into the files that a variant includes.
 +
  ## Includes
