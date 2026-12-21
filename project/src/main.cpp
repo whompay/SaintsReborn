@@ -37,6 +37,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <filesystem>
 #include <string>
 #include <thread>
@@ -448,6 +449,59 @@ bool FileExists(const char* path) {
     return false;
 }
 
+// Game language (#53): "language.txt" next to the exe holds en, de, fr, es or
+// it (or the Xbox language number 1, 3, 4, 5 or 6). The game asks the console
+// for its language (ExGetXConfigSetting(3, 9), the SDK's setting
+// kernel.user_language) and loads misc\<US/DE/FR/ES/IT>_strings.txt to match;
+// anything else is English. Without the file the setting is left alone (the
+// config file, --kernel.user_language=N or REX_KERNEL_USER_LANGUAGE still set
+// it; they also win over the file).
+struct Language {
+    const char* code;
+    const char* name;
+    const char* native;
+    const char* number;
+    const char* prefix;  // the game's string file prefix
+};
+constexpr Language kLanguages[] = {
+    {"en", "english", "us", "1", "US"},        {"de", "german", "deutsch", "3", "DE"},
+    {"fr", "french", "francais", "4", "FR"},   {"es", "spanish", "espanol", "5", "ES"},
+    {"it", "italian", "italiano", "6", "IT"},
+};
+
+// The language number language.txt picks ("1" for anything it doesn't know,
+// `known` false), or "" without the file. `text` gets the file's word (lower
+// case, no spaces).
+std::string LanguageFromFile(std::string& text, bool& known) {
+    known = false;
+    FILE* lf = std::fopen("language.txt", "rb");
+    if (!lf) return {};
+    char buf[32] = {};
+    const size_t n = std::fread(buf, 1, sizeof(buf) - 1, lf);
+    std::fclose(lf);
+    // Notepad may start the file with a UTF-8 byte order mark.
+    size_t i = (n >= 3 && std::memcmp(buf, "\xEF\xBB\xBF", 3) == 0) ? 3 : 0;
+    text.clear();
+    for (; i < n && buf[i] != '\r' && buf[i] != '\n'; ++i) {
+        const unsigned char c = static_cast<unsigned char>(buf[i]);
+        if (c != ' ' && c != '\t') text += char(std::tolower(c));
+    }
+    for (const auto& l : kLanguages) {
+        if (text == l.code || text == l.name || text == l.native || text == l.number) {
+            known = true;
+            return l.number;
+        }
+    }
+    return "1";
+}
+
+// The string file prefix for a language number ("" when the game has none).
+const char* LanguagePrefix(const std::string& number) {
+    for (const auto& l : kLanguages)
+        if (number == l.number) return l.prefix;
+    return "";
+}
+
 }  // namespace
 
 class SaintsRowApp final : public rex::app::TitleApp, public rex::ui::IUIEventListener {
@@ -594,6 +648,9 @@ protected:
             while (!name.empty() && (name.back() == '\n' || name.back() == '\r' || name.back() == ' ')) name.pop_back();
             if (!name.empty()) sr::SetSetting("online.player_name", name.substr(0, 15));
         }
+        // Game language: language.txt next to the exe (LanguageFromFile).
+        language_number_ = LanguageFromFile(language_text_, language_known_);
+        if (!language_number_.empty()) sr::SetSetting("kernel.user_language", language_number_);
 
         {
             // Internal resolution scale (1-3, default 2), read from
@@ -701,6 +758,23 @@ protected:
         REXLOG_INFO("Xbox Live sign-in: {}", live_reason_ ? std::string("on (") + live_reason_ + ")"
                                                           : std::string("off (no online play files, or xbox_live.off)"));
         if (!sr::PlayerName().empty()) REXLOG_INFO("Player name: {}", sr::PlayerName());
+        {
+            const std::string language = sr::GetSetting("kernel.user_language");
+            // 0 = the PC's language; a number the game has no strings for is English.
+            std::string prefix = LanguagePrefix(language);
+            if (language == "0") prefix = "the PC's language";
+            else if (prefix.empty()) prefix = "US";
+            if (language_number_.empty()) {
+                REXLOG_INFO("Language: {} (kernel.user_language {}, no language.txt)", prefix, language);
+            } else if (language != language_number_) {
+                REXLOG_INFO("Language: {} (kernel.user_language {} from the config file or command line; language.txt "
+                            "\"{}\" not used)", prefix, language, language_text_);
+            } else if (language_known_) {
+                REXLOG_INFO("Language: {} (language.txt \"{}\")", prefix, language_text_);
+            } else {
+                REXLOG_INFO("Language: US (language.txt \"{}\" is not en, de, fr, es or it)", language_text_);
+            }
+        }
         REXLOG_INFO("Texture cache limits: {} / {} MB", texture_soft_mb_, texture_hard_mb_);
         REXLOG_INFO("Draw resolution scale: {}x", res_scale_);
         if (FileExists("test_high_base"))
@@ -919,6 +993,8 @@ private:
     // Startup values logged once the log file is open (OnInit).
     int gpu_adapter_ = -1;
     const char* live_reason_ = nullptr;
+    std::string language_number_, language_text_;  // from language.txt ("" = no file)
+    bool language_known_ = false;
     int res_scale_ = 1;
     uint64_t texture_soft_mb_ = 0, texture_hard_mb_ = 0;
     bool high_base_taken_ = false;
