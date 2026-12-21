@@ -38,7 +38,7 @@ foreach ($f in "native_renderer_bridge.cpp", "native_renderer_bridge.h", "native
 
 # Manifest: as stage1.ps1 makes it (v0.15 output layout, this game path, no
 # *_14_address keys).
-$manifest = Get-Content -Raw (Join-Path $Root "config\saintsrow_manifest.toml")
+$manifest = Get-Content -Raw (Join-Path $Root "project\saintsrow_manifest.toml")
 $xexToml = $Xex.Replace("\", "/")
 $manifest = $manifest -replace '(?m)^sdk_version = .*$', 'sdk_version = "0.15.0"'
 $manifest = $manifest -replace '(?m)^file_path = .*$', "file_path = `"$xexToml`""
