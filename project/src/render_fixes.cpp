@@ -265,8 +265,28 @@ constexpr uint32_t kRenderConfigCount = 9;
 
 }  // namespace
 
+// At its end 82183008 picks the config table the renderer uses (pointer
+// 0x8370D674, read by ~25 functions) from the frame size: up to 640 x 480 the
+// SD table (0x827D72B8), up to 1280 x 720 the HD table (kRenderConfigs), and
+// for a wider frame (21:9 = 1680) none: the pointer stays 0, every pass reads
+// its config from address 0 and its resolves come out empty ("Resolve region
+// 0 <= x < 1680 is outside the surface pitch 0"): black 3D world, issues #24,
+// #44. The HD table is set before the call; the game still overwrites it for
+// the frames it knows.
+constexpr uint32_t kRenderConfigTable = 0x8370D674;
 extern "C" void __imp__sub_82183008(PPCContext& ctx, uint8_t* base);
 PPC_FUNC(sub_82183008) {
+    const uint32_t table_before = Rd32(base, kRenderConfigTable);
+    Wr32(base, kRenderConfigTable, kRenderConfigs);
+    struct TableLog {
+        uint8_t* base;
+        uint32_t before;
+        ~TableLog() {
+            REXLOG_INFO("Render configs: table {:08X} (was {:08X}, HD {:08X}) for the {}x{} frame",
+                        Rd32(base, kRenderConfigTable), before, kRenderConfigs,
+                        sr::AspectFrameWidth() > 0 ? sr::AspectFrameWidth() : 1280, sr::FrameHeight());
+        }
+    } table_log{base, table_before};
     static const bool keep_tiling = FileExists("msaa_tiling");
     if (!keep_tiling) {
         // Config 0 is the normal 1x single-tile one; copy its full-screen rect.
@@ -1796,8 +1816,11 @@ PPC_FUNC(sub_82128848) {
             }
             std::string pool;
             for (uint32_t off = 0; off < 0x40; off += 4) pool += std::format(" {:08X}", Rd32(base, 0x838B4D90 + off));
-            REXLOG_INFO("MEMORY guest physical: used {} MB of 512{}, reserved {} MB | city page pool:{}",
-                        uint64_t(used) * 4096 >> 20, second_block, uint64_t(reserved_bytes) >> 20, pool);
+            // direct3d pool (section 8b): +40 used, +56 size (full = frame textures at address 0).
+            REXLOG_INFO("MEMORY guest physical: used {} MB of 512{}, reserved {} MB | city page pool:{} | direct3d pool "
+                        "used {} of {} KB",
+                        uint64_t(used) * 4096 >> 20, second_block, uint64_t(reserved_bytes) >> 20, pool,
+                        Rd32(base, 0x827DD558 + 40) >> 10, Rd32(base, 0x827DD558 + 56) >> 10);
             // The detailed-chunk mempools picked by 8211D940 (max 2 detailed
             // chunks): 0x827DD37C, 0x827DD3C0, 0x827DD438, and 0x827DD48C.
             if (mem_lines <= 3) {
@@ -2236,10 +2259,64 @@ uint32_t extra = 0;  // the third pool object, 0 = none
 constexpr uint32_t kChunk0 = 0x827DD37C, kChunk1 = 0x827DD3C0;
 }  // namespace chunk_pool
 
+// 8b. Room for a wider frame (21:9, section 9). The game's frame-sized
+//     textures (three scene copies and the depth copy that shares its memory
+//     with the 960 x 960 shadow map) come from the fixed "direct3d" pool
+//     (0x827DD558, 82184260 allocates it at 821848F4: 0x1EAD410 = 30.68 MB),
+//     which a 1280 x 720 frame fills to within 46 KB. At 1680 x 720 the last
+//     one no longer fits: the pool hands out address 0, the depth and shadow
+//     resolves go to address 0 ("Resolve region 0 <= x < 1680 is outside the
+//     surface pitch 0") and the 3D world is black (issues #24, #44). A frame
+//     bigger than 1280 x 720 makes the block bigger by four times the growth
+//     of one 32-bit frame texture (rows and lines aligned to 32), plus 512 KB.
+namespace d3d_pool {
+constexpr uint32_t kPool = 0x827DD558;
+constexpr uint32_t kSize = 0x01EAD410;        // the game's literal (lis 490 / ori 54288)
+constexpr uint32_t kCallReturn = 0x821848F8;  // after the bl 82716618 at 821848F4
+uint32_t size = 0;                            // enlarged block size, 0 = the game's
+uint32_t Extra() {
+    const int w = sr::AspectFrameWidth(), h = sr::FrameHeight();
+    if (w <= 0 || h <= 0) return 0;
+    auto bytes = [](uint64_t x, uint64_t y) { return ((x + 31) & ~31ull) * ((y + 31) & ~31ull) * 4; };
+    const uint64_t normal = bytes(1280, 720), want = bytes(uint64_t(w), uint64_t(h));
+    if (want <= normal) return 0;
+    return uint32_t(((want - normal) * 4 + 0x80000 + 0xFFFF) & ~0xFFFFull);
+}
+}  // namespace d3d_pool
+
 extern "C" void __imp__sub_82716618(PPCContext& ctx, uint8_t* base);
+PPC_FUNC(sub_82716618) {
+    const bool d3d_call = uint32_t(ctx.lr) == d3d_pool::kCallReturn;
+    const uint32_t extra = (d3d_call && ctx.r3.u32 == d3d_pool::kSize && !d3d_pool::size) ? d3d_pool::Extra() : 0;
+    if (d3d_call && !extra)
+        REXLOG_INFO("Direct3d pool: {} KB as the game asks (frame {}x{}, size {:08X}, {})", ctx.r3.u32 >> 10,
+                    sr::AspectFrameWidth(), sr::FrameHeight(), ctx.r3.u32,
+                    ctx.r3.u32 != d3d_pool::kSize ? "not the expected size" : "no extra needed");
+    if (extra) {
+        const uint64_t r[3] = {ctx.r4.u64, ctx.r5.u64, ctx.r6.u64};
+        ctx.r3.u64 = uint64_t(d3d_pool::kSize) + extra;
+        __imp__sub_82716618(ctx, base);
+        REXLOG_INFO("Direct3d pool: {} KB for the {}x{} frame ({} KB more) {}", (d3d_pool::kSize + extra) >> 10,
+                    sr::AspectFrameWidth(), sr::FrameHeight(), extra >> 10,
+                    ctx.r3.u32 ? std::format("at {:08X}", ctx.r3.u32) : std::string("NOT available, the game's size"));
+        if (ctx.r3.u32) {
+            d3d_pool::size = d3d_pool::kSize + extra;
+            return;
+        }
+        ctx.r3.u64 = d3d_pool::kSize;
+        ctx.r4.u64 = r[0]; ctx.r5.u64 = r[1]; ctx.r6.u64 = r[2];
+    }
+    __imp__sub_82716618(ctx, base);
+}
+
 extern "C" void __imp__sub_82184260(PPCContext& ctx, uint8_t* base);
 PPC_FUNC(sub_82184260) {
     __imp__sub_82184260(ctx, base);
+    // 8b: the pool object got the game's size; it owns the bigger block.
+    if (d3d_pool::size && Rd32(base, d3d_pool::kPool + 56) == d3d_pool::kSize) {
+        Wr32(base, d3d_pool::kPool + 56, d3d_pool::size);
+        if (Rd32(base, d3d_pool::kPool + 64) == d3d_pool::kSize) Wr32(base, d3d_pool::kPool + 64, d3d_pool::size);
+    }
     if (FileExists("chunk_pool_off") || chunk_pool::extra) return;
     const uint64_t saved[7] = {ctx.r3.u64, ctx.r4.u64, ctx.r5.u64, ctx.r6.u64, ctx.r7.u64, ctx.r8.u64, ctx.r9.u64};
     const uint32_t size = Rd32(base, chunk_pool::kChunk1 + 56);
@@ -2341,6 +2418,15 @@ PPC_FUNC(sub_8211D940) {
 //    becomes an ordinary one. A stale extra chunk (far behind) is unloaded
 //    for the next. Air view only, not in multiplayer, one request at a time.
 //    File "chunk_prefetch_off" = off.
+//    Interiors (#21, falling into limbo entering the Fox Drive steel mill):
+//    an interior chunk (flag 0x40, e.g. sr_chunk18_steelmill) streams by its
+//    trigger box or a script's load_chunks into its own pool, and our 56 MB
+//    request queued in front of it or an unload of ours can make it late, so
+//    its floor is not there when the player walks in. So the prefetch stands
+//    down (no request, no adoption, no unload of ours; a hidden extra chunk
+//    stays hidden) while an interior is loading or loaded, for 10 s after the
+//    game asked for any chunk that is not a main city chunk, and while a
+//    mission runs (0x82B3106C, the current mission slot).
 namespace chunk_prefetch {
 constexpr uint32_t kList = 0x829A97E8;  // +0 count, +8 main count, +16 chunk pointers
 bool MainChunkName(const std::string& n) {
@@ -2406,14 +2492,41 @@ extern "C" void __imp__sub_8211D060(PPCContext& ctx, uint8_t* base);
 namespace chunk_prefetch {
 bool own_call = false;
 std::chrono::steady_clock::time_point last_game_request{};
+std::chrono::steady_clock::time_point last_interior_request{};  // the game asked for a chunk that is not sr_chunkNN[x]
+std::string interior_request;
+constexpr uint32_t kMissionSlot = 0x82B3106C;  // current mission slot, 0 in free roam
+bool stood_down = false;
+int stand_down_lines = 0;
+// Why the prefetch stands down now ("" = it doesn't).
+std::string StandDownReason(uint8_t* base) {
+    const uint32_t n = std::min<uint32_t>(Rd32(base, kList), 64);
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t c = Rd32(base, kList + 16 + i * 4);
+        if (c && (base[c + 20] & 0x40))
+            return "interior " + air_flicker::ChunkName(base, c) + ((base[c + 20] & 0x20) ? " loading" : " loaded");
+    }
+    if (std::chrono::steady_clock::now() - last_interior_request < std::chrono::seconds(10))
+        return "the game asked for " + interior_request;
+    if (Rd32(base, kMissionSlot) != 0) return "a mission is running";
+    return {};
 }
+}  // namespace chunk_prefetch
 PPC_FUNC(sub_82512C30) {
     const bool game = !chunk_prefetch::own_call;
+    // r3 = the chunk's name. Anything but a main city chunk or its low-detail
+    // copy is an interior (or a script's chunk): noted for the prefetch.
+    std::string name;
+    if (game) name = chunk_prefetch::GuestString(base, ctx.r3.u32);
     __imp__sub_82512C30(ctx, base);
     if (game && int32_t(ctx.r3.u32) >= 0) chunk_prefetch::last_game_request = std::chrono::steady_clock::now();
+    if (game && !name.empty() && !chunk_prefetch::MainChunkName(name) &&
+        !(name.size() > 3 && name.compare(name.size() - 3, 3, "_al") == 0)) {
+        chunk_prefetch::last_interior_request = std::chrono::steady_clock::now();
+        chunk_prefetch::interior_request = name;
+    }
 }
 extern "C" void __imp__sub_82510A58(PPCContext& ctx, uint8_t* base);
-PPC_FUNC(sub_82510A58) {
+static void StreamManagerUpdate(PPCContext& ctx, uint8_t* base) {
     using namespace chunk_prefetch;
     static const bool off = FileExists("chunk_prefetch_off");
     const uint32_t pool2 = chunk_pool::extra;
@@ -2480,6 +2593,20 @@ PPC_FUNC(sub_82510A58) {
         }
     }
     if (std::chrono::steady_clock::now() - last_game_request < std::chrono::seconds(4)) streaming = true;
+    // Interiors and missions: see the section comment. Only looked at while the
+    // prefetch can act (air view, or a chunk of ours requested or loaded).
+    bool stand_down = false;
+    if (far_clip::g_air_view || extra_chunk || !pending.empty()) {
+        const std::string why = StandDownReason(base);
+        stand_down = !why.empty();
+        if (stand_down != stood_down) {
+            stood_down = stand_down;
+            if (stand_down_lines++ < 200) {
+                if (stand_down) REXLOG_INFO("Chunk prefetch: standing down ({})", why);
+                else REXLOG_INFO("Chunk prefetch: back on");
+            }
+        }
+    }
     auto run_unload = [&](int32_t index, const char* why, const std::string& name) {
         PPCContext saved = ctx;
         ctx.r3.u64 = uint32_t(index);
@@ -2518,7 +2645,7 @@ PPC_FUNC(sub_82510A58) {
     }
     // The third pool is free again once nothing of ours is in it.
     if (!extra_chunk && pending.empty()) chunk_pool::reserved = 0;
-    if (extra_chunk && !streaming) {
+    if (extra_chunk && !streaming && !stand_down) {
         const bool wanted = BoxDistance(base, extra_name, cx, cy, cz, true) == 0.0f ||
                             BoxDistance(base, extra_name, px, py, pz, true) == 0.0f;
         if (wanted) {
@@ -2557,7 +2684,7 @@ PPC_FUNC(sub_82510A58) {
         base[extra_chunk + 20] = uint8_t((base[extra_chunk + 20] & ~0x80) | (saved_flags & 0x80));
         Wr32(base, kList + 8, Rd32(base, kList + 8) + 1);
     }
-    if (!far_clip::g_air_view) return;
+    if (!far_clip::g_air_view || stand_down) return;
     // Camera velocity (sampled every 250 ms).
     static float lx = 0, lz = 0, vx = 0, vz = 0;
     static auto lt = std::chrono::steady_clock::time_point{};
@@ -2646,6 +2773,53 @@ PPC_FUNC(sub_82510A58) {
     if (lines++ < 120)
         REXLOG_INFO("Chunk prefetch: {} ({:.0f} m from where the camera will be, camera {:.0f} {:.0f} {:.0f}) -> {}",
                     best_str, best, cx, cy, cz, result);
+}
+
+// 9b. Minimap table (issue #22, black minimap). The story-mode minimap draws
+//     the map picture of a detailed chunk ("<chunk name>.tga", 822E9DB8) and
+//     takes the chunk from a table of two level indexes at 0x827AF124 (255 =
+//     empty): the camera's chunk if it is in the table, else the other entry
+//     (822ECB18). The game fills an empty entry when a detailed chunk finishes
+//     loading (82512228) and empties it on unload (8211D060), so the table
+//     assumes at most two detailed chunks. The prefetched third chunk
+//     (section 9) arrives while both entries are taken and gets none; once it
+//     is adopted and the other chunk unloaded, the camera is in a chunk the
+//     table doesn't know, and the minimap draws the remaining chunk's picture
+//     far off-centre: a black disc with only the blips, until that chunk is
+//     streamed out again. After every stream update a loaded detailed chunk
+//     the game can see that has no entry gets the free one.
+namespace minimap_slots {
+constexpr uint32_t kSlots = 0x827AF124;
+void Fill(uint8_t* base) {
+    using namespace chunk_prefetch;
+    if (base[0x8370E9F6]) return;  // multiplayer: the minimap uses the map's own regions
+    const uint32_t n = std::min<uint32_t>(Rd32(base, kList), 64);
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t c = Rd32(base, kList + 16 + i * 4);
+        if (c && (base[c + 20] & 0x20)) return;  // a chunk is finishing its load: the game fills its entry itself
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t c = Rd32(base, kList + 16 + i * 4);
+        if (!c || c == extra_chunk || (base[c + 20] & 0xC0)) continue;  // hidden prefetch / low-detail chunks
+        const std::string name = air_flicker::ChunkName(base, c);
+        if (!MainChunkName(name)) continue;
+        const uint32_t level = base[c + 8];
+        const uint32_t s0 = Rd32(base, kSlots), s1 = Rd32(base, kSlots + 4);
+        if (s0 == level || s1 == level) continue;
+        const int slot = s0 == 255 ? 0 : s1 == 255 ? 1 : -1;
+        if (slot < 0) return;
+        Wr32(base, kSlots + uint32_t(slot) * 4, level);
+        static int lines = 0;
+        if (lines++ < 40)
+            REXLOG_INFO("Minimap: {} (level {}) had no minimap entry (table {} {}), now entry {}", name, level, s0,
+                        s1, slot);
+    }
+}
+}  // namespace minimap_slots
+
+PPC_FUNC(sub_82510A58) {
+    StreamManagerUpdate(ctx, base);
+    minimap_slots::Fill(base);
 }
 
 // 11. Native renderer step 1: DEPTH PRE-PASS CAPTURE PROBE (read only).

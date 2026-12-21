@@ -435,6 +435,20 @@ void sr::SetOptionsHost(OptionsHost host) {
   g_host = std::move(host);
 }
 
+void sr::RequestQuit() {
+  std::function<void()> close_window;
+  {
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    close_window = g_host.close_window;
+  }
+  if (!close_window) {
+    REXLOG_WARN("Quit requested, but there is no window to close");
+    return;
+  }
+  REXLOG_INFO("Quit requested: closing the window");
+  close_window();
+}
+
 // Row adder: after the game's Mini Map View row, add ours.
 extern "C" void __imp__sub_8228BAB0(PPCContext& ctx, uint8_t* base);
 PPC_FUNC(sub_8228BAB0) {

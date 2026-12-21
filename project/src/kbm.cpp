@@ -60,6 +60,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <thread>
 
@@ -126,6 +127,11 @@ bool GameHasFocus() {
   return root == foreground || GetWindow(root, GW_OWNER) == foreground;
 }
 
+// Windowed mode: the cursor is let go (see UpdateCursorReleaseLocked) and the click
+// that takes it back is not passed to the game.
+std::atomic<bool> g_cursor_released{false};
+std::atomic<bool> g_hold_mouse_buttons{false};
+
 // GetAsyncKeyState is a system call and the game polls the controller many
 // times per frame, so the keys are read at most every 2 ms.
 bool g_key_down[256];
@@ -140,6 +146,12 @@ void RefreshKeys() {
                               VK_RIGHT, VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_SPACE, VK_SHIFT,
                               VK_CONTROL};
   for (int vk : kKeys) g_key_down[vk] = (GetAsyncKeyState(vk) & 0x8000) != 0;
+  if (g_hold_mouse_buttons.load(std::memory_order_relaxed)) {
+    if (!g_cursor_released.load(std::memory_order_relaxed) && !g_key_down[VK_LBUTTON] &&
+        !g_key_down[VK_RBUTTON] && !g_key_down[VK_MBUTTON])
+      g_hold_mouse_buttons.store(false, std::memory_order_relaxed);
+    g_key_down[VK_LBUTTON] = g_key_down[VK_RBUTTON] = g_key_down[VK_MBUTTON] = false;
+  }
 }
 
 bool Down(int vk) { return (g_key_down[vk & 0xFF] && !wml::KeyTaken(vk)) || wml::KeyForced(vk); }
@@ -158,6 +170,8 @@ std::atomic<double> g_sensitivity{1.0};
 
 struct MouseState {
   bool captured = false;
+  bool windowed = false;  // the game window has a title bar (not fullscreen)
+  bool alt_down = false;
   double dx = 0, dy = 0;  // movement not yet used by the camera
   std::chrono::steady_clock::time_point last_poll{};
   std::chrono::steady_clock::time_point last_camera{};
@@ -259,6 +273,10 @@ void PollMouseLocked(double& dx, double& dy) {
     ReleaseMouseLocked();
     return;
   }
+  if (g_cursor_released.load(std::memory_order_relaxed)) {
+    ReleaseMouseLocked();
+    return;
+  }
   HWND window = GetForegroundWindow();
   RECT client;
   if (!window || !GetClientRect(window, &client)) {
@@ -299,6 +317,46 @@ void PollMouseLocked(double& dx, double& dy) {
   dx = double(cursor.x - center.x);
   dy = double(cursor.y - center.y);
   if (dx != 0 || dy != 0) SetCursorPos(center.x, center.y);
+}
+
+std::function<void(bool)> g_cursor_release_listener;
+
+void SetCursorReleasedLocked(bool released, const char* why) {
+  if (g_cursor_released.load(std::memory_order_relaxed) == released) return;
+  g_cursor_released.store(released, std::memory_order_relaxed);
+  g_hold_mouse_buttons.store(true, std::memory_order_relaxed);
+  if (released) ReleaseMouseLocked();
+  REXLOG_INFO("KBM: windowed cursor {} ({})", released ? "released" : "taken back", why);
+  if (g_cursor_release_listener) g_cursor_release_listener(released);
+}
+
+// Windowed mode (issue #77): the cursor was held in the middle of the window
+// whenever the game had focus, so the title bar and its buttons could not be
+// reached. Now Alt, or the window losing focus, lets the cursor go (shown and
+// free), and a click inside the game takes it back for mouse look; that click
+// is not passed to the game. Fullscreen is unchanged. Called with the game
+// focused.
+void UpdateCursorReleaseLocked() {
+  if (sr::world_studio::EditorHostEnabled()) return;
+  HWND window = GetForegroundWindow();
+  // SDL gives a fullscreen window the popup style, without a caption.
+  g_mouse.windowed = window && (GetWindowLongPtrW(window, GWL_STYLE) & WS_CAPTION) == WS_CAPTION;
+  const bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+  const bool alt_pressed = alt && !g_mouse.alt_down;
+  g_mouse.alt_down = alt;
+  if (!g_cursor_released.load(std::memory_order_relaxed)) {
+    if (g_mouse.windowed && alt_pressed) SetCursorReleasedLocked(true, "Alt");
+    return;
+  }
+  if (!g_mouse.windowed) {
+    SetCursorReleasedLocked(false, "fullscreen");
+    return;
+  }
+  if (!(GetAsyncKeyState(VK_LBUTTON) & 0x8000) && !(GetAsyncKeyState(VK_RBUTTON) & 0x8000)) return;
+  RECT client;
+  POINT cursor;
+  if (!GetClientRect(window, &client) || !GetCursorPos(&cursor) || !ScreenToClient(window, &cursor)) return;
+  if (PtInRect(&client, cursor)) SetCursorReleasedLocked(false, "click in the game");
 }
 #endif
 
@@ -389,6 +447,17 @@ bool AnyMenuUp(uint8_t* base) {
          PPC_LOAD_U32(0x82FFE434u) != 0 || PPC_LOAD_U32(0x82FFE43Cu) != 0;
 }
 
+// A tutorial pop-up is on screen ("pushback", the activity intros...). It is
+// not a screen (none of the slots above is set, sub_82223320 only shows one
+// when no menu is up): sub_82223610 runs the queue at 0x82B8BE88 (head = the
+// tutorial's 32-byte record in 0x838FD080), and state 3 at +12 means a page is
+// shown and the game is paused (sub_82223178). Each page waits for action 80
+// "tutorial continue" or 53, both Start in the bindings (0x8203A448).
+bool TutorialShowing(uint8_t* base) {
+  const uint32_t tutorial = PPC_LOAD_U32(0x82B8BE88u);
+  return tutorial != 0 && PPC_LOAD_U32(tutorial + 12) == 3;
+}
+
 // Milliseconds since the gameplay camera last ran (it stops while the game
 // is paused by a screen).
 long long CameraIdleMs() {
@@ -404,6 +473,20 @@ bool UpdatePauseMenuState(uint8_t* base, uint16_t controller_buttons) {
                            (controller_buttons & X_INPUT_GAMEPAD_START) != 0;
   if (!player_loaded) {
     g_pause_menu_active = false;
+  } else if (TutorialShowing(base)) {
+    // Tutorial pages need Start, so Esc stays Start. The game stays paused
+    // from one page to the next, so the camera never cleared a pause counted
+    // on the first page, and Esc was Back (B) on the second: only M got out.
+    // The pause menu can't open meanwhile (it needs the game unpaused).
+    g_pause_menu_active = false;
+    if (toggle_down && !g_pause_toggle_down) {
+      static int logged = 0;
+      const uint32_t tutorial = PPC_LOAD_U32(0x82B8BE88u);
+      if (logged++ < 20)
+        REXLOG_INFO("KBM: Start went to tutorial {} | pause count {} slot A {:08X} Esc {} M {} Enter {}",
+                    int32_t(tutorial - 0x838FD080u) / 32, int32_t(PPC_LOAD_U32(0x8370DAE4u)),
+                    PPC_LOAD_U32(0x839E0DF8u), Down(VK_ESCAPE), Down('M'), Down(VK_RETURN));
+    }
   } else if (toggle_down && !g_pause_toggle_down) {
     // A screen that already paused the game (a help pop-up, a map) takes this
     // Start press itself; no pause menu opens. Counting it as the pause menu
@@ -444,6 +527,8 @@ Pad ReadKeyboard(uint8_t* base, bool pause_menu, bool player_creation, bool map_
   // Start. M is Start everywhere.
   const bool front_end = PPC_LOAD_U32(0x8309ABECu) == 0;
   press((Down(VK_ESCAPE) && !front_end) || Down('M'), X_INPUT_GAMEPAD_START);
+  // Tutorial pop-ups only take Start: Enter turns the page too.
+  press(Down(VK_RETURN) && !front_end && TutorialShowing(base), X_INPUT_GAMEPAD_START);
   press(Down(VK_TAB), X_INPUT_GAMEPAD_BACK);
   press(Down(VK_RETURN), X_INPUT_GAMEPAD_A);
   press(Down(VK_BACK) || (Down(VK_ESCAPE) && front_end), X_INPUT_GAMEPAD_B);
@@ -563,6 +648,23 @@ void sr::AddMouseWheel(int delta) {
 #endif
 }
 
+bool sr::CursorReleased() {
+#ifdef _WIN32
+  return g_cursor_released.load(std::memory_order_relaxed);
+#else
+  return false;
+#endif
+}
+
+void sr::SetCursorReleaseListener(std::function<void(bool)> listener) {
+#ifdef _WIN32
+  std::lock_guard<std::mutex> lock(g_mouse_mutex);
+  g_cursor_release_listener = std::move(listener);
+#else
+  (void)listener;
+#endif
+}
+
 // Adds the keyboard and mouse to the controller state the game reads.
 // Unattended benchmark (file "autobench", see AutoBench below): button presses it needs.
 static uint16_t AutoBenchButtons(uint8_t* base);
@@ -653,14 +755,18 @@ SR_EXPORT_RAW(__imp__XamInputGetState) {
   std::lock_guard<std::mutex> lock(g_mouse_mutex);
   if (!GameHasFocus()) {
     ReleaseMouseLocked();
+    if (g_mouse.windowed && !sr::world_studio::EditorHostEnabled()) SetCursorReleasedLocked(true, "focus lost");
     return;
   }
   if (sr::CoopDialogOpen() || sr::ChatTyping()) {
     // The Join Co-op code box (coop_menu.cpp) reads the keyboard itself; the
-    // menus behind it get nothing.
+    // menus behind it get nothing. (The Quit Game box also answers to the
+    // controller's A / B, so it is handed the buttons first.)
+    sr::CoopDialogPad(uint16_t(state->gamepad.buttons));
     state->gamepad = {};
     return;
   }
+  UpdateCursorReleaseLocked();
   if (sr::photo::Active()) {
     // Photo mode (photo_mode.cpp) has the pad, mouse and wheel; the game gets nothing
     // (not even the co-op menu's Start pulse).

@@ -29,16 +29,19 @@
 #include <rex/app/title_app.h>
 #include <rex/filesystem/mount.h>
 #include <rex/hid/input_system.h>
+#include <rex/kernel/title_paths.h>
 #include <rex/kernel/title_runtime.h>
 #include <rex/logging/log_category.h>
 #include <rex/path_settings.h>
 #include <rex/platform/file.h>
+#include <rex/platform/process.h>
 #include <rex/string/text.h>
 #include <rex/ui/ui_event.h>
 #include <rex/ui/ui_system.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <filesystem>
 #include <string>
 #include <thread>
@@ -471,6 +474,80 @@ bool FileExists(const char* path) {
     return false;
 }
 
+// Game language (#53): "language.txt" next to the exe holds en, de, fr, es or
+// it (or the Xbox language number 1, 3, 4, 5 or 6). The game asks the console
+// for its language (ExGetXConfigSetting(3, 9), the SDK's setting
+// kernel.user_language) and loads misc\<US/DE/FR/ES/IT>_strings.txt to match;
+// anything else is English. Without the file the setting is left alone (the
+// config file, --kernel.user_language=N or REX_KERNEL_USER_LANGUAGE still set
+// it; they also win over the file).
+struct Language {
+    const char* code;
+    const char* name;
+    const char* native;
+    const char* number;
+    const char* prefix;  // the game's string file prefix
+};
+constexpr Language kLanguages[] = {
+    {"en", "english", "us", "1", "US"},        {"de", "german", "deutsch", "3", "DE"},
+    {"fr", "french", "francais", "4", "FR"},   {"es", "spanish", "espanol", "5", "ES"},
+    {"it", "italian", "italiano", "6", "IT"},
+};
+
+// The language number language.txt picks ("1" for anything it doesn't know,
+// `known` false), or "" without the file. `text` gets the file's word (lower
+// case, no spaces).
+std::string LanguageFromFile(std::string& text, bool& known) {
+    known = false;
+    FILE* lf = std::fopen("language.txt", "rb");
+    if (!lf) return {};
+    char buf[32] = {};
+    const size_t n = std::fread(buf, 1, sizeof(buf) - 1, lf);
+    std::fclose(lf);
+    // Notepad may start the file with a UTF-8 byte order mark.
+    size_t i = (n >= 3 && std::memcmp(buf, "\xEF\xBB\xBF", 3) == 0) ? 3 : 0;
+    text.clear();
+    for (; i < n && buf[i] != '\r' && buf[i] != '\n'; ++i) {
+        const unsigned char c = static_cast<unsigned char>(buf[i]);
+        if (c != ' ' && c != '\t') text += char(std::tolower(c));
+    }
+    for (const auto& l : kLanguages) {
+        if (text == l.code || text == l.name || text == l.native || text == l.number) {
+            known = true;
+            return l.number;
+        }
+    }
+    return "1";
+}
+
+// The string file prefix for a language number ("" when the game has none).
+const char* LanguagePrefix(const std::string& number) {
+    for (const auto& l : kLanguages)
+        if (number == l.number) return l.prefix;
+    return "";
+}
+
+// Why the game could not start, in the player's words, from the SDK's report
+// of the step that failed ("<step> failed: <error>"). `game_files` is set
+// when the game folder is the likely cause.
+std::string StartFailureReason(std::string_view message, bool& game_files) {
+    game_files = false;
+    if (message.starts_with("modules failed")) {
+        return "The graphics, sound or input could not be set up. The game needs a graphics card and driver with "
+               "Direct3D 12 (feature level 11_0); updating the graphics driver often helps. If a file next to "
+               "saintsrow.exe is missing, reinstall the game, or check that antivirus software did not remove it.";
+    }
+    if (message.starts_with("title failed")) {
+        game_files = true;
+        if (message.find("does not exist") != std::string_view::npos)
+            return "The game files were not found: the \"game\" folder next to saintsrow.exe must hold the Saints "
+                   "Row files.";
+        return "The game (game\\default.xex) could not be loaded or started. Check that the \"game\" folder holds "
+               "a complete copy of Saints Row.";
+    }
+    return "A part of the game could not be set up.";
+}
+
 }  // namespace
 
 class SaintsRowApp final : public rex::app::TitleApp, public rex::ui::IUIEventListener {
@@ -631,6 +708,9 @@ protected:
             while (!name.empty() && (name.back() == '\n' || name.back() == '\r' || name.back() == ' ')) name.pop_back();
             if (!name.empty()) sr::SetSetting("online.player_name", name.substr(0, 15));
         }
+        // Game language: language.txt next to the exe (LanguageFromFile).
+        language_number_ = LanguageFromFile(language_text_, language_known_);
+        if (!language_number_.empty()) sr::SetSetting("kernel.user_language", language_number_);
 
         {
             // Internal resolution scale (1-3, default 2), read from
@@ -774,6 +854,23 @@ protected:
         REXLOG_INFO("Xbox Live sign-in: {}", live_reason_ ? std::string("on (") + live_reason_ + ")"
                                                           : std::string("off (no online play files, or xbox_live.off)"));
         if (!sr::PlayerName().empty()) REXLOG_INFO("Player name: {}", sr::PlayerName());
+        {
+            const std::string language = sr::GetSetting("kernel.user_language");
+            // 0 = the PC's language; a number the game has no strings for is English.
+            std::string prefix = LanguagePrefix(language);
+            if (language == "0") prefix = "the PC's language";
+            else if (prefix.empty()) prefix = "US";
+            if (language_number_.empty()) {
+                REXLOG_INFO("Language: {} (kernel.user_language {}, no language.txt)", prefix, language);
+            } else if (language != language_number_) {
+                REXLOG_INFO("Language: {} (kernel.user_language {} from the config file or command line; language.txt "
+                            "\"{}\" not used)", prefix, language, language_text_);
+            } else if (language_known_) {
+                REXLOG_INFO("Language: {} (language.txt \"{}\")", prefix, language_text_);
+            } else {
+                REXLOG_INFO("Language: US (language.txt \"{}\" is not en, de, fr, es or it)", language_text_);
+            }
+        }
         REXLOG_INFO("Texture cache limits: {} / {} MB", texture_soft_mb_, texture_hard_mb_);
         REXLOG_INFO("Draw resolution scale: {}x", res_scale_);
 #if SR_GPU_DIRECT_SUBMIT
@@ -803,18 +900,37 @@ protected:
         // Whompay's Mod Loader: file replacements must be in place before the
         // game opens anything; they go over game: when the game is loaded.
         {
+            const std::vector<std::filesystem::path> folders = wml::Initialize(root, game_dir);
             std::vector<rex::filesystem::MountSource> overlays;
-            for (const auto& folder : wml::Initialize(root, game_dir)) overlays.push_back({folder, nullptr});
+            for (const auto& folder : folders) overlays.push_back({folder, nullptr});
+            // What is laid over the game files, top first, for the keyboard
+            // prompts (glyphs.cpp follows textures a mod changed): a
+            // title.game_vfs_overlay folder sits above the mods' folders.
+            std::vector<std::filesystem::path> mounted;
+            std::error_code ec;
+            if (const auto top = GetTitleRuntime().GetTitlePaths().game_vfs_overlay.Get();
+                !top.empty() && std::filesystem::is_directory(top, ec))
+                mounted.push_back(top);
             if (!overlays.empty()) {
                 if (auto set = GetTitleRuntime().SetVFSOverlays(std::move(overlays)); !set) {
                     REXLOG_ERROR("Mod files could not be laid over the game files: {}", set.error().GetDescription());
+                } else {
+                    mounted.insert(mounted.end(), folders.begin(), folders.end());
                 }
             }
+            wml::SetGameFileOverlays(std::move(mounted));
         }
 
         // The hidden arrow: the mouse moves the camera (kbm.cpp). The World
         // Studio editor host keeps it.
         if (!sr::world_studio::EditorHostEnabled()) GetInput().SetPointerMode(rex::PointerMode::kHidden);
+        // Windowed mode: the arrow shows while kbm.cpp has let it go.
+        sr::SetCursorReleaseListener([this](bool released) {
+            GetUI().PostTask([this, released]() {
+                GetInput().SetPointerMode(released || !GetUI().IsFocused() ? rex::PointerMode::kFree
+                                                                           : rex::PointerMode::kHidden);
+            });
+        });
 
         ui_listener_ = GetUI().AddEventListener(*this);
         if (!fps_overlay_.Initialize(GetUI())) {
@@ -848,6 +964,9 @@ protected:
                 fps_shown_ = fps_overlay_.IsVisible();
             });
         };
+        // Main menu QUIT GAME (sr::RequestQuit): the same path as the
+        // window's X button (the shutdown in OnStop).
+        host.close_window = [this]() { RequestShutdown(); };
         sr::SetOptionsHost(std::move(host));
         sr::ReportPortSettings();
         return rex::Ok();
@@ -921,6 +1040,41 @@ protected:
         return rex::Ok();
     }
 
+    // A start step failed (the window, the graphics driver, the game files,
+    // default.xex, the game's main thread), and the SDK closes the game. It
+    // used to close without a word, the reason only in the log (#91, #95).
+    // Logs "Start failed: <reason>" (the mod loader looks for it) and tells
+    // the player what failed, the game folder where it matters and where the
+    // log is.
+    void ReportError(std::string_view message) override {
+        bool game_files = false;
+        const std::string reason = StartFailureReason(message, game_files);
+        REXLOG_ERROR("Start failed: {} ({})", reason, message);
+        // Folders as Windows shows them (C:\Games\...\game, not .../x/../game).
+        const auto shown = [](std::filesystem::path path) {
+            return rex::string::PathToUTF8(path.lexically_normal().make_preferred());
+        };
+        std::string text = reason + "\n\n(" + std::string(message) + ")";
+        if (game_files) text += "\n\nGame folder: " + shown(rex::string::to_path(sr::GetSetting("title.game_root")));
+        const std::filesystem::path logs = log_root.Get();
+        text += "\n\nThe log has the details (the newest saintsrow_sdk file):\n" +
+                (logs.empty() ? std::string("the logs folder next to saintsrow.exe") : shown(logs));
+        if (rex::ui::IUISystem* ui = FindUI(); ui && ui->HasWindow()) {
+            ui->ShowMessage(rex::MessageType::kError, "Saints Reborn could not start", text);
+        } else if (!IsHeadlessRequested()) {
+#ifdef _WIN32
+            // No window yet: a native box headed with the game's name (the
+            // SDK's own is headed "ReXGlue").
+            std::wstring wide(text.size(), L'\0');
+            wide.resize(MultiByteToWideChar(CP_UTF8, 0, text.data(), int(text.size()), wide.data(), int(wide.size())));
+            MessageBoxW(nullptr, wide.c_str(), L"Saints Reborn could not start",
+                        MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND);
+#else
+            rex::ShowMessageBox(rex::MessageType::kError, "Saints Reborn could not start.\n\n" + text);
+#endif
+        }
+    }
+
     // The game ended on its own: close, as the console would go back to the
     // dashboard (no restart prompt).
     void OnTitleExit(rex::kernel::TitleExitReason reason) override {
@@ -951,6 +1105,7 @@ protected:
         wml::SetOverlayTextListener(nullptr);
         wml::SetOverlayBeamsListener(nullptr);
         sr::photo::SetPanelListener(nullptr);
+        sr::SetCursorReleaseListener(nullptr);
 #ifdef _WIN32
         if (null_page_handler_) {
             RemoveVectoredExceptionHandler(null_page_handler_);
@@ -969,9 +1124,11 @@ protected:
     // UI events (the window) and input events (keys, mouse) on the UI thread.
     void OnUIEvent(const rex::ui::UIEvent& event) override {
         // The arrow is hidden while the game has focus (the mouse moves the
-        // camera) and shows again when the window loses it.
+        // camera), unless it was let go in windowed mode (kbm.cpp), and shows
+        // again when the window loses it.
         if (event.GetType() == rex::ui::UIEvent::Type::kFocus && !sr::world_studio::EditorHostEnabled()) {
-            GetInput().SetPointerMode(GetUI().IsFocused() ? rex::PointerMode::kHidden : rex::PointerMode::kFree);
+            GetInput().SetPointerMode(GetUI().IsFocused() && !sr::CursorReleased() ? rex::PointerMode::kHidden
+                                                                                    : rex::PointerMode::kFree);
         }
     }
 
@@ -1011,6 +1168,8 @@ private:
     // Startup values logged once the log file is open (OnInit).
     int gpu_adapter_ = -1;
     const char* live_reason_ = nullptr;
+    std::string language_number_, language_text_;  // from language.txt ("" = no file)
+    bool language_known_ = false;
     int res_scale_ = 1;
     int gpu_queue_depth_ = 0, gpu_max_lag_us_ = 0;
     std::string anti_aliasing_;  // empty = the SDK's default (none)

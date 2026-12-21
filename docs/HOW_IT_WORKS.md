@@ -67,7 +67,9 @@ loaded textures in guest memory when the input device or context changes and
 writes the matching version; the GPU texture cache sees the write and uploads
 it. The file contains parts of the game's textures, so it is never distributed:
 `tools/glyphgen` builds it during setup from the player's own packfiles and our
-own pictures (`tools/glyphgen/art.png`).
+own pictures (`tools/glyphgen/art.png`). When a mod replaces one of these
+textures (a HUD reskin), the mod's version is read at start-up and the keyboard
+pictures go on it instead.
 
 Performance: the guest C library's `memset` and `memcpy` run natively; a
 background copy of the game (for example a second window) is limited to 30 FPS;
