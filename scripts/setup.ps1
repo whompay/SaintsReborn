@@ -63,8 +63,9 @@ function Run($exe, [string[]]$argList) {
 }
 
 if ($Clean) {
-    Step "Removing previous build output"
-    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $GameBuild, (Join-Path $Build "generated"), (Join-Path $Build "stamps")
+    Step "Removing the game build (the SDK and the compiler stay)"
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $GameBuild, (Join-Path $Root "project\generated"),
+        (Join-Path $Build "generated"), (Join-Path $Build "stamps\game"), (Join-Path $Build "stamps\codegen")
 }
 $Stamps = Join-Path $Build "stamps"
 New-Item -ItemType Directory -Force -Path $Stamps | Out-Null
@@ -287,7 +288,6 @@ $series = @(SortByName (Get-ChildItem -Directory -Force $SdkPatches) | ForEach-O
 $seriesKey = TextHash (($series | ForEach-Object { "$($_.Topic)/$($_.File.Name) $(FileHash $_.File.FullName)" }) -join "`n")
 $sdkKey = "$SdkCommit $seriesKey $toolchainKey"
 if ($PgoOn -and (Test-Path $GpuPgo)) { $sdkKey += " " + (FileHash $GpuPgo) }
-if ($EosOn) { $sdkKey += " eos" }
 if (-not (Done "sdk" $sdkKey)) {
     # A clone made for another SDK version is made again: checkout leaves the
     # submodule folders the old version had (v0.15 dropped eight and renamed
@@ -376,7 +376,6 @@ if (-not (Done "sdk" $sdkKey)) {
         $sdkArgs = @("--preset", "win-amd64", "-DCMAKE_INSTALL_PREFIX=$(CMakePath $SdkInstall)",
             "-DCMAKE_C_COMPILER=$(CMakePath $Clang)", "-DCMAKE_CXX_COMPILER=$(CMakePath $ClangXX)")
         if ($PgoOn -and (Test-Path $GpuPgo)) { $sdkArgs += @("-DREX_GPU_PGO=use", "-DREX_GPU_PGO_PROFILE=$(CMakePath $GpuPgo)") }
-        if ($EosOn) { $sdkArgs += "-DREX_EOS_SDK_INCLUDE=$(CMakePath (Join-Path $Eos 'SDK\Include'))" }
         Run "cmake" $sdkArgs
         Run "cmake" @("--build", "out/build/win-amd64", "--target", "install", "--config", "Release", "-j", "$BuildJobs")
     } finally {

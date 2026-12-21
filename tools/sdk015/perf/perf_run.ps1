@@ -4,10 +4,10 @@
 # named thread, and the MEASURE lines of a measure-only SDK build. The game is
 # read from -Game read-only; every write goes to -Out (made fresh each run).
 #   perf_run.ps1 -Label base [-Extra --runtime.host_commit_cache=false] [-Start 50] [-Measure 60]
-#                [-Affinity 0xF] [-Game C:\Games\SaintsReborn\dist\game]
+#                [-Affinity 0xF] -Game <installed dist\game>
 param(
     [Parameter(Mandatory = $true)][string]$Label,
-    [string]$Game = "C:\Games\SaintsReborn\dist\game",
+    [Parameter(Mandatory = $true)][string]$Game,
     [string]$Out = "",
     [string]$Extra = "",
     [int]$Start = 50,
@@ -25,12 +25,16 @@ if (Test-Path $Out) { Remove-Item -Recurse -Force $Out }
 New-Item -ItemType Directory -Force $Out | Out-Null
 $Out = (Resolve-Path $Out).Path
 
-# The test save and the profile settings, copied (the game folder is only read).
-$save = "B13EBABEBABEBABE\545107D1\00000001\23@87640054@4@11_03_26@05_54_46"
+# The newest save and the profile settings, copied (the game folder is only read).
+$saves = Join-Path $Game "B13EBABEBABEBABE\545107D1\00000001"
+$newest = Get-ChildItem -Directory $saves | Sort-Object LastWriteTime | Select-Object -Last 1
+if (-not $newest) { throw "no save in $saves" }
+$save = "B13EBABEBABEBABE\545107D1\00000001\$($newest.Name)"
 New-Item -ItemType Directory -Force (Join-Path $Out "user\$save") | Out-Null
-Copy-Item (Join-Path $Game "$save\game.dat") (Join-Path $Out "user\$save\game.dat")
+Copy-Item (Join-Path $newest.FullName "*") (Join-Path $Out "user\$save")
 New-Item -ItemType Directory -Force (Join-Path $Out "user\545107D1\profile\User") | Out-Null
-Copy-Item (Join-Path $Game "545107D1\profile\00xJ0\63E83FF*") (Join-Path $Out "user\545107D1\profile\User\")
+$profile = Get-ChildItem -Directory (Join-Path $Game "545107D1\profile") | Select-Object -First 1
+if ($profile) { Copy-Item (Join-Path $profile.FullName "*") (Join-Path $Out "user\545107D1\profile\User\") }
 
 $gameArgs = @(
     "--app.root=$Out", "--app.config_file=$Out\saintsrow.toml", "--app.log_root=$Out\logs",

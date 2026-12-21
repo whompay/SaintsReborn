@@ -1,13 +1,13 @@
 # rexglue SDK v0.15 port tools
 
-Port of Saints Reborn from rexglue v0.10.0 to v0.15.0. Plan and results:
-`saints-reborn-research/notes/server/sdk_v015_migration_plan.md` and `sdk_v015_stage_log.md`.
+Developer tools for the port of Saints Reborn from rexglue v0.10.0 to v0.15.0: building the SDK with the patch series,
+small test titles, a test runner and performance runs. Players and `setup.bat` don't need them.
 
 ## Scripts (Windows PowerShell 5.1)
 
 | Script | What it does |
 |---|---|
-| `env.ps1` | VS 2022 dev shell (MSVC libs, Windows SDK, CMake, Ninja) + LLVM 22 first on PATH (`$env:SR_LLVM`, default `C:\Users\Joseph\dev\toolchains\llvm-22.1.8`). v0.15 refuses Clang < 22 on Windows. |
+| `env.ps1` | VS 2022 dev shell (MSVC libs, Windows SDK, CMake, Ninja) + LLVM 22 first on PATH (`$env:SR_LLVM`, default the one setup downloads, `build\toolchain\llvm-22.1.8`). v0.15 refuses Clang < 22 on Windows. |
 | `build_sdk.ps1 [-Rebuild] [-Tests]` | Clones v0.15.0 into `build/rexglue-sdk-v015` if missing, makes branch `saints-reborn/v0.15` from the patch series below, builds and installs into `build/rexglue-sdk-v015-install`, then removes the CMake user-registry entry the install adds. |
 | `stage1.ps1 -Game <folder with default.xex> [-CodegenOnly]` | v0.15 codegen on a copy of `project/saintsrow_manifest.toml` and the bare title build (`bare/`) in `build/sdk015-bare`. |
 | `build_project.ps1 -Game <folder with default.xex> [-Reconfigure] [-Target <t>]` | Stage 2: builds `project/` (the game with the port's host code) as setup does; the build runs codegen from `project/saintsrow_manifest.toml` (the script copies `default.xex` to the worktree's git-ignored `dist\game`). Build folder `build/sdk015-project/game`. Waits while another game or build runs. |
@@ -32,11 +32,10 @@ applied in folder order. Each topic has one owner; a session only adds or change
 To export a folder after committing in the SDK checkout:
 `git -C build/rexglue-sdk-v015 format-patch -o tools/sdk015/sdk-patches/<folder> <first-commit-of-topic>^..saints-reborn/v0.15`
 
-## Rules on this PC
+## Running tests
 
-- One heavy job at a time (SDK or game build, game run): before starting one, wait while any `saintsrow`, `ninja`,
-  `clang`, `clang++` or `lld-link` process runs. `run_bare.ps1` does this itself.
-- The installed game `C:\Games\SaintsReborn` is read only: pass `C:\Games\SaintsReborn\dist\game` as `-Game`; never
-  write there. Saves for tests are copied into the test folder (`user\B13EBABEBABEBABE\545107D1\00000001\...`).
+- One heavy job at a time (SDK or game build, game run): `run_bare.ps1` and `build_project.ps1` wait while any
+  `saintsrow`, `ninja`, `clang`, `clang++` or `lld-link` process runs.
+- Pass an installed game's `dist\game` as `-Game`: it is mounted read-only, and every write (config, logs, saves,
+  caches) goes to `-Out`. `-Prepare <dist>` copies the saves and core parts a test needs into `-Out`.
 - A test game takes keyboard focus for its key presses; keep runs short.
-- Nothing is pushed; commits stay on each worktree's branch.

@@ -37,14 +37,22 @@ try {
     # (git format-patch output). -Rebuild makes the branch again from the folders.
     & git rev-parse --verify --quiet saints-reborn/v0.15 *> $null
     if ($LASTEXITCODE -ne 0 -or $Rebuild) {
+        # A failed earlier run may have left an am in progress; files an older
+        # series added survive checkout --force and would block the new one.
+        & git am --quit *> $null
         git -c advice.detachedHead=false checkout -q --force v0.15.0
+        git clean -fdq -- include src resources cmake docs
         git branch -f saints-reborn/v0.15 v0.15.0
         git switch -q saints-reborn/v0.15
         $series = Get-ChildItem (Join-Path $PSScriptRoot "sdk-patches") -Directory | Sort-Object Name | ForEach-Object {
             Get-ChildItem (Join-Path $_.FullName "*.patch") | Sort-Object Name
         }
-        if ($series) { git am --keep-cr @($series.FullName) }
-        if ($LASTEXITCODE -ne 0) { throw "SDK patch series does not apply (git am --abort to clean up)" }
+        # The same committer, no signing and no hooks on every PC (as setup.ps1).
+        $env:GIT_COMMITTER_NAME = "Saints Reborn setup"; $env:GIT_COMMITTER_EMAIL = "setup@saintsreborn.invalid"
+        $noHooks = Join-Path $Root "build\sdk015-no-hooks"
+        New-Item -ItemType Directory -Force $noHooks | Out-Null
+        if ($series) { git -c commit.gpgSign=false -c "core.hooksPath=$noHooks" -c "user.name=Saints Reborn setup" -c "user.email=setup@saintsreborn.invalid" am --keep-cr @($series.FullName) }
+        if ($LASTEXITCODE -ne 0) { & git am --abort *> $null; throw "SDK patch series does not apply" }
     }
     cmake --preset win-amd64 "-DCMAKE_INSTALL_PREFIX=$Install"
     if ($LASTEXITCODE -ne 0) { throw "SDK configure failed" }

@@ -79,38 +79,29 @@ starts the game.
 
 ## SDK changes
 
-The patch series in `tools/sdk015/sdk-patches` (one folder per topic; some of the
-changes below were made upstream by SDK v0.15 and are no longer carried):
+The game runs on ReXGlue SDK v0.15.0 with a patch series in
+`tools/sdk015/sdk-patches`, one folder per topic, applied in folder order.
+The GPU and renderer fixes (`20-gpu`) and the 1 GB memory option (`50-bigmem`)
+join the list as they are merged.
 
-- **Nested indirect buffers.** Indirect buffers were read through a ring buffer
-  exactly as large as the data, so its write position wrapped to zero and every
-  nested buffer executed nothing. Saints Row draws most of its scene through
-  them. The fix gives the reader one spare dword.
-- **Waiting on memory.** When the GPU waits for a value written by a guest
-  interrupt handler, the command processor now runs queued work while waiting,
-  and gives up after a time limit instead of deadlocking.
-- **Robustness.** Nested indirect buffers are limited in depth and skipped when
-  they do not contain plausible GPU commands; unknown or broken packets are
-  skipped instead of aborting the rest of a buffer.
-- **Guest data source.** GPU data written only through the CPU's virtual
-  mapping is read from there when the physical view is empty.
-- **Rendering.** Unbound textures sample as white instead of black; draws
-  without a finished pipeline are skipped; zero-scale viewports and 4-vertex
-  resolve rectangles are handled.
-- **Audio.** Audio client registration no longer holds a global lock while
-  creating the audio driver (which could deadlock) and no longer hands out
-  audio buffers before the client is fully registered.
-- **Occlusion queries** are measured on the GPU with Direct3D 12 queries. The
-  game uses separate memory blocks for the start and end of a query (one pair
-  per screen tile) and reads the results a frame or two later; results are
-  written back as soon as the GPU has finished the work, instead of reporting
-  every query as visible.
-- **Calls to unknown functions** return 0 instead of terminating the program.
-- **Input** is ignored while the window is not focused.
-- **Guest interrupt locks.** Recompiled code that turns interrupts off used to
-  take one process-wide lock (and `mfmsr` locked and unlocked it every time).
-  On the console this only stops the current hardware thread being preempted,
-  and the code it protects already uses atomic reservations, so the lock is now
-  per thread. `REX_GUEST_GLOBAL_LOCK=1` restores the old behaviour.
-- **Frame pacing.** Guest vertical blanks can follow the frame rate cap, so
-  frame caps above 60 work with the 60 FPS mod.
+- **`00-core`: calls to unknown functions** return 0 and are logged instead of
+  terminating the program.
+- **`10-small`:**
+  - Direct3D 12 upload pages get 64 KiB of padding (a crash with AMD's RADV
+    driver under Proton);
+  - relative shader constant indices are clamped (out-of-range reads);
+  - `XamCreateEnumeratorHandle` gives the title its private block and an empty
+    list (the Marketplace offer check before joining an invite, and the pause
+    menu's Audio Player);
+  - map packs are found in `kernel.marketplace_content_root`;
+  - profile setting loads and saves are logged;
+  - `REX_GPU_PGO` builds the Direct3D 12 driver with profile-guided
+    optimisation.
+- **`30-online`: network hooks** let the online layer (`project/src/online`,
+  Xbox Live and System Link over Epic Online Services) see and redirect the
+  game's sockets.
+- **`40-perf`: guest memory commits** skip pages that are already committed.
+
+The game's own overrides of SDK functions (kernel exports, XAM, the online
+layer) are project code: `REX_EXPORT` in `project/src/exports.cpp` and
+`project/src/online`.

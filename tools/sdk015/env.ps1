@@ -1,7 +1,8 @@
 # SDK v0.15 port: build environment (dot-source it).
 # VS 2022 Build Tools give the MSVC libraries, the Windows SDK, CMake and Ninja;
 # LLVM 22 comes first on PATH because rexglue v0.15 refuses Clang < 22 on Windows.
-param([string]$Llvm = $(if ($env:SR_LLVM) { $env:SR_LLVM } else { "C:\Users\Joseph\dev\toolchains\llvm-22.1.8" }))
+# Default LLVM: the one setup.ps1 downloads (build\toolchain\llvm-22.1.8).
+param([string]$Llvm = $(if ($env:SR_LLVM) { $env:SR_LLVM } else { Join-Path $PSScriptRoot "..\..\build\toolchain\llvm-22.1.8" }))
 
 $ErrorActionPreference = "Stop"
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"

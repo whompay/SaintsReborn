@@ -179,7 +179,7 @@ pub fn sdk_only(r: &Reporter, root: &Path, accept_license: bool) -> Result<Strin
     fs::create_dir_all(&stamps.0)?;
     let jobs = jobs().to_string();
     let (sdk_src, sdk_install) = (build.join("rexglue-sdk"), build.join("sdk"));
-    build_sdk(r, &tc, root, &stamps, &sdk_src, &sdk_install, &jobs, None)?;
+    build_sdk(r, &tc, root, &stamps, &sdk_src, &sdk_install, &jobs)?;
     let rexglue = host_rexglue(r, &tc, &sdk_src, &sdk_install, &build, &jobs)?;
     let mut c = tc.env.command(&rexglue);
     c.arg("--help");
@@ -387,16 +387,7 @@ fn build_game(
         .eos
         .clone()
         .filter(|e| e.join("SDK").join("Include").join("eos_sdk.h").is_file());
-    let sdk_key = build_sdk(
-        r,
-        tc,
-        root,
-        &stamps,
-        &sdk_src,
-        &sdk_install,
-        &jobs,
-        eos.as_deref(),
-    )?;
+    let sdk_key = build_sdk(r, tc, root, &stamps, &sdk_src, &sdk_install, &jobs)?;
 
     // ---- the game. Its build recompiles default.xex first (rexglue codegen)
     // and redoes that by itself when the manifest or the game changes.
@@ -480,7 +471,6 @@ fn build_sdk(
     sdk_src: &Path,
     sdk_install: &Path,
     jobs: &str,
-    eos: Option<&Path>,
 ) -> Result<String> {
     let commit = sdk_commit(root);
     let series = sdk_patch_series(root)?;
@@ -497,9 +487,6 @@ fn build_sdk(
     let mut sdk_key = format!("{commit} {series_key} {}", config::TOOLCHAIN_ID);
     if let Some(g) = &gpu_pgo {
         sdk_key += &format!(" {}", sha1_file(g)?);
-    }
-    if let Some(e) = eos {
-        sdk_key += &format!(" eos={}", e.display());
     }
     if stamps.done("sdk", &sdk_key) {
         r.log("ReXGlue SDK already built - skipping.");
@@ -526,12 +513,6 @@ fn build_sdk(
     if let Some(g) = &gpu_pgo {
         c.arg("-DREX_GPU_PGO=use")
             .arg(format!("-DREX_GPU_PGO_PROFILE={}", cm(g)));
-    }
-    if let Some(e) = eos {
-        c.arg(format!(
-            "-DREX_EOS_SDK_INCLUDE={}",
-            cm(&e.join("SDK").join("Include"))
-        ));
     }
     run(r, c, "Configuring the ReXGlue SDK", |_| {})?;
     let mut c = tc.env.command(&tc.cmake);

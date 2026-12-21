@@ -67,9 +67,8 @@ Proton.
 - Windows 10 or 11 (64-bit) and a GPU with Direct3D 12 support.
 - [Visual Studio 2022](https://visualstudio.microsoft.com/downloads/)
   (Community or Build Tools, both free) with the **Desktop development with
-  C++** workload and these individual components:
-  - C++ Clang Compiler for Windows
-  - C++ CMake tools for Windows
+  C++** workload and the individual component C++ CMake tools for Windows.
+  Setup downloads the compiler (LLVM/clang 22.1.8, about 820 MB) once.
 - [Git for Windows](https://git-scm.com/download/win).
 - About 15 GB of free disk space and 16 GB of RAM. The first build takes
   30–90 minutes depending on your CPU.

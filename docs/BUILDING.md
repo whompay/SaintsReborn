@@ -27,7 +27,7 @@ A log of the last run is written to `build/setup.log`.
 
 ```
 setup.bat -Iso "D:\Games\Saints Row.iso"   # skip the file picker
-setup.bat -Clean                           # redo steps 4 and 5
+setup.bat -Clean                           # rebuild the game (step 4) from scratch; the SDK stays
 ```
 
 To start completely from scratch, delete the `build` and `dist` folders. Note
@@ -37,8 +37,8 @@ that `dist/game` also holds your saves.
 
 **"Visual Studio 2022 was not found" / "missing components"**
 Open the Visual Studio Installer, choose *Modify*, and make sure *Desktop
-development with C++* is selected along with the individual components *C++
-Clang Compiler for Windows* and *C++ CMake tools for Windows*.
+development with C++* is selected along with the individual component *C++
+CMake tools for Windows*. (The compiler, LLVM/clang 22, is downloaded by setup.)
 
 **"default.xex is not the version this port was made for"**
 The port's hooks refer to fixed addresses in one specific build of the game.

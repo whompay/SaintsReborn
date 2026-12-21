@@ -10,7 +10,7 @@ files, you are responsible for complying with them.
 ## ReXGlue SDK
 
 https://github.com/rexglue/rexglue-sdk — the patches in `tools/sdk015/sdk-patches` are
-a modification of this software and is distributed under the same license:
+a modification of this software and are distributed under the same license:
 
 ```
 Copyright (c) 2026, Tom Clay <tomc@tctechstuff.com>
