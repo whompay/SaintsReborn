@@ -963,6 +963,22 @@ PPC_FUNC(sub_82106580) {
     __imp__sub_82106580(ctx, base);
 }
 
+// Sound filter update (slot r3): sets the filter amount and enables the effect on
+// the slot's submix voice (slot+8). A slot whose voice failed to be created (see
+// SrSkipNullVoiceDispatch) has none, and the original calls through its null
+// vtable: "Call to invalid or unregistered function at 0x00000000" (return
+// addresses 0x82604624, 0x82106864) 20-75 times a second. Skip it: the call did
+// nothing anyway, and the effect's flag stays clear, so releasing the slot
+// doesn't dispatch either.
+extern "C" void __imp__sub_821067D0(PPCContext& ctx, uint8_t* base);
+PPC_FUNC(sub_821067D0) {
+    const uint32_t slot = ctx.r3.u32;
+    if (slot != 0 && GRd32(base, slot + 8) == 0) {
+        return;
+    }
+    __imp__sub_821067D0(ctx, base);
+}
+
 // Huffman/inflate decoder (state r3). With null decode tables it makes no
 // progress and spins forever; bail out with 0 when the state or its tables are
 // clearly not valid pointers.

@@ -4,10 +4,18 @@
 
 #include "saintsrow_init.h"
 
+#include <rex/logging/log_category.h>
+
 // sub_82105FE8 @ 0x821061BC: per-voice virtual call. Slots whose voice failed
 // to be created are null; skip the dispatch (jumps to 0x821061D8) for those.
 bool SrSkipNullVoiceDispatch(PPCRegister& r28) {
-    return r28.u32 == 0;
+    if (r28.u32 != 0) return false;
+    // How many of the 128 filter voices failed (once at boot): their sounds play
+    // without the game's filter. Logged so a report can say why.
+    static int failed = 0;
+    ++failed;
+    if (failed == 1 || failed % 16 == 0) REXLOG_INFO("Audio: {} filter voice(s) could not be created; their sounds play unfiltered", failed);
+    return true;
 }
 
 // sub_8265F4F0 @ 0x8265F50C / 0x8265F554 / 0x8265F660: byte loads that bound
