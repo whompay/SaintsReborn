@@ -1503,17 +1503,30 @@ index d54df86..09a0939 100644
  
  }  // namespace rex::system
 diff --git a/include/rex/system/xam/user_profile.h b/include/rex/system/xam/user_profile.h
-index ec37017..4015508 100644
+index ec37017..b5ddf58 100644
 --- a/include/rex/system/xam/user_profile.h
 +++ b/include/rex/system/xam/user_profile.h
-@@ -217,8 +217,10 @@ class UserProfile {
+@@ -11,6 +11,7 @@
+ 
+ #pragma once
+ 
++#include <filesystem>
+ #include <memory>
+ #include <string>
+ #include <unordered_map>
+@@ -217,8 +218,15 @@ class UserProfile {
    UserProfile();
  
    uint64_t xuid() const { return xuid_; }
 -  std::string name() const { return name_; }
 -  uint32_t signin_state() const { return 1; }
-+  // The player name from the options (cvar xam_player_name), else "User".
++  // The player name from the options (cvar xam_player_name), else "Player-"
++  // and 4 hex digits of the multiplayer XUID (online_identity.cpp PlayerName).
 +  std::string name() const;
++  // Folder of the profile settings and the multiplayer character in profiles
++  // (<content>/<title>/profile, content_manager.cpp): the player name, else the
++  // folder an older version made (Windows user name) when it is there, else "User".
++  std::string folder_name(const std::filesystem::path& profiles) const;
 +  // 1 = signed in locally, 2 = signed in to Xbox Live (cvar xam_signed_in_to_live).
 +  uint32_t signin_state() const;
    uint32_t type() const { return 1 | 2; /* local | online profile? */ }
@@ -65229,10 +65242,10 @@ index 2b222da..0353440 100644
      case 0x000B0071: {
 diff --git a/src/kernel/xam/apps/xgi_live.inc b/src/kernel/xam/apps/xgi_live.inc
 new file mode 100644
-index 0000000..8374e16
+index 0000000..cef9f64
 --- /dev/null
 +++ b/src/kernel/xam/apps/xgi_live.inc
-@@ -0,0 +1,606 @@
+@@ -0,0 +1,599 @@
 +// Saints Reborn: Xbox Live sessions over Epic Online Services (included by
 +// xgi_app.cpp; only active with the cvar xam_signed_in_to_live).
 +//
@@ -65257,8 +65270,6 @@ index 0000000..8374e16
 +// packets outside a Private Party only flow between unmodded games
 +// (eos_lan.cpp SetPrivateSession). Story co-op by join code has no such rule.
 +
-+REXCVAR_DECLARE(std::string, xam_player_name);
-+
 +namespace rex::system::eoslan {
 +struct LiveAdvertEntry {
 +  std::string text;
@@ -65275,7 +65286,7 @@ index 0000000..8374e16
 +bool JoinAdvertisedSession(const std::string& session_hex, const std::string& name);
 +}  // namespace rex::system::eoslan
 +namespace rex::system::online {
-+std::string SafeName(const std::string& wanted);
++std::string PlayerName();  // never the Windows user name
 +bool Modded();
 +std::string ModdedReason();
 +void Notice(const std::string& text);
@@ -65389,12 +65400,7 @@ index 0000000..8374e16
 +    v.push_back(uint8_t(bytes.size()));
 +    v.insert(v.end(), bytes.begin(), bytes.end());
 +  }
-+  std::string name = rex::cvar::GetFlagByName("xam_player_name");
-+  if (name.empty()) {
-+    const char* env = std::getenv("USERNAME");
-+    name = env && *env ? env : "Player";
-+  }
-+  name = rex::system::online::SafeName(name);
++  const std::string name = rex::system::online::PlayerName();
 +  v.push_back(uint8_t(name.size()));
 +  v.insert(v.end(), name.begin(), name.end());
 +  v.push_back(uint8_t((modded ? 1 : 0) | (ranked ? 2 : 0) | ((g_live.flags & kFlagMatchmaking) ? 4 : 0) |
@@ -67830,10 +67836,10 @@ index fc46d86..7987be3 100644
      target_compile_definitions(rexruntime PUBLIC REX_HAS_D3D12=1)
 diff --git a/src/system/eos_lan.cpp b/src/system/eos_lan.cpp
 new file mode 100644
-index 0000000..139ce6a
+index 0000000..6a21422
 --- /dev/null
 +++ b/src/system/eos_lan.cpp
-@@ -0,0 +1,2223 @@
+@@ -0,0 +1,2203 @@
 +/**
 + * EOS virtual LAN (Saints Reborn): the game's System Link traffic carried over
 + * Epic Online Services P2P, so System Link works over the internet with no VPN.
@@ -67891,10 +67897,9 @@ index 0000000..139ce6a
 +#include "eos_lobby.h"
 +#include "eos_p2p.h"
 +
-+REXCVAR_DECLARE(std::string, xam_player_name);
-+
 +namespace rex::system::online {
 +std::string SafeName(const std::string& wanted);
++std::string PlayerName();  // never the Windows user name
 +bool IsReservedName(const std::string& name);
 +bool PacketHasReservedName(const uint8_t* data, size_t len);
 +std::string OwnerProof(const std::string& puid);
@@ -68395,12 +68400,7 @@ index 0000000..139ce6a
 +    static EOS_Connect_UserLoginInfo info{};
 +    info.ApiVersion = EOS_CONNECT_USERLOGININFO_API_LATEST;
 +    static std::string name;
-+    char user[64] = {};
-+    DWORD n = sizeof(user);
-+    name = rex::cvar::GetFlagByName("xam_player_name");
-+    if (name.empty()) name = GetUserNameA(user, &n) ? std::string(user).substr(0, 30) : "Player";
-+    name = rex::system::online::SafeName(name);
-+    if (name.empty()) name = "Player";
++    name = rex::system::online::PlayerName();
 +    info.DisplayName = name.c_str();
 +    EOS_Connect_LoginOptions l{};
 +    l.ApiVersion = EOS_CONNECT_LOGIN_API_LATEST;
@@ -68420,15 +68420,11 @@ index 0000000..139ce6a
 +    return flags + "|" + n + "|" + w + "\n";
 +  };
 +  std::string text = "#ready\n";
-+  std::string my_name = rex::cvar::GetFlagByName("xam_player_name");
-+  if (my_name.empty()) {
-+    const char* env = std::getenv("USERNAME");
-+    my_name = env && *env ? env : "Player";
-+  }
++  const std::string my_name = rex::system::online::PlayerName();
 +  std::string my_where = rex::cvar::GetFlagByName("online_session");
 +  if (my_where.empty()) my_where = rex::cvar::GetFlagByName("online_activity");
 +  text += line(std::string("s") + (rex::system::online::Modded() ? "m" : "") + (my_proof.empty() ? "" : "o"),
-+               rex::system::online::SafeName(my_name), my_where);
++               my_name, my_where);
 +  std::vector<std::string> others;
 +  for (EOS_ProductUserId m : members) {
 +    auto it = peers.find(m);
@@ -69208,12 +69204,7 @@ index 0000000..139ce6a
 +    my_proof = rex::system::online::OwnerProof(my_puid);
 +    if (!my_proof.empty()) REXSYS_INFO("EOS LAN: owner proof published for {}", my_puid);
 +  }
-+  std::string name = rex::cvar::GetFlagByName("xam_player_name");
-+  if (name.empty()) {
-+    const char* env = std::getenv("USERNAME");
-+    name = env && *env ? env : "Player";
-+  }
-+  want["SRNAME"] = rex::system::online::SafeName(name);
++  want["SRNAME"] = rex::system::online::PlayerName();
 +  want["SROWN"] = my_proof;
 +  {
 +    std::string where = rex::cvar::GetFlagByName("online_session");
@@ -69958,12 +69949,7 @@ index 0000000..139ce6a
 +  if (!text || !*text) return 0;
 +  const auto targets = ChatTargets();
 +  if (targets.empty()) return 0;
-+  std::string name = rex::cvar::GetFlagByName("xam_player_name");
-+  if (name.empty()) {
-+    const char* env = std::getenv("USERNAME");
-+    name = env && *env ? env : "Player";
-+  }
-+  name = rex::system::online::SafeName(name.substr(0, 15));
++  const std::string name = rex::system::online::PlayerName();
 +  std::vector<uint8_t> d = {'S', 'R', 'C', '1'};
 +  uint32_t id;
 +  {
@@ -70174,10 +70160,10 @@ index bd43109..7c34df1 100644
  PPCFunc* ResolveIndirectFunction(uint32_t guest_address) {
 diff --git a/src/system/online_identity.cpp b/src/system/online_identity.cpp
 new file mode 100755
-index 0000000..3756634
+index 0000000..5a9850c
 --- /dev/null
 +++ b/src/system/online_identity.cpp
-@@ -0,0 +1,430 @@
+@@ -0,0 +1,454 @@
 +/**
 + * Saints Reborn online identity and fair play (used by eos_lan.cpp, the
 + * Xbox Live session layer and the user profile).
@@ -70199,6 +70185,7 @@ index 0000000..3756634
 +#include <rex/cvar.h>
 +#include <rex/logging.h>
 +
++#include <algorithm>
 +#include <atomic>
 +#include <cstdio>
 +#include <cstring>
@@ -70448,6 +70435,19 @@ index 0000000..3756634
 +  return xuid;
 +}
 +
++// The name other players, Epic and the stats server see (XamUserGetName /
++// GetGamerTag / GetSigninInfo, Epic login, lobby, chat, Live advert): the
++// player's own (CO-OP tab > Player Name, player_name.txt), else "Player-" and
++// four hex digits of the multiplayer XUID. Never the Windows user name, which
++// is often a real name (the XUID mixes it into a hash that can't be reversed).
++std::string PlayerName() {
++  std::string name = SafeName(rex::cvar::GetFlagByName("xam_player_name"));
++  if (!name.empty()) return name;
++  char fallback[16];
++  std::snprintf(fallback, sizeof(fallback), "Player-%04X", unsigned(OnlineXuid() & 0xFFFF));
++  return fallback;
++}
++
 +
 +// ------------------------------------------------------------ stats server --
 +// Leaderboards (xam_user.cpp LiveStats*, server/gangs/leaderboards.js): plain
@@ -70608,6 +70608,16 @@ index 0000000..3756634
 +}
 +
 +}  // namespace rex::system::online
++
++// SrPlayerName: the name other players see (PlayerName), for the game's chat.
++extern "C" __declspec(dllexport) int SrPlayerName(char* out, int size) {
++  if (!out || size <= 1) return 0;
++  const std::string name = rex::system::online::PlayerName();
++  const int n = std::min<int>(int(name.size()), size - 1);
++  std::memcpy(out, name.data(), size_t(n));
++  out[n] = 0;
++  return n;
++}
 diff --git a/src/system/sr_reserved_names.h b/src/system/sr_reserved_names.h
 new file mode 100644
 index 0000000..017d046
@@ -70701,7 +70711,7 @@ index 0000000..017d046
 +
 +}  // namespace sr_names
 diff --git a/src/system/xam/content_manager.cpp b/src/system/xam/content_manager.cpp
-index bd6c797..c4c6de2 100644
+index bd6c797..e156f22 100644
 --- a/src/system/xam/content_manager.cpp
 +++ b/src/system/xam/content_manager.cpp
 @@ -17,6 +17,7 @@
@@ -70781,11 +70791,26 @@ index bd6c797..c4c6de2 100644
    package->LoadPackageLicenseMask(ResolvePackageHeaderPath(
        data.file_name(), xuid, kernel_state_->title_id(), data.content_type));
    content_license = package->GetPackageLicense();
+@@ -442,11 +471,12 @@ X_RESULT ContentManager::UnmountAndDeleteContent(uint64_t xuid,
+ 
+ std::filesystem::path ContentManager::ResolveGameUserContentPath() {
+   auto title_id = fmt::format("{:08X}", kernel_state_->title_id());
+-  auto user_name = rex::to_path(kernel_state_->user_profile()->name());
++  auto profiles = root_path_ / title_id / kGameUserContentDirName;
+ 
+   // Per-game per-profile data location:
+   // content_root/title_id/profile/user_name
+-  return root_path_ / title_id / kGameUserContentDirName / user_name;
++  // (Saints Reborn: the player name, or the folder an older version made; user_profile.cpp)
++  return profiles / rex::to_path(kernel_state_->user_profile()->folder_name(profiles));
+ }
+ 
+ std::unordered_map<string::string_key_case, ContentPackage*,
 diff --git a/src/system/xam/user_profile.cpp b/src/system/xam/user_profile.cpp
-index a77f5e6..a4383a9 100644
+index a77f5e6..5b1694f 100644
 --- a/src/system/xam/user_profile.cpp
 +++ b/src/system/xam/user_profile.cpp
-@@ -10,17 +10,47 @@
+@@ -10,17 +10,55 @@
   */
  
  #include <sstream>
@@ -70806,6 +70831,7 @@ index a77f5e6..a4383a9 100644
 +
 +namespace rex::system::online {
 +std::string SafeName(const std::string& wanted);
++std::string PlayerName();
 +}
 +
  namespace rex {
@@ -70813,19 +70839,26 @@ index a77f5e6..a4383a9 100644
  namespace xam {
  
 +// Reserved names (e.g. "Whompay") only with the owner key (online_identity.cpp).
-+std::string UserProfile::name() const {
++std::string UserProfile::name() const { return rex::system::online::PlayerName(); }
++
++std::string UserProfile::folder_name(const std::filesystem::path& profiles) const {
 +  std::string n = rex::cvar::GetFlagByName("xam_player_name");
-+  if (n.empty()) {
-+    // No name set yet: the Windows user name (letters, digits, space _ - .,
-+    // 15 at most), like the online layer uses, instead of "User".
-+    const char* env = std::getenv("USERNAME");
-+    for (const char* c = env ? env : ""; *c && n.size() < 15; ++c)
-+      if ((*c >= 'A' && *c <= 'Z') || (*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == ' ' ||
-+          *c == '_' || *c == '-' || *c == '.')
-+        n += *c;
++  if (!n.empty()) {
++    std::string safe = rex::system::online::SafeName(n);
++    return safe.empty() ? std::string("Player") : safe;
 +  }
-+  std::string safe = rex::system::online::SafeName(n.empty() ? name_ : n);
-+  return safe.empty() ? std::string("Player") : safe;
++  // No name set: older versions named the folder after the Windows user name
++  // (letters, digits, space _ - ., 15 at most). That folder stays in use when
++  // it is there (it never leaves this PC); a new one is "User".
++  const char* env = std::getenv("USERNAME");
++  for (const char* c = env ? env : ""; *c && n.size() < 15; ++c)
++    if ((*c >= 'A' && *c <= 'Z') || (*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == ' ' ||
++        *c == '_' || *c == '-' || *c == '.')
++      n += *c;
++  std::string old = rex::system::online::SafeName(n.empty() ? name_ : n);
++  if (old.empty()) old = "Player";
++  std::error_code ec;
++  return std::filesystem::is_directory(profiles / old, ec) ? old : name_;
 +}
 +
 +uint32_t UserProfile::signin_state() const { return REXCVAR_GET(xam_signed_in_to_live) ? 2 : 1; }
@@ -70833,7 +70866,7 @@ index a77f5e6..a4383a9 100644
  UserProfile::UserProfile() {
    // 58410A1F checks the user XUID against a mask of 0x00C0000000000000 (3<<54),
    // if non-zero, it prevents the user from playing the game.
-@@ -137,6 +167,7 @@ void UserProfile::LoadSetting(UserProfile::Setting* setting) {
+@@ -137,6 +175,7 @@ void UserProfile::LoadSetting(UserProfile::Setting* setting) {
      auto setting_id = fmt::format("{:08X}", setting->setting_id);
      auto file_path = content_dir / setting_id;
      auto file = rex::filesystem::OpenFile(file_path, "rb");
@@ -70841,7 +70874,7 @@ index a77f5e6..a4383a9 100644
      if (file) {
        fseek(file, 0, SEEK_END);
        uint32_t input_file_size = static_cast<uint32_t>(ftell(file));
-@@ -163,6 +194,9 @@ void UserProfile::SaveSetting(UserProfile::Setting* setting) {
+@@ -163,6 +202,9 @@ void UserProfile::SaveSetting(UserProfile::Setting* setting) {
      auto setting_id = fmt::format("{:08X}", setting->setting_id);
      auto file_path = content_dir / setting_id;
      auto file = rex::filesystem::OpenFile(file_path, "wb");

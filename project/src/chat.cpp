@@ -106,13 +106,16 @@ bool CoopConnected() {
 #endif
 }
 
+// The name other players see (runtime online_identity.cpp PlayerName): the
+// Player Name, else "Player-" and 4 hex digits; never the Windows user name.
 std::string MyName() {
-  std::string n = rex::cvar::GetFlagByName("xam_player_name");
-  if (n.empty()) {
-    const char* env = std::getenv("USERNAME");
-    n = env && *env ? env : "Player";
-  }
-  return n.substr(0, 15);
+#ifdef _WIN32
+  using Fn = int (*)(char*, int);
+  static const Fn fn = Export<Fn>(L"rexruntime.dll", "SrPlayerName");
+  char buf[32] = {};
+  if (fn && fn(buf, int(sizeof buf)) > 0) return std::string(buf).substr(0, 15);
+#endif
+  return "Player";
 }
 
 void AddLine(const std::string& name, const std::string& text, bool system) {
