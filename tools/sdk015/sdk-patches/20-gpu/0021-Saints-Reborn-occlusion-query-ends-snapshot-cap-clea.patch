@@ -1,0 +1,169 @@
+From 06231f8f714a12a32c375659dc746791de73c9ef Mon Sep 17 00:00:00 2001
+From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 00:22:16 -0700
+Subject: [PATCH 21/21] Saints Reborn: occlusion query ends, snapshot cap,
+ clear pipeline wait (second review)
+
+An occlusion query event without its marker is an end only while a query
+of the title is open and at an offset in the query's 64 byte area where
+only ends were seen, so a reused block's begin is not taken as an end.
+Direct resolve snapshots used in the current frame are not freed for the
+size cap. Clear draws wait for their pipelines at most 250 ms in all per
+frame.
+---
+ src/gpu/xenos/d3d12/command_processor.cpp | 52 ++++++++++++++++-------
+ src/gpu/xenos/d3d12/command_processor.h   | 17 +++++---
+ src/gpu/xenos/d3d12/texture_cache.cpp     |  4 +-
+ 3 files changed, 51 insertions(+), 22 deletions(-)
+
+diff --git a/src/gpu/xenos/d3d12/command_processor.cpp b/src/gpu/xenos/d3d12/command_processor.cpp
+index d3b37cf7..865ce004 100644
+--- a/src/gpu/xenos/d3d12/command_processor.cpp
++++ b/src/gpu/xenos/d3d12/command_processor.cpp
+@@ -370,28 +370,32 @@ bool D3D12CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffe
+   bool is_end_via_z_fail =
+       sample_counts->ZFail_A == kQueryFinished || sample_counts->ZFail_B == kQueryFinished;
+   bool is_end = is_end_via_z_pass || is_end_via_z_fail;
+-  if (occlusion_begin_blocks_.size() + occlusion_end_blocks_.size() > 8192) {
+-    occlusion_begin_blocks_.clear();
+-    occlusion_end_blocks_.clear();
+-  }
+-  if (!is_end && occlusion_end_blocks_.count(sample_count_addr) &&
+-      !occlusion_begin_blocks_.count(sample_count_addr)) {
+-    // Saints Reborn: the marker of this end was overwritten by the late result of the previous
+-    // issue of the query (written when its submission completed).
++  // Saints Reborn: see occlusion_end_offsets_.
++  const u64 offset_bit = u64{1} << (sample_count_addr & 63);
++  if (!is_end && occlusion_guest_query_open_ && (occlusion_end_offsets_ & offset_bit) &&
++      !(occlusion_begin_offsets_ & offset_bit)) {
++    // The marker of this end was overwritten by the late result of the previous issue of the
++    // query (written when its submission completed).
+     is_end = true;
+     if (occlusion_ends_without_marker_++ < 8) {
+       REXGPU_INFO("Occlusion query: end at {:08X} without its marker (taken as an end)",
+                   sample_count_addr);
+     }
+   }
++  const u64 end_offsets = occlusion_end_offsets_, begin_offsets = occlusion_begin_offsets_;
++  (is_end ? occlusion_end_offsets_ : occlusion_begin_offsets_) |= offset_bit;
++  occlusion_guest_query_open_ = !is_end;
++  if (occlusion_end_offsets_ != end_offsets || occlusion_begin_offsets_ != begin_offsets) {
++    REXGPU_INFO("Occlusion query blocks: ends at offsets {:016X}, begins at {:016X} (bits, in 64 "
++                "bytes)",
++                occlusion_end_offsets_, occlusion_begin_offsets_);
++  }
+   if (!is_end) {
+     // Begin: the counter starts at 0, and the end block receives the samples passed in between.
+-    occlusion_begin_blocks_.insert(sample_count_addr);
+     WriteGuestOcclusionResult(sample_counts, 0);
+     BeginGuestOcclusionQuery(sample_count_addr);
+     return true;
+   }
+-  occlusion_end_blocks_.insert(sample_count_addr);
+ 
+   if (!EndGuestOcclusionQuery(sample_count_addr)) {
+     // No host query covers this one (for example a submission ended in between): report the
+@@ -1757,8 +1761,6 @@ void D3D12CommandProcessor::ShutdownContext() {
+   // Saints Reborn: the shaders and pipelines go with the pipeline cache.
+   NativeBridgeForgetShaders();
+   clear_pipelines_not_created_.clear();
+-  occlusion_begin_blocks_.clear();
+-  occlusion_end_blocks_.clear();
+ #ifdef REXGLUE_ENABLE_PERF_COUNTERS
+   ShutdownGPUTiming();
+ #endif
+@@ -2765,18 +2767,36 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+     // Saints Reborn: the RT dead skip may have dropped the transfers this clear replaces, so
+     // skipping it until its pipeline is created would leave the area stale for a frame (on first
+     // use of each clear pipeline and after every live scale change): wait for the pipeline, at
+-    // most 2 s, and only once for a pipeline that does not come.
+-    if (!dead_skip_described_clear || !clear_pipelines_not_created_.insert(pipeline_handle).second) {
++    // most 250 ms in all per frame, and only once for a pipeline that does not come in that time.
++    if (!dead_skip_described_clear) {
++      return true;
++    }
++    if (clear_pipeline_wait_frame_ != frame_current_) {
++      clear_pipeline_wait_frame_ = frame_current_;
++      clear_pipeline_wait_left_us_ = 250000;
++    }
++    if (!clear_pipeline_wait_left_us_ ||
++        !clear_pipelines_not_created_.insert(pipeline_handle).second) {
+       return true;
+     }
+     const auto wait_start = std::chrono::steady_clock::now();
+     while (pipeline_cache_->GetD3D12PipelineByHandle(pipeline_handle) == nullptr) {
+-      if (std::chrono::steady_clock::now() - wait_start > std::chrono::seconds(2)) {
+-        REXGPU_WARN("Clear pipeline still not created after 2 s, the clear is skipped");
++      const u64 waited_us = static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
++                                                 std::chrono::steady_clock::now() - wait_start)
++                                                 .count());
++      if (waited_us >= clear_pipeline_wait_left_us_) {
++        clear_pipeline_wait_left_us_ = 0;
++        REXGPU_WARN_FIRST(20, "Clear pipeline not created within the frame's wait, the clear is "
++                              "skipped");
+         return true;
+       }
+       std::this_thread::sleep_for(std::chrono::microseconds(100));
+     }
++    clear_pipeline_wait_left_us_ -=
++        std::min<u64>(clear_pipeline_wait_left_us_,
++                      static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
++                                           std::chrono::steady_clock::now() - wait_start)
++                                           .count()));
+     clear_pipelines_not_created_.erase(pipeline_handle);
+   }
+ 
+diff --git a/src/gpu/xenos/d3d12/command_processor.h b/src/gpu/xenos/d3d12/command_processor.h
+index 7af5b406..279f6c23 100644
+--- a/src/gpu/xenos/d3d12/command_processor.h
++++ b/src/gpu/xenos/d3d12/command_processor.h
+@@ -705,15 +705,22 @@ class D3D12CommandProcessor : public CommandProcessor {
+   };
+   /** In submission order. */
+   std::deque<PendingOcclusionQuery> pending_occlusion_queries_;
+-  // Saints Reborn: guest addresses seen as the begin / end blocks of queries. A result written after
+-  // its submission completes can overwrite the 0xFFFFFEED the title already wrote for the next end
+-  // of the same query; an event at an address only ever seen as an end block is still an end.
+-  std::unordered_set<u32> occlusion_begin_blocks_;
+-  std::unordered_set<u32> occlusion_end_blocks_;
++  // Saints Reborn: a result written after its submission completes can overwrite the 0xFFFFFEED
++  // the title already wrote for the next end of the same query. The title keeps the blocks of a
++  // query in fixed places of a 64 byte area (end, then begin): one bit per offset in that area
++  // where ends and begins were seen. An event without the marker while a query of the title is
++  // open, at an offset only ends were seen at, is still an end (a reused block's begin comes with
++  // no query open); once begins and ends share an offset, the marker alone decides there.
++  u64 occlusion_end_offsets_ = 0;
++  u64 occlusion_begin_offsets_ = 0;
++  bool occlusion_guest_query_open_ = false;
+   u64 occlusion_ends_without_marker_ = 0;
+   // Saints Reborn: pipelines of clear draws whose asynchronous creation the draw waited for in vain
+   // (see IssueDraw), so the wait happens once.
+   std::unordered_set<void*> clear_pipelines_not_created_;
++  // What is left of the frame's wait for clear pipelines (IssueDraw).
++  u64 clear_pipeline_wait_frame_ = 0;
++  u64 clear_pipeline_wait_left_us_ = 0;
+ 
+ #ifdef REXGLUE_ENABLE_PERF_COUNTERS
+   /** perf.gpu_timing state, a begin and an end timestamp per ring slot. */
+diff --git a/src/gpu/xenos/d3d12/texture_cache.cpp b/src/gpu/xenos/d3d12/texture_cache.cpp
+index 458f4f89..e7194c9a 100644
+--- a/src/gpu/xenos/d3d12/texture_cache.cpp
++++ b/src/gpu/xenos/d3d12/texture_cache.cpp
+@@ -2137,11 +2137,13 @@ ID3D12Resource* D3D12TextureCache::BeginDirectResolve(u32 base, u32 extent_start
+     ID3D12Device* device = provider.GetDevice();
+     u64 resource_bytes = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+     // Stay below the size cap: free the least recently used other snapshot textures first, except
+-    // ones holding the only copy of their contents.
++    // ones holding the only copy of their contents and ones used in this frame (they would only be
++    // created again).
+     while (direct_resolve_snapshot_bytes_ + resource_bytes > kDirectResolveSnapshotBytesCap) {
+       DirectResolveSnapshot* victim = nullptr;
+       for (DirectResolveSnapshot& snapshot : direct_resolves_) {
+         if (&snapshot == slot || !snapshot.resource ||
++            snapshot.resource_last_used_frame == direct_resolve_frame_ ||
+             (snapshot.valid && !snapshot.written_to_consumer && snapshot.memory_stale)) {
+           continue;
+         }
+-- 
+2.55.0.windows.5
+
