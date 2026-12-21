@@ -218,11 +218,13 @@ std::vector<Row>& Rows() {
          if (g_host.set_fullscreen) g_host.set_fullscreen(c == 0);
        },
        false},
+      // V-Sync: whether each present waits for the display. The game's own
+      // vertical blanks (gpu.vsync) stay on either way (main.cpp).
       {"V-Sync", {"Off", "On"},
-       [] { return sr::GetSetting("gpu.vsync") == "true" ? 1 : 0; },
+       [] { return sr::GetSetting("gpu.xenos.sr_present_vsync") == "true" ? 1 : 0; },
        [](int c) {
          SetFileExists("vsync", c == 1);
-         sr::SetSetting("gpu.vsync", c == 1 ? "true" : "false");
+         sr::SetSetting("gpu.xenos.sr_present_vsync", c == 1 ? "true" : "false");
        },
        false},
       {"Frame Rate Cap", {"30", "60", "90", "120", "Unlimited"},

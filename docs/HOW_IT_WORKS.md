@@ -111,7 +111,5 @@ starts the game.
   On the console this only stops the current hardware thread being preempted,
   and the code it protects already uses atomic reservations, so the lock is now
   per thread. `REX_GUEST_GLOBAL_LOCK=1` restores the old behaviour.
-- **Packfile read cache.** Repeated reads from the game's read-only packfiles
-  are served from a RAM cache (budget set with `ram_cache_mb.txt`).
 - **Frame pacing.** Guest vertical blanks can follow the frame rate cap, so
   frame caps above 60 work with the 60 FPS mod.

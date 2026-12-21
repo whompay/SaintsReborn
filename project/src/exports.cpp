@@ -42,9 +42,10 @@ int g_io_thread_handle_count = 0;
 // IO semaphores in place while its IO threads wait on them. The SDK would
 // then forget the semaphore it made for that address and make a new one, and
 // the waiting threads would never wake. On re-init the existing semaphore is
-// kept and released by the requested count (0 becomes 2, one per IO thread),
-// so the waiting IO threads wake up and look for new work. (Events are kept
-// by the SDK itself on re-init.)
+// kept with its count, and only the guest header is written: type, limit and
+// the requested count (0 becomes 2, one per IO thread), as the v0.10 override
+// did. The SDK reads the header's count only when it makes a semaphore.
+// (Events are kept by the SDK itself on re-init.)
 SR_EXPORT_RAW(__imp__KeInitializeSemaphore) {
     const uint32_t sem_addr = ctx.r3.u32;
     const uint32_t count = ctx.r4.u32;
@@ -52,9 +53,9 @@ SR_EXPORT_RAW(__imp__KeInitializeSemaphore) {
     if (auto* runtime = REX_RUNTIME(); runtime && sem_addr) {
         if (rex::kernel::Pinned<rex::kernel::SemaphoreObject> existing(runtime->GetObjectTable().GetByAddress(sem_addr));
             existing) {
-            PPC_STORE_U8(sem_addr + 0, 5);  // header type: semaphore
+            PPC_STORE_U8(sem_addr + 0, 5);                         // header type: semaphore
+            PPC_STORE_U32(sem_addr + 4, count == 0 ? 2 : count);   // header signal_state
             PPC_STORE_U32(sem_addr + 16, limit);
-            existing->Release(int32_t(count == 0 ? 2 : count), nullptr);
             return;
         }
     }

@@ -136,6 +136,12 @@ std::atomic<bool> g_active{false};
 std::atomic<bool> g_pending{false};
 std::atomic<bool> g_menu_gone{false};
 std::function<void(bool)> g_panel_listener;  // the pause menu's closing (co-op menu Start pulse) is over
+// Called and replaced under this lock, so clearing it at shutdown waits for a call in progress.
+std::mutex g_panel_listener_mutex;
+void CallPanelListener(bool on) {
+  std::lock_guard<std::mutex> lock(g_panel_listener_mutex);
+  if (g_panel_listener) g_panel_listener(on);
+}
 std::chrono::steady_clock::time_point g_pending_since{};
 
 struct Pad {
@@ -379,7 +385,7 @@ void Start(uint8_t* base) {
   g_capture_wait = false;
   g_trace_frames = 0;
   g_active.store(true);
-  if (g_panel_listener) g_panel_listener(true);
+  CallPanelListener(true);
   Trace("start: active");
   Notice("Photo mode", 1.5);
   REXLOG_INFO("Photo mode: on (camera {:.1f} {:.1f} {:.1f}, fov {:.0f}, look from {})", g_pos.x, g_pos.y, g_pos.z,
@@ -398,7 +404,7 @@ void Stop(uint8_t* base, const char* why) {
   // Back to the mods' look (or none).
   float last[kLookCount];
   if (wml::LastLook(last)) SendLook(last); else SendLook(nullptr);
-  if (g_panel_listener) g_panel_listener(false);
+  CallPanelListener(false);
   REXLOG_INFO("Photo mode: off ({})", why);
   Trace("stop: %s", why);
 }
@@ -575,7 +581,10 @@ void Update(uint8_t* base) {
 
 void BuildPanel();
 
-void SetPanelListener(std::function<void(bool)> listener) { g_panel_listener = std::move(listener); }
+void SetPanelListener(std::function<void(bool)> listener) {
+  std::lock_guard<std::mutex> lock(g_panel_listener_mutex);
+  g_panel_listener = std::move(listener);
+}
 
 void MenuGone() {
   Trace("pause menu: closed for good");

@@ -156,7 +156,15 @@ int ApiKeyPressed(int vk) { return KeyPressed(vk) ? 1 : 0; }
 // they are shown one under the other, so mods don't overwrite each other.
 std::mutex g_overlay_mutex;
 std::vector<std::pair<void*, std::string>> g_overlay_texts;
+// The app's listeners (main.cpp). Called and replaced under their lock, so
+// clearing one at shutdown waits for a call in progress on a mod thread.
+std::mutex g_listener_mutex;
 std::function<void(bool)> g_overlay_listener;
+
+void CallOverlayListener(bool shown) {
+  std::lock_guard<std::mutex> lock(g_listener_mutex);
+  if (g_overlay_listener) g_overlay_listener(shown);
+}
 
 bool AnyOverlayTextLocked() {
   for (const auto& t : g_overlay_texts) {
@@ -198,7 +206,7 @@ void ApiOverlayText(const char* text) {
       shown = AnyOverlayTextLocked();
     }
     Log("WML", shown ? "Mod text shown" : "Mod text hidden");
-    if (g_overlay_listener) g_overlay_listener(shown);
+    CallOverlayListener(shown);
   }
 }
 
@@ -256,7 +264,10 @@ void ApiOverlayBeams(const float* data, int count) {
     if (shown && !g_beams_shown) { g_beams_shown = true; changed = true; }
     else if (!shown && g_beams_shown && count == 0) { g_beams_shown = false; changed = true; }
   }
-  if (changed && g_beam_listener) g_beam_listener(shown);
+  if (changed) {
+    std::lock_guard<std::mutex> lock(g_listener_mutex);
+    if (g_beam_listener) g_beam_listener(shown);
+  }
 }
 
 // Picture look (set_look): the GPU backend applies it at swap time
@@ -339,7 +350,8 @@ void StartNativeMod(const ModInfo& mod) {
     int result = init(&kApi, &loaded->info);
     if (result != 0) {
       Log(mod.name, PathToUtf8(dll.filename()) + " failed to initialise (" +
-                        std::to_string(result) + "); unloaded");
+                        std::to_string(result) + "); unloaded (a mod built for another version of the game refuses to " +
+                        "start; this game has mod API " + std::to_string(WML_API_VERSION) + ")");
       FreeLibrary(module);
       continue;
     }
@@ -465,6 +477,7 @@ void TurnCamera(double radians) {
   }
 }
 void SetOverlayTextListener(std::function<void(bool)> listener) {
+  std::lock_guard<std::mutex> lock(g_listener_mutex);
   g_overlay_listener = std::move(listener);
 }
 bool OverlayBeams(std::vector<float>& out) {
@@ -486,7 +499,10 @@ bool GameCamera(float eye[3], float right[3], float up[3], float forward[3], flo
   if (!(fov >= 10.0f && fov <= 170.0f)) fov = 60.0f;
   return true;
 }
-void SetOverlayBeamsListener(std::function<void(bool)> listener) { g_beam_listener = std::move(listener); }
+void SetOverlayBeamsListener(std::function<void(bool)> listener) {
+  std::lock_guard<std::mutex> lock(g_listener_mutex);
+  g_beam_listener = std::move(listener);
+}
 
 // The game's own text over the view (online notices); shown with the mods'.
 void SetHostOverlayText(const std::string& text) {
@@ -510,7 +526,7 @@ void SetHostOverlayText(const std::string& text) {
     shown = AnyOverlayTextLocked();
     changed_visibility = before != shown;
   }
-  if (changed_visibility && g_overlay_listener) g_overlay_listener(shown);
+  if (changed_visibility) CallOverlayListener(shown);
 }
 
 std::vector<std::string> EnabledModIds() {
@@ -541,7 +557,7 @@ void SetChatVisible(bool visible) {
     shown = AnyOverlayTextLocked();
     changed_visibility = before != shown;
   }
-  if (changed_visibility && g_overlay_listener) g_overlay_listener(shown);
+  if (changed_visibility) CallOverlayListener(shown);
 }
 void SetKeysSuppressed(bool suppressed) { g_keys_suppressed.store(suppressed, std::memory_order_relaxed); }
 

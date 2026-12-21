@@ -2,7 +2,6 @@
 
 #include "sr_settings.h"
 
-#include <atomic>
 #include <map>
 #include <mutex>
 #include <set>
@@ -11,13 +10,13 @@
 #include <rex/platform/file.h>
 #include <rex/setting.h>
 #include <rex/settings_registry.h>
+#include <rex/string/text.h>
 
 namespace sr {
 
 namespace {
 
-std::atomic<bool> g_runtime_layer{false};
-// What the port wrote at the title layer, by name (ReportPortSettings).
+// What the port wrote, by name (ReportPortSettings).
 std::mutex g_written_mutex;
 std::map<std::string, std::string, std::less<>> g_written;
 
@@ -41,18 +40,16 @@ std::string GetSetting(std::string_view name) {
 
 // A name no module has registered yet (the GPU driver's settings before the
 // drivers load) waits in the registry and applies when it is registered; a
-// name no module ever registers is reported by the app at the end of its Init.
+// name no module ever registers is logged by ReportPortSettings. A setting
+// the player set at a higher layer (config file, command line, settings
+// overlay) keeps the player's value.
 bool SetSetting(std::string_view name, std::string_view value) {
-    const rex::SettingLayer layer =
-        g_runtime_layer.load(std::memory_order_relaxed) ? rex::SettingLayer::kRuntime : rex::SettingLayer::kTitle;
-    if (auto result = REX_SETTINGS().SetText(layer, name, value); !result) {
+    if (auto result = REX_SETTINGS().SetText(rex::SettingLayer::kTitle, name, value); !result) {
         LogFailure(name, value, result.error().GetDescription());
         return false;
     }
-    if (layer == rex::SettingLayer::kTitle) {
-        std::lock_guard lock(g_written_mutex);
-        g_written.insert_or_assign(std::string(name), std::string(value));
-    }
+    std::lock_guard lock(g_written_mutex);
+    g_written.insert_or_assign(std::string(name), std::string(value));
     return true;
 }
 
@@ -68,11 +65,9 @@ void ReportPortSettings() {
     }
 }
 
-void SetSettingsRuntimeLayer(bool runtime) { g_runtime_layer.store(runtime, std::memory_order_relaxed); }
-
 std::filesystem::path AppRoot() {
     const std::string root = GetSetting("app.root");
-    return root.empty() ? rex::platform::GetExecutableFolder() : std::filesystem::path(root);
+    return root.empty() ? rex::platform::GetExecutableFolder() : rex::string::to_path(root);
 }
 
 }  // namespace sr

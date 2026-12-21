@@ -393,10 +393,10 @@ std::filesystem::path FpsCapFile() {
   return AppRoot() / "fps_cap.txt";
 }
 
-// The game presents on the guest's vertical blank. With V-Sync on
-// (gpu.vsync), vertical blanks come at the video mode's 60 Hz, or above 60 at
-// the cap's rate (as on a faster display). With V-Sync off the SDK raises one
-// every millisecond and the limiter alone paces the frames.
+// The game presents on the guest's vertical blank, which comes at the video
+// mode's 60 Hz (gpu.vsync stays on, main.cpp). Above 60, vertical blanks come
+// at the cap's rate instead (as on a faster display) and the limiter paces
+// the frames.
 void ApplyFpsCap(int cap) {
   g_fps_cap.store(cap, std::memory_order_relaxed);
   // No cap: vertical blanks every millisecond (the vblank thread's tick), so

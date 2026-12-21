@@ -19,7 +19,11 @@
 
 #include <stdint.h>
 
-#define WML_API_VERSION 1
+/* 2: the game runs on ReXGlue SDK v0.15. A WmlContext is the SDK's PPCContext,
+ * whose layout changed (fields after fpscr): a mod that reads it directly
+ * (rex/ppc/context.h) must be rebuilt, and refuses a loader of another
+ * version. Mods that only use this table's functions keep working. */
+#define WML_API_VERSION 2
 
 #ifdef _WIN32
 #define WML_EXPORT __declspec(dllexport)

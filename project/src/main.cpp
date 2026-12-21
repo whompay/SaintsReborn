@@ -28,6 +28,7 @@
 #include <rex/kernel/title_runtime.h>
 #include <rex/logging/log_category.h>
 #include <rex/platform/file.h>
+#include <rex/string/text.h>
 #include <rex/ui/ui_event.h>
 #include <rex/ui/ui_system.h>
 
@@ -451,8 +452,8 @@ public:
     SaintsRowApp() : TitleApp("saintsrow", GetRecompiledModule()) {}
 
 protected:
-    // The port's defaults, at the title layer: the config file
-    // (saintsrow.toml) and the command line still override each of them.
+    // The port's defaults, at the title layer (sr_settings.h): the config
+    // file (saintsrow.toml) and the command line still override each of them.
     rex::Result<void> OnConfigure(rex::SettingsRegistry& settings) override {
         // The online layer (src/online): its settings (online.*), log
         // category and the title's socket hooks.
@@ -468,7 +469,7 @@ protected:
         // line) wins over all of them.
         std::filesystem::path game_dir;
         if (const auto args = GetArgs(); !args.empty()) {
-            game_dir = args.front();
+            game_dir = rex::string::to_path(args.front());
         } else {
             auto next_to_exe = exe_dir / "game";
             auto two_up = exe_dir / ".." / ".." / "extracted";
@@ -479,7 +480,7 @@ protected:
                 game_dir = std::filesystem::exists(two_up) ? two_up : one_up;
             }
         }
-        sr::SetSetting("title.game_root", game_dir.string());
+        sr::SetSetting("title.game_root", rex::string::PathToUTF8(game_dir));
 
         // Logs in logs\saintsrow_sdk_<run>.log under app.root, the newest
         // 256 MB of them kept. The GPU emulation warns about the same
@@ -514,8 +515,14 @@ protected:
         const bool studio_host = sr::world_studio::EditorHostEnabled();
         sr::SetSetting("ui.title", "Saints Reborn");
         sr::SetSetting("ui.fullscreen", FileExists("start_windowed") || studio_host ? "false" : "true");
-        // V-Sync from the options menu: a file named "vsync" next to the exe.
-        sr::SetSetting("gpu.vsync", FileExists("vsync") ? "true" : "false");
+        // The game's vertical blanks always come at the video mode's rate (or
+        // the frame rate cap's, perf_monitor.cpp): gpu.vsync stays on, as the
+        // game's timing expects. V-Sync from the options menu (a file named
+        // "vsync" next to the exe) only decides whether each present waits for
+        // the display: gpu.xenos.sr_present_vsync (the port's GPU patches to
+        // the SDK). Without it, presents wait for the display too.
+        sr::SetSetting("gpu.vsync", "true");
+        sr::SetSetting("gpu.xenos.sr_present_vsync", FileExists("vsync") ? "true" : "false");
         // Persistent shader / pipeline cache: file "shader_cache.off" = off.
         if (FileExists("shader_cache.off")) sr::SetSetting("gpu.xenos.store_shaders", "false");
 
@@ -627,36 +634,6 @@ protected:
             sr::SetSetting("gpu.xenos.texture_cache_memory_limit_hard", std::to_string(texture_hard_mb_));
         }
         sr::SetSetting("gpu.d3d12.tiled_shared_memory", "false");
-        // Host RAM cache for repeated immutable packfile reads. Grow on
-        // demand, keeping the Xbox guest address space and GPU budgets intact.
-        {
-            int ram_cache_mb = 256;
-#ifdef _WIN32
-            MEMORYSTATUSEX ram{};
-            ram.dwLength = sizeof(ram);
-            if (GlobalMemoryStatusEx(&ram)) {
-                ram_cache_mb = ram.ullTotalPhys >= 15ull * 1024 * 1024 * 1024 ? 1024 : 256;
-            }
-#endif
-            if (FILE* cf = std::fopen("ram_cache_mb.txt", "rb")) {
-                int value = 0;
-                if (std::fscanf(cf, "%d", &value) == 1 && value >= 0 && value <= 4096) {
-                    ram_cache_mb = value;
-                }
-                std::fclose(cf);
-            }
-#ifdef _WIN32
-            if (ram.dwMemoryLoad <= 100 && ram.ullTotalPhys) {
-                const int available_budget = int(ram.ullAvailPhys / (4ull * 1024 * 1024));
-                if (ram_cache_mb > available_budget) ram_cache_mb = available_budget;
-            }
-#endif
-            // World Studio editor host: cutscene packs are rebuilt while the game
-            // runs; a cached copy would play the old version.
-            if (studio_host) ram_cache_mb = 0;
-            sr::SetSetting("filesystem.sr_host_read_cache_mb", std::to_string(ram_cache_mb));
-            ram_cache_mb_ = ram_cache_mb;
-        }
         // Let the game prepare the next command buffers while the GPU thread
         // executes earlier ones (queue depth 4; each queued buffer carries
         // copies of the command memory it uses). The GPU thread may also run
@@ -700,9 +677,10 @@ protected:
     // The window is open and the systems run; the game is not loaded yet.
     rex::Result<void> OnInit() override {
         const auto root = sr::AppRoot();
-        const std::filesystem::path game_dir = sr::GetSetting("title.game_root");
+        const std::string game_root = sr::GetSetting("title.game_root");
+        const std::filesystem::path game_dir = rex::string::to_path(game_root);
         REXLOG_INFO("Saints Row starting");
-        REXLOG_INFO("  Game directory: {}", game_dir.string());
+        REXLOG_INFO("  Game directory: {}", game_root);
         if (sr_fma_use_crt) REXLOG_INFO("fma: C runtime fma for every call (fma_crt)");
         if (FileExists("crt_fma_soft")) REXLOG_INFO("fma: C runtime FMA3 path off (crt_fma_soft)");
         {
@@ -718,7 +696,6 @@ protected:
                                                           : std::string("off (no online play files, or xbox_live.off)"));
         if (!sr::PlayerName().empty()) REXLOG_INFO("Player name: {}", sr::PlayerName());
         REXLOG_INFO("Texture cache limits: {} / {} MB", texture_soft_mb_, texture_hard_mb_);
-        REXLOG_INFO("Packfile RAM read cache budget: {} MiB (fills on demand)", ram_cache_mb_);
         REXLOG_INFO("Draw resolution scale: {}x", res_scale_);
         if (FileExists("test_high_base"))
             REXLOG_INFO("test_high_base: usual guest memory address {}", high_base_taken_ ? "taken" : "was already in use");
@@ -789,7 +766,6 @@ protected:
     // The game is loaded (guest memory mapped, executable in place) and its
     // threads have not started yet.
     rex::Result<void> OnTitleLaunch(rex::kernel::TitleRuntime& title) override {
-        sr::SetSettingsRuntimeLayer(true);
         uint8_t* membase = title.GetMembase().GetBase();
 
         // Render without the Xbox 360's 2x MSAA. With MSAA the frame doesn't
@@ -851,10 +827,13 @@ protected:
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
             TerminateProcess(GetCurrentProcess(), 0);
         }).detach();
+        // Guest threads stop first; mod threads may still call the listeners,
+        // which are cleared under their locks (a call in progress finishes
+        // first) before the UI goes away.
+        TitleApp::OnStop();
         wml::SetOverlayTextListener(nullptr);
         wml::SetOverlayBeamsListener(nullptr);
         sr::photo::SetPanelListener(nullptr);
-        TitleApp::OnStop();
 #ifdef _WIN32
         if (null_page_handler_) {
             RemoveVectoredExceptionHandler(null_page_handler_);
@@ -911,7 +890,6 @@ private:
     const char* live_reason_ = nullptr;
     int res_scale_ = 1;
     uint64_t texture_soft_mb_ = 0, texture_hard_mb_ = 0;
-    int ram_cache_mb_ = 0;
     bool high_base_taken_ = false;
 #ifdef _WIN32
     void* null_page_handler_ = nullptr;
