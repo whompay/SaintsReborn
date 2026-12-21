@@ -743,6 +743,13 @@ protected:
         // The hidden arrow: the mouse moves the camera (kbm.cpp). The World
         // Studio editor host keeps it.
         if (!sr::world_studio::EditorHostEnabled()) GetInput().SetPointerMode(rex::PointerMode::kHidden);
+        // Windowed mode: the arrow shows while kbm.cpp has let it go.
+        sr::SetCursorReleaseListener([this](bool released) {
+            GetUI().PostTask([this, released]() {
+                GetInput().SetPointerMode(released || !GetUI().IsFocused() ? rex::PointerMode::kFree
+                                                                           : rex::PointerMode::kHidden);
+            });
+        });
 
         ui_listener_ = GetUI().AddEventListener(*this);
         if (!fps_overlay_.Initialize(GetUI())) {
@@ -852,6 +859,7 @@ protected:
         wml::SetOverlayTextListener(nullptr);
         wml::SetOverlayBeamsListener(nullptr);
         sr::photo::SetPanelListener(nullptr);
+        sr::SetCursorReleaseListener(nullptr);
 #ifdef _WIN32
         if (null_page_handler_) {
             RemoveVectoredExceptionHandler(null_page_handler_);
@@ -870,9 +878,11 @@ protected:
     // UI events (the window) and input events (keys, mouse) on the UI thread.
     void OnUIEvent(const rex::ui::UIEvent& event) override {
         // The arrow is hidden while the game has focus (the mouse moves the
-        // camera) and shows again when the window loses it.
+        // camera), unless it was let go in windowed mode (kbm.cpp), and shows
+        // again when the window loses it.
         if (event.GetType() == rex::ui::UIEvent::Type::kFocus && !sr::world_studio::EditorHostEnabled()) {
-            GetInput().SetPointerMode(GetUI().IsFocused() ? rex::PointerMode::kHidden : rex::PointerMode::kFree);
+            GetInput().SetPointerMode(GetUI().IsFocused() && !sr::CursorReleased() ? rex::PointerMode::kHidden
+                                                                                    : rex::PointerMode::kFree);
         }
     }
 
