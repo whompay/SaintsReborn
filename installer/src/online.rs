@@ -9,29 +9,9 @@ use crate::fsx;
 use crate::report::{self, Reporter};
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
-use std::cmp::Ordering;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-
-/// PowerShell's Sort-Object order for the lower-case paths used here:
-/// '-' is ignored, then '.' < '\' < '_' < other symbols < digits < letters.
-fn ps_order(a: &str, b: &str) -> Ordering {
-    fn weights(s: &str) -> Vec<u32> {
-        s.chars()
-            .filter(|&c| c != '-')
-            .map(|c| match c {
-                '.' => 1,
-                '\\' => 2,
-                '_' => 3,
-                '0'..='9' => 100 + c as u32,
-                'a'..='z' => 1000 + c as u32,
-                _ => 10 + (c as u32 % 80),
-            })
-            .collect()
-    }
-    weights(a).cmp(&weights(b)).then_with(|| a.cmp(b))
-}
 
 /// Every .patch file under `dir` (the SDK patch series), at any depth.
 fn add_patches(dir: &Path, rel: &str, files: &mut Vec<(String, PathBuf)>) -> Result<()> {
@@ -82,7 +62,8 @@ pub fn stamp(root: &Path, sdk_commit: &str) -> Result<String> {
             }
         }
     }
-    files.sort_by(|a, b| ps_order(&a.0, &b.0));
+    // By character code, as scripts/online_stamp.ps1 sorts (ordinal).
+    files.sort();
     let mut text: Vec<u8> = format!("sdk {sdk_commit}\n").into_bytes();
     for (key, path) in &files {
         let rel = key.trim_start_matches('\\').replace('\\', "/");

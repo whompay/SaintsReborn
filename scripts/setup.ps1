@@ -81,6 +81,19 @@ function TextHash($text) {
 }
 # CMake reads paths with forward slashes.
 function CMakePath($path) { $path.Replace("\", "/") }
+# Name order by character code (the order the Setup app uses), not the culture's.
+function SortByName($items) {
+    $list = @($items)
+    [Array]::Sort([string[]]@($list | ForEach-Object { $_.Name }), $list, [StringComparer]::Ordinal)
+    $list
+}
+# Deletes a folder; true when it is gone. (rd copes with the deep trees that
+# Remove-Item in Windows PowerShell sometimes gives up on.)
+function RemoveFolder($path) {
+    if (Test-Path $path) { Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $path }
+    if (Test-Path $path) { cmd /c "rd /s /q `"$path`"" 2>$null }
+    -not (Test-Path $path)
+}
 
 # Parallel compile jobs: one per logical CPU, but at most one per ~2 GB of RAM.
 # The recompiled game files are huge; on an 8 GB laptop one job per thread
@@ -171,8 +184,10 @@ if (-not $Llvm) {
             & $tar -xf $tarball -C $Llvm --strip-components 1 @keep
         } else {
             # Older Windows 10 tar has no xz support: unpack with Git's xz.
-            $xz = Join-Path (Split-Path -Parent (Split-Path -Parent (Get-Command git).Source)) "usr\bin\xz.exe"
-            if (-not (Test-Path $xz)) { Fail "LLVM could not be unpacked: this Windows has no tar with xz support and Git has no xz.exe." }
+            $gitDir = Split-Path -Parent (Split-Path -Parent (Get-Command git).Source)
+            $xz = @("mingw64\bin\xz.exe", "usr\bin\xz.exe") | ForEach-Object { Join-Path $gitDir $_ } |
+                Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (-not $xz) { Fail "LLVM could not be unpacked: this Windows has no tar with xz support and Git has no xz.exe." }
             $patterns = ($keep | ForEach-Object { "`"$_`"" }) -join " "
             cmd /c "`"$xz`" -dc `"$tarball`" | `"$tar`" -xf - -C `"$Llvm`" --strip-components 1 $patterns"
         }
@@ -202,9 +217,10 @@ Write-Host "Compiler: clang $clangVersion ($Llvm)"
 $toolchainKey = "clang $clangVersion"
 if (-not (Done "toolchain" $toolchainKey)) {
     if (Test-Path (Join-Path $Stamps "toolchain")) { Step "Preparing the build folders for the new compiler" }
-    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $GameBuild, (Join-Path $Build "generated"),
-        (Join-Path $SdkSrc "out"), $SdkInstall
     Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $Stamps "sdk"), (Join-Path $Stamps "codegen"), (Join-Path $Stamps "game")
+    foreach ($old in $GameBuild, (Join-Path $Build "generated"), (Join-Path $SdkSrc "out"), $SdkInstall) {
+        if (-not (RemoveFolder $old)) { Fail "Could not delete $old. Close programs that use it and run setup again." }
+    }
     MarkDone "toolchain" $toolchainKey
 }
 
@@ -260,9 +276,9 @@ if ($xexHash -ne $knownXex) {
 # 3. ReXGlue SDK (runtime + recompiler), patched for Saints Row
 # ---------------------------------------------------------------------------
 if (-not (Test-Path $SdkPatches)) { Fail "The SDK patches ($SdkPatches) are missing. Download Saints Reborn again." }
-$series = @(Get-ChildItem -Directory $SdkPatches | Sort-Object Name | ForEach-Object {
+$series = @(SortByName (Get-ChildItem -Directory -Force $SdkPatches) | ForEach-Object {
     $topic = $_
-    @(Get-ChildItem (Join-Path $topic.FullName "*.patch") | Sort-Object Name) | ForEach-Object {
+    SortByName (Get-ChildItem -File -Force $topic.FullName | Where-Object { $_.Extension -eq ".patch" }) | ForEach-Object {
         [pscustomobject]@{ Topic = $topic.Name; File = $_ }
     }
 })
@@ -271,6 +287,23 @@ $sdkKey = "$SdkCommit $seriesKey $toolchainKey"
 if ($PgoOn -and (Test-Path $GpuPgo)) { $sdkKey += " " + (FileHash $GpuPgo) }
 if ($EosOn) { $sdkKey += " eos" }
 if (-not (Done "sdk" $sdkKey)) {
+    # A clone made for another SDK version is made again: checkout leaves the
+    # submodule folders the old version had (v0.15 dropped eight and renamed
+    # thirdparty\vulkan-headers to Vulkan-Headers), and the SDK's configure
+    # stops on any thirdparty folder it does not know.
+    if (Test-Path (Join-Path $SdkSrc ".git")) {
+        Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $SdkSrc ".git\index.lock")
+        $known = @(& git -C $SdkSrc ls-tree --name-only $SdkCommit -- thirdparty/ 2>$null)
+        $stale = $LASTEXITCODE -ne 0
+        if (-not $stale -and (Test-Path (Join-Path $SdkSrc "thirdparty"))) {
+            $stale = @(Get-ChildItem -Directory -Force (Join-Path $SdkSrc "thirdparty") |
+                Where-Object { $known -cnotcontains "thirdparty/$($_.Name)" }).Count -gt 0
+        }
+        if ($stale) {
+            Step "Removing the ReXGlue SDK download of another SDK version"
+            if (-not (RemoveFolder $SdkSrc)) { Fail "Could not delete $SdkSrc. Close programs that use it and run setup again." }
+        }
+    }
     if (-not (Test-Path (Join-Path $SdkSrc ".git"))) {
         Step "Downloading the ReXGlue SDK"
         # autocrlf off so the patch series (LF) applies cleanly.
@@ -280,10 +313,12 @@ if (-not (Done "sdk" $sdkKey)) {
     try {
         Step "Checking out ReXGlue SDK $($SdkCommit.Substring(0, 7)) and its dependencies"
         # A patch series an earlier run stopped in the middle of.
-        if (Test-Path (Join-Path $SdkSrc ".git\rebase-apply")) { & git am --abort 2>$null }
-        # A clone made for an older SDK version does not have the commit yet.
-        & git cat-file -e "$SdkCommit^{commit}" 2>$null
-        if ($LASTEXITCODE -ne 0) { Run "git" @("fetch", "--tags", "origin") }
+        $rebase = Join-Path $SdkSrc ".git\rebase-apply"
+        if (Test-Path $rebase) {
+            & git am --abort 2>$null
+            if ($LASTEXITCODE -ne 0) { & git am --quit 2>$null }
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $rebase
+        }
         Run "git" @("-c", "advice.detachedHead=false", "checkout", "--force", "-B", "saints-reborn/sdk", $SdkCommit)
         # Files an older version of the patches added (checkout --force leaves
         # them), or the new patches can't create them again.
@@ -309,13 +344,22 @@ if (-not (Done "sdk" $sdkKey)) {
         }
 
         # One commit per patch, made by setup with the patch's own date, so the
-        # SDK commit is the same on every PC.
+        # SDK commit is the same on every PC: no signing, no hooks, setup's own
+        # committer whatever the PC's git settings are.
+        $noHooks = Join-Path $Build "git-no-hooks"
+        New-Item -ItemType Directory -Force -Path $noHooks | Out-Null
+        $env:GIT_COMMITTER_NAME = "Saints Reborn setup"
+        $env:GIT_COMMITTER_EMAIL = "setup@saintsreborn.invalid"
+        Remove-Item Env:GIT_COMMITTER_DATE -ErrorAction SilentlyContinue
         foreach ($topic in ($series | Group-Object Topic)) {
             Step "Applying the Saints Row SDK patches: $($topic.Name) ($($topic.Count))"
-            & git -c "user.name=Saints Reborn setup" -c "user.email=setup@saintsreborn.invalid" `
+            & git -c commit.gpgSign=false -c "core.hooksPath=$noHooks" -c "user.name=Saints Reborn setup" `
+                -c "user.email=setup@saintsreborn.invalid" `
                 am --keep-cr --whitespace=nowarn --committer-date-is-author-date @($topic.Group | ForEach-Object { $_.File.FullName })
             if ($LASTEXITCODE -ne 0) {
                 & git am --abort 2>$null
+                if ($LASTEXITCODE -ne 0) { & git am --quit 2>$null }
+                Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $rebase
                 Fail "The SDK patches in $($topic.Name) do not apply. Try deleting the build folder and running setup again."
             }
         }
@@ -343,7 +387,7 @@ if (-not (Done "sdk" $sdkKey)) {
 # new recompiler and nothing built against the old SDK is kept. (Marked at
 # once: a build that stops half way goes on from there next time.)
 if (-not (Done "game" $sdkKey)) {
-    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $GameBuild
+    if (-not (RemoveFolder $GameBuild)) { Fail "Could not delete $GameBuild. Close programs that use it and run setup again." }
     MarkDone "game" $sdkKey
 }
 Step "Building Saints Reborn (recompiles default.xex, then compiles ~34,000 functions; expect 15-60 minutes)"
@@ -361,14 +405,18 @@ Run "cmake" $gameArgs
 Run "cmake" @("--build", $GameBuild, "-j", "$BuildJobs")
 
 Step "Copying the game to dist"
+# The online pack files describe the runtime in dist, which changes now: gone
+# until the online step below (the build's own runtime and co-op DLL are Epic-less).
+Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $Dist "online_pack.txt"), (Join-Path $Dist "online_pack_wanted.txt")
 try {
+    # The mod loader first: it is the program most often still open.
+    Copy-Item -Force -ErrorAction Stop (Join-Path $GameBuild "WhompaysModLoader.exe") $Dist
     Copy-Item -Force -ErrorAction Stop (Join-Path $GameBuild "saintsrow.exe") $Dist
     # The SDK's modules (rexkernel.dll, rexgpu-xenos-d3d12.dll, SDL3.dll, ...),
     # which the build also put next to saintsrow.exe. rexruntime.dll and
     # rexgpu-xenos.dll were the runtime of SDK v0.10 and are not used any more.
     Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $Dist "rexruntime.dll"), (Join-Path $Dist "rexgpu-xenos.dll")
     Copy-Item -Force -ErrorAction Stop (Join-Path $SdkInstall "bin\*.dll") $Dist
-    Copy-Item -Force -ErrorAction Stop (Join-Path $GameBuild "WhompaysModLoader.exe") $Dist
 
     # Whompay's Mod Loader: the mods folder, bundled mods and examples (off by default).
     $ModsDir = Join-Path $Dist "mods"
@@ -423,8 +471,6 @@ if ($LASTEXITCODE -ne 0) {
 # download fails). Installed only when it was built from exactly this source.
 if (-not $EosOn) {
     Step "Online play (Epic)"
-    # The build above just put its own (Epic-less) runtime and co-op DLL into dist.
-    Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $Dist "online_pack.txt")
     . (Join-Path $Root "scripts\online_stamp.ps1")
     & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root "scripts\online_pack.ps1") `
         -Root $Root -Dist $Dist -Wanted (Get-OnlineStamp $Root $SdkCommit)
