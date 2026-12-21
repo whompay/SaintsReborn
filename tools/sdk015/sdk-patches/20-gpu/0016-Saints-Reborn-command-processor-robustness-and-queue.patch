@@ -1,63 +1,40 @@
-From 717d6852c3024d987143ad1d2f20e9a08d0f4d79 Mon Sep 17 00:00:00 2001
+From 882be1c4a78e4a97f9b1ca320ec7524212806c5a Mon Sep 17 00:00:00 2001
 From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 22:39:04 -0700
 Subject: [PATCH 16/18] Saints Reborn: command processor robustness and queued
- stream order (review)
+ stream work (review)
 
 Unknown type-3 opcodes are skipped, a failed packet on the ring is skipped
 with a resync instead of dropping the rest of the span, indirect buffers
-nest at most 4 deep, and SCRATCH_ADDR/UMSK writes inside indirect buffers
-are dropped (CP11 as in v0.10).
+nest at most 4 deep, and SCRATCH_ADDR/UMSK writes inside nested indirect
+buffers are dropped (CP11 as in v0.10, but Direct3D sets them up from a
+first-level indirect buffer, which v0.15 runs from the ring).
 
-A WAIT_REG_MEM runs only queued command streams (other queued work waits
-for the end of the packet), a stream run inside another starts with no
-indirect buffer state, and the done mark only moves over streams that all
-finished, so an earlier stream is never reported done while it still runs.
+A WAIT_REG_MEM runs only queued command streams, in order (other queued
+work, such as a ring buffer reset, waits for the end of the packet), and a
+stream run inside another starts with no indirect buffer state. The done
+mark still takes the highest finished stream: the waiting stream waits for
+memory the title writes after submitting later streams.
 ---
- src/gpu/xenos/command_processor.cpp | 90 +++++++++++++++++++++++------
- src/gpu/xenos/command_processor.h   | 17 +++++-
- 2 files changed, 85 insertions(+), 22 deletions(-)
+ src/gpu/xenos/command_processor.cpp | 77 ++++++++++++++++++++++-------
+ src/gpu/xenos/command_processor.h   | 17 +++++--
+ 2 files changed, 74 insertions(+), 20 deletions(-)
 
 diff --git a/src/gpu/xenos/command_processor.cpp b/src/gpu/xenos/command_processor.cpp
-index f975acdc..5ecfc702 100644
+index f975acdc..ab8f206d 100644
 --- a/src/gpu/xenos/command_processor.cpp
 +++ b/src/gpu/xenos/command_processor.cpp
-@@ -16,6 +16,7 @@
- #include <cinttypes>
- #include <cmath>
- #include <condition_variable>
-+#include <set>
- #include <cstring>
- #include <filesystem>
- #include <fstream>
-@@ -282,12 +283,24 @@ void MaybeLogStats() {
+@@ -282,6 +282,9 @@ void MaybeLogStats() {
        sync_us / 1000.0 / seconds);
  }
  
-+// Streams that finished before an earlier one (a stream run by a WAIT_REG_MEM of the stream
-+// before it), guarded by done_mutex: done_seq only moves over sequence numbers that all finished.
-+std::set<u64> done_out_of_order;
-+
++// A stream run by the WAIT_REG_MEM of an earlier one finishes first, and done_seq takes it all the
++// same: the earlier stream may wait there for memory the title writes after submitting later
++// streams, so it must not hold the title back at the queue depth.
  void MarkDone(u64 seq) {
    bool notify = false;
    {
-     std::lock_guard lock(done_mutex);
--    if (seq > done_seq.load(std::memory_order_relaxed)) {
--      done_seq.store(seq, std::memory_order_release);
-+    u64 done = done_seq.load(std::memory_order_relaxed);
-+    if (seq == done + 1) {
-+      ++done;
-+      while (!done_out_of_order.empty() && *done_out_of_order.begin() == done + 1) {
-+        done_out_of_order.erase(done_out_of_order.begin());
-+        ++done;
-+      }
-+      done_seq.store(done, std::memory_order_release);
-+    } else if (seq > done) {
-+      done_out_of_order.insert(seq);
-     }
-     if (done_seq.load(std::memory_order_relaxed) >= done_lowest_waiter) {
-       // Waiters register again (under the mutex) if they keep waiting.
-@@ -507,16 +520,21 @@ bool CommandProcessor::HasPendingFns() {
+@@ -507,16 +510,21 @@ bool CommandProcessor::HasPendingFns() {
    return !pending_fns_.empty();
  }
  
@@ -83,7 +60,7 @@ index f975acdc..5ecfc702 100644
      }
      // Saints Reborn: the idle wait reads the count without the lock.
      pending_count_.fetch_sub(1, std::memory_order_seq_cst);
-@@ -525,6 +543,10 @@ void CommandProcessor::RunPendingFns() {
+@@ -525,6 +533,10 @@ void CommandProcessor::RunPendingFns() {
  }
  
  void CommandProcessor::CallInThread(rex::MoveOnlyFunction<void()> fn) {
@@ -94,7 +71,7 @@ index f975acdc..5ecfc702 100644
    // Saints Reborn: the thread check first, so other threads do not take the lock for it.
    if (IsWorkerThread() && !HasPendingFns()) {
      fn();
-@@ -532,7 +554,7 @@ void CommandProcessor::CallInThread(rex::MoveOnlyFunction<void()> fn) {
+@@ -532,7 +544,7 @@ void CommandProcessor::CallInThread(rex::MoveOnlyFunction<void()> fn) {
    }
    {
      std::lock_guard lock(pending_mutex_);
@@ -103,7 +80,7 @@ index f975acdc..5ecfc702 100644
    }
    // Saints Reborn: wake the worker only while it sleeps (see GetCpIdleConfig). Sequentially
    // consistent with the worker's store to worker_sleeping_ and load of the count, so either the
-@@ -700,8 +722,8 @@ bool CommandProcessor::SubmitCommandStream(const u8* data, u32 size_bytes, u32 g
+@@ -700,8 +712,8 @@ bool CommandProcessor::SubmitCommandStream(const u8* data, u32 size_bytes, u32 g
    const u64 submit_start = NowUs();
    stat_prep_us.fetch_add(submit_start - prep_start, std::memory_order_relaxed);
    enqueue_us[seq % kEnqueueSlots].store(submit_start, std::memory_order_relaxed);
@@ -114,7 +91,7 @@ index f975acdc..5ecfc702 100644
      const u64 exec_start = NowUs();
      memory::RingBuffer reader(reinterpret_cast<u8*>(bytes.get()), stream_dwords * sizeof(u32));
      reader.SetWriteOffset(size_bytes);
-@@ -712,18 +734,24 @@ bool CommandProcessor::SubmitCommandStream(const u8* data, u32 size_bytes, u32 g
+@@ -712,18 +724,24 @@ bool CommandProcessor::SubmitCommandStream(const u8* data, u32 size_bytes, u32 g
      ib_snapshots = snapshots.get();
      ib_alu_hashes = alu_hashes.get();
      const u32 outer_stream_base = ib_stream_base;
@@ -140,21 +117,22 @@ index f975acdc..5ecfc702 100644
    stat_count.fetch_add(1, std::memory_order_relaxed);
    stat_bytes.fetch_add(size_bytes, std::memory_order_relaxed);
    // With a queue depth of N, return once everything up to N streams back has executed, so the
-@@ -937,6 +965,13 @@ u32 CommandProcessor::ReadRegisterValue(u32 index) const {
+@@ -937,6 +955,14 @@ u32 CommandProcessor::ReadRegisterValue(u32 index) const {
  }
  
  void CommandProcessor::WriteRegister(u32 index, u32 value) {
 +  // Saints Reborn: nested indirect buffers never legitimately reprogram the scratch writeback;
 +  // drop such writes (stale or recycled command memory would aim scratch writes at any address).
++  // Direct3D itself sets it up once from an indirect buffer the ring calls (depth 1).
 +  if ((index == std::to_underlying(xenos::Register::SCRATCH_ADDR) ||
 +       index == std::to_underlying(xenos::Register::SCRATCH_UMSK)) &&
-+      indirect_buffer_depth > 0) {
++      indirect_buffer_depth > 1) {
 +    return;
 +  }
    xenos::RegisterFile& regs = *register_file_;
    if (index >= xenos::RegisterFile::kRegisterCount) {
      auto [it, inserted] = extended_register_values_.insert_or_assign(index, value);
-@@ -1219,12 +1254,18 @@ u32 CommandProcessor::ExecutePrimaryBuffer(u32 read_index, u32 write_index) {
+@@ -1219,12 +1245,18 @@ u32 CommandProcessor::ExecutePrimaryBuffer(u32 read_index, u32 write_index) {
    reader.SetWriteOffset(write_index * sizeof(u32));
    const u32 ring_mask = static_cast<u32>(primary_buffer_size_ / sizeof(u32)) - 1;
    primary_reader_ = &reader;
@@ -176,7 +154,7 @@ index f975acdc..5ecfc702 100644
      }
      // Between packets every dword up to the read offset has been consumed.
      if (read_ptr_writeback_ptr_) {
-@@ -1265,6 +1306,11 @@ void CommandProcessor::ExecuteIndirectBuffer(u32 ptr, u32 count) {
+@@ -1265,6 +1297,11 @@ void CommandProcessor::ExecuteIndirectBuffer(u32 ptr, u32 count) {
      REXGPU_ERROR("indirect buffer is outside physical memory");
      return;
    }
@@ -188,7 +166,7 @@ index f975acdc..5ecfc702 100644
    struct SourceGuard {
      u32 ptr = ib_cur_ptr;
      ~SourceGuard() {
-@@ -1328,10 +1374,12 @@ void CommandProcessor::ExecutePacket(u32 ptr, u32 count) {
+@@ -1328,10 +1365,12 @@ void CommandProcessor::ExecutePacket(u32 ptr, u32 count) {
    }
    memory::RingBuffer reader(packet_buffer, count * sizeof(u32));
    reader.SetWriteOffset(count * sizeof(u32));
@@ -204,7 +182,7 @@ index f975acdc..5ecfc702 100644
        break;
      }
    } while (reader.GetReadCount());
-@@ -1576,9 +1624,11 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, u32 packet
+@@ -1576,9 +1615,11 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, u32 packet
      }
  
      default:
@@ -218,7 +196,7 @@ index f975acdc..5ecfc702 100644
        break;
    }
  
-@@ -1845,7 +1895,9 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
+@@ -1845,7 +1886,9 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
        // behind this stream: run it while waiting. Give up after 3 s rather than hang the title.
        const auto waited = std::chrono::steady_clock::now() - wait_start;
        if (waited > std::chrono::microseconds(200)) {
