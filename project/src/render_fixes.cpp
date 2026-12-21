@@ -2478,7 +2478,7 @@ PPC_FUNC(sub_82512C30) {
     if (game && int32_t(ctx.r3.u32) >= 0) chunk_prefetch::last_game_request = std::chrono::steady_clock::now();
 }
 extern "C" void __imp__sub_82510A58(PPCContext& ctx, uint8_t* base);
-PPC_FUNC(sub_82510A58) {
+static void StreamManagerUpdate(PPCContext& ctx, uint8_t* base) {
     using namespace chunk_prefetch;
     static const bool off = FileExists("chunk_prefetch_off");
     const uint32_t pool2 = chunk_pool::extra;
@@ -2711,6 +2711,53 @@ PPC_FUNC(sub_82510A58) {
     if (lines++ < 120)
         REXLOG_INFO("Chunk prefetch: {} ({:.0f} m from where the camera will be, camera {:.0f} {:.0f} {:.0f}) -> {}",
                     best_str, best, cx, cy, cz, result);
+}
+
+// 9b. Minimap table (issue #22, black minimap). The story-mode minimap draws
+//     the map picture of a detailed chunk ("<chunk name>.tga", 822E9DB8) and
+//     takes the chunk from a table of two level indexes at 0x827AF124 (255 =
+//     empty): the camera's chunk if it is in the table, else the other entry
+//     (822ECB18). The game fills an empty entry when a detailed chunk finishes
+//     loading (82512228) and empties it on unload (8211D060), so the table
+//     assumes at most two detailed chunks. The prefetched third chunk
+//     (section 9) arrives while both entries are taken and gets none; once it
+//     is adopted and the other chunk unloaded, the camera is in a chunk the
+//     table doesn't know, and the minimap draws the remaining chunk's picture
+//     far off-centre: a black disc with only the blips, until that chunk is
+//     streamed out again. After every stream update a loaded detailed chunk
+//     the game can see that has no entry gets the free one.
+namespace minimap_slots {
+constexpr uint32_t kSlots = 0x827AF124;
+void Fill(uint8_t* base) {
+    using namespace chunk_prefetch;
+    if (base[0x8370E9F6]) return;  // multiplayer: the minimap uses the map's own regions
+    const uint32_t n = std::min<uint32_t>(Rd32(base, kList), 64);
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t c = Rd32(base, kList + 16 + i * 4);
+        if (c && (base[c + 20] & 0x20)) return;  // a chunk is finishing its load: the game fills its entry itself
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t c = Rd32(base, kList + 16 + i * 4);
+        if (!c || c == extra_chunk || (base[c + 20] & 0xC0)) continue;  // hidden prefetch / low-detail chunks
+        const std::string name = air_flicker::ChunkName(base, c);
+        if (!MainChunkName(name)) continue;
+        const uint32_t level = base[c + 8];
+        const uint32_t s0 = Rd32(base, kSlots), s1 = Rd32(base, kSlots + 4);
+        if (s0 == level || s1 == level) continue;
+        const int slot = s0 == 255 ? 0 : s1 == 255 ? 1 : -1;
+        if (slot < 0) return;
+        Wr32(base, kSlots + uint32_t(slot) * 4, level);
+        static int lines = 0;
+        if (lines++ < 40)
+            REXLOG_INFO("Minimap: {} (level {}) had no minimap entry (table {} {}), now entry {}", name, level, s0,
+                        s1, slot);
+    }
+}
+}  // namespace minimap_slots
+
+PPC_FUNC(sub_82510A58) {
+    StreamManagerUpdate(ctx, base);
+    minimap_slots::Fill(base);
 }
 
 // 11. Native renderer step 1: DEPTH PRE-PASS CAPTURE PROBE (read only).
