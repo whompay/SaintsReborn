@@ -1,7 +1,12 @@
 # SDK v0.15 port: build and install the rexglue SDK (v0.15.0 + our patch series
 # in sdk-patches/, as branch saints-reborn/v0.15) with LLVM 22.
-# Usage: powershell -File tools\sdk015\build_sdk.ps1 [-Tests] [-Rebuild]
-param([switch]$Tests, [switch]$Rebuild)
+# Usage: powershell -File tools\sdk015\build_sdk.ps1 [-Tests] [-Rebuild] [-FixedVersion]
+# -FixedVersion: for quick local rebuilds. The SDK's version comes from `git describe` (it
+# carries the commit hash) and rex/version.h is included by rex/module.h, so every new commit on
+# saints-reborn/v0.15 recompiles most of the SDK (~490 of 1,125 steps). With this switch CMake
+# finds no git and the version stays 0.15.0.0-dev.unknown, so only the changed files rebuild.
+# Logs and crash reports then name no commit; build without it for anything handed out.
+param([switch]$Tests, [switch]$Rebuild, [switch]$FixedVersion)
 
 . (Join-Path $PSScriptRoot "env.ps1")
 $ErrorActionPreference = "Continue"  # native tools write warnings to stderr
@@ -54,7 +59,9 @@ try {
         if ($series) { git -c commit.gpgSign=false -c "core.hooksPath=$noHooks" -c "user.name=Saints Reborn setup" -c "user.email=setup@saintsreborn.invalid" am --keep-cr @($series.FullName) }
         if ($LASTEXITCODE -ne 0) { & git am --abort *> $null; throw "SDK patch series does not apply" }
     }
-    cmake --preset win-amd64 "-DCMAKE_INSTALL_PREFIX=$Install"
+    # GIT_EXECUTABLE is a cache entry: set it every time, so the switch also turns back off.
+    $gitArg = if ($FixedVersion) { "-DGIT_EXECUTABLE=$Sdk\no-git-for-a-fixed-version" } else { "-DGIT_EXECUTABLE=GIT_EXECUTABLE-NOTFOUND" }
+    cmake --preset win-amd64 "-DCMAKE_INSTALL_PREFIX=$Install" $gitArg
     if ($LASTEXITCODE -ne 0) { throw "SDK configure failed" }
     cmake --build out/build/win-amd64 --target install --config Release -j $BuildJobs
     if ($LASTEXITCODE -ne 0) { throw "SDK build failed" }

@@ -1,7 +1,7 @@
 From 4ba10056b852b0f0f8bb3f653adffcb5bca818c8 Mon Sep 17 00:00:00 2001
 From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 17:51:19 -0700
-Subject: [PATCH 2/3] Saints Reborn: native renderer bridge verification
+Subject: [PATCH 2/4] Saints Reborn: native renderer bridge verification
 
 Step 2 of the renderer bridge port (stage 4), read-only paths.
 

@@ -1,7 +1,7 @@
 From 4b9b4794ea4c2bc571a40a9376997b9bc4205d66 Mon Sep 17 00:00:00 2001
 From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 18:22:11 -0700
-Subject: [PATCH 3/3] Saints Reborn: queued command streams
+Subject: [PATCH 3/4] Saints Reborn: queued command streams
  (SubmitCommandStream)
 
 Step 3a of the renderer bridge port (stage 4). The game's D3D kick hook
