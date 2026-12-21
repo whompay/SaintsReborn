@@ -66258,33 +66258,41 @@ index 9dcab94..759fdc9 100644
  
  namespace rex {
  namespace kernel {
-@@ -83,9 +84,27 @@ u32 XamEnumerate_entry(u32 handle, u32 flags, mapped_void buffer, u32 buffer_len
+@@ -83,9 +84,35 @@ u32 XamEnumerate_entry(u32 handle, u32 flags, mapped_void buffer, u32 buffer_len
    return result;
  }
  
 -u32 XamCreateEnumeratorHandle_entry(u32 unk1, u32 unk2, u32 unk3, u32 unk4, u32 unk5, u32 unk6,
 -                                    u32 unk7, u32 unk8) {
 -  return X_ERROR_INVALID_PARAMETER;
-+// XamCreateEnumeratorHandle(user, app id, open message, close message, item
-+// size, item count, flags, out handle). Titles' own XOnline wrappers use it
-+// for lists served by a system app (e.g. Saints Row's Marketplace offer check,
-+// app 0xFC messages 0x58039/0x5803A, 212-byte items, sub_8265CBB8). Nothing is
-+// served here, so the list is empty: XamEnumerate then reports no more items,
-+// like a console that finds no offers. (It failed before, and Saints Row
-+// waited for that check forever before joining an invite.)
++// XamCreateEnumeratorHandle(user, app id, open message, close message, private
++// size, items per enumerate, flags, out handle). Titles' own XOnline wrappers
++// use it for lists served by a system app. The caller keeps a private block of
++// `private_size` bytes right after the 24-byte X_KENUMERATOR: it takes the
++// object from XamGetPrivateEnumStructureFromHandle and fills the block at +24,
++// so the guest object must have room for it. Saints Row: the Marketplace offer
++// check (app 0xFC, messages 0x58039/0x5803A, 212 bytes, sub_8265CBB8) and the
++// multiplayer lobby (app 0xFA, messages 0x70026/0x70027, 5544 bytes, cleared
++// with memset, sub_826594B8). Nothing is served here, so the list is empty:
++// XamEnumerate then reports no more items, like a console that finds no
++// offers. (It failed before, and Saints Row waited for the offer check forever
++// before joining an invite.)
 +u32 XamCreateEnumeratorHandle_entry(u32 user_index, u32 app_id, u32 open_message, u32 close_message,
-+                                    u32 item_size, u32 item_count, u32 flags, mapped_u32 out_handle) {
++                                    u32 private_size, u32 item_count, u32 flags, mapped_u32 out_handle) {
 +  if (!out_handle) return X_ERROR_INVALID_PARAMETER;
 +  auto e = object_ref<XStaticUntypedEnumerator>(new XStaticUntypedEnumerator(
-+      REX_KERNEL_STATE(), std::max<uint32_t>(uint32_t(item_count), 1), std::max<uint32_t>(uint32_t(item_size), 1)));
-+  auto result = e->Initialize(user_index, app_id, open_message, close_message, flags);
++      REX_KERNEL_STATE(), std::max<uint32_t>(uint32_t(item_count), 1), 1));
++  void* private_block = nullptr;
++  auto result = e->Initialize(user_index, app_id, open_message, close_message, flags,
++                              uint32_t(private_size), &private_block);
 +  if (XFAILED(result)) return result;
 +  *out_handle = e->handle();
 +  static int logged = 0;
 +  if (logged++ < 10)
-+    REXLOG_INFO("XamCreateEnumeratorHandle(user {}, app {:X}, messages {:X}/{:X}, {} x {} bytes): empty list",
++    REXLOG_INFO("XamCreateEnumeratorHandle(user {}, app {:X}, messages {:X}/{:X}, {} per enumerate, "
++                "{}-byte private block): empty list",
 +                uint32_t(user_index), uint32_t(app_id), uint32_t(open_message), uint32_t(close_message),
-+                uint32_t(item_count), uint32_t(item_size));
++                uint32_t(item_count), uint32_t(private_size));
 +  return X_ERROR_SUCCESS;
  }
  
