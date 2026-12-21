@@ -9,6 +9,13 @@
 param([switch]$Tests, [switch]$Rebuild, [switch]$FixedVersion)
 
 . (Join-Path $PSScriptRoot "env.ps1")
+# One heavy job at a time on this PC (test games measure frame rates): wait while a game or a
+# build runs before starting.
+$waited = $false
+while (Get-Process -Name saintsrow, saintsrow_compat, ninja, clang, "clang++", lld-link -ErrorAction SilentlyContinue) {
+    if (-not $waited) { Write-Host "waiting for another game / build to finish..."; $waited = $true }
+    Start-Sleep -Seconds 15
+}
 $ErrorActionPreference = "Continue"  # native tools write warnings to stderr
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $Sdk = Join-Path $Root "build\rexglue-sdk-v015"
