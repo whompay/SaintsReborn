@@ -18,11 +18,13 @@ function Get-OnlineStamp([string]$Root, [string]$SdkCommit) {
     $text = New-Object Text.StringBuilder
     [void]$text.Append("sdk $SdkCommit`n")
     $rootFull = (Resolve-Path $Root).Path.TrimEnd('\')
-    $keys = [string[]]@($files | ForEach-Object { $_.Substring($rootFull.Length).ToLowerInvariant() })
-    [Array]::Sort($keys, $files, [StringComparer]::Ordinal)
-    for ($i = 0; $i -lt $files.Count; $i++) {
-        $f = $files[$i]
-        $rel = $keys[$i].TrimStart('\').Replace('\', '/')
+    $byKey = @{}
+    foreach ($f in $files) { $byKey[$f.Substring($rootFull.Length).ToLowerInvariant()] = $f }
+    $keys = [string[]]@($byKey.Keys)
+    [Array]::Sort($keys, [StringComparer]::Ordinal)
+    foreach ($key in $keys) {
+        $f = $byKey[$key]
+        $rel = $key.TrimStart('\').Replace('\', '/')
         [void]$text.Append("== $rel ==`n")
         [void]$text.Append($latin1.GetString([IO.File]::ReadAllBytes($f)).Replace("`r", ""))
     }

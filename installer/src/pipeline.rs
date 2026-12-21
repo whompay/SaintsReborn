@@ -646,12 +646,21 @@ fn prepare_sdk_source(
     }
     if !sdk_src.join(".git").is_dir() {
         r.status("Downloading the ReXGlue SDK");
+        let clone = || {
+            let mut c = tc.env.command(&tc.git);
+            c.args(["clone", "-c", "core.autocrlf=false", config::SDK_REPO])
+                .arg(sdk_src);
+            c
+        };
         fsx::remove_dir(sdk_src)?;
-        let mut c = tc.env.command(&tc.git);
-        c.args(["clone", "-c", "core.autocrlf=false", config::SDK_REPO])
-            .arg(sdk_src);
-        run(r, c, "Downloading the ReXGlue SDK", |_| {})
-            .context("Check your internet connection.")?;
+        // A second try when the connection drops during the long download.
+        if run(r, clone(), "Downloading the ReXGlue SDK", |_| {}).is_err() {
+            r.check()?;
+            fsx::remove_dir(sdk_src)?;
+            r.log("The download stopped; trying once more.");
+            run(r, clone(), "Downloading the ReXGlue SDK", |_| {})
+                .context("Check your internet connection.")?;
+        }
     }
     clear_git_locks(r, sdk_src);
     // A patch series an earlier run stopped in the middle of.

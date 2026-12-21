@@ -83,9 +83,11 @@ function TextHash($text) {
 function CMakePath($path) { $path.Replace("\", "/") }
 # Name order by character code (the order the Setup app uses), not the culture's.
 function SortByName($items) {
-    $list = @($items)
-    [Array]::Sort([string[]]@($list | ForEach-Object { $_.Name }), $list, [StringComparer]::Ordinal)
-    $list
+    $byName = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
+    foreach ($item in @($items)) { $byName[$item.Name] = $item }
+    $names = [string[]]@($byName.Keys)
+    [Array]::Sort($names, [StringComparer]::Ordinal)
+    foreach ($name in $names) { $byName[$name] }
 }
 # Deletes a folder; true when it is gone. (rd copes with the deep trees that
 # Remove-Item in Windows PowerShell sometimes gives up on.)
@@ -306,8 +308,14 @@ if (-not (Done "sdk" $sdkKey)) {
     }
     if (-not (Test-Path (Join-Path $SdkSrc ".git"))) {
         Step "Downloading the ReXGlue SDK"
-        # autocrlf off so the patch series (LF) applies cleanly.
-        Run "git" @("clone", "-c", "core.autocrlf=false", $SdkRepo, $SdkSrc)
+        # autocrlf off so the patch series (LF) applies cleanly. A second try
+        # when the connection drops during the long download.
+        & git clone -c core.autocrlf=false $SdkRepo $SdkSrc
+        if ($LASTEXITCODE -ne 0) {
+            if (-not (RemoveFolder $SdkSrc)) { Fail "Could not delete $SdkSrc. Close programs that use it and run setup again." }
+            Write-Host "The download stopped; trying once more."
+            Run "git" @("clone", "-c", "core.autocrlf=false", $SdkRepo, $SdkSrc)
+        }
     }
     Push-Location $SdkSrc
     try {
