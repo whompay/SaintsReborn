@@ -359,8 +359,9 @@ fi
 
 # The recompiler the game build runs (codegen): the SDK's own Windows
 # rexglue.exe through Wine, so the Mac generates exactly the code a PC does.
-# It reports the files it read as Wine names them (Z:/Users/...); ninja needs
-# the Mac's paths in that list.
+# It reads an argument that starts with / as an option, so the Mac paths CMake
+# passes go to it as Z:/... (Wine's drive for /). It names the files it read
+# the same way in the dependency file; ninja needs the Mac's paths there.
 REXGLUE="$TOOLS/bin/rexglue"
 cat > "$REXGLUE" <<EOF
 #!/bin/sh
@@ -368,8 +369,13 @@ export WINEPREFIX="$PREFIX" WINEDEBUG=-all WINEDLLOVERRIDES="$WINE_OVERRIDES"
 depfile=""
 prev=""
 for a in "\$@"; do
+  shift
   [ "\$prev" = "--depfile" ] && depfile="\$a"
   prev="\$a"
+  case "\$a" in
+    /*) set -- "\$@" "Z:\$a" ;;
+    *) set -- "\$@" "\$a" ;;
+  esac
 done
 "$GPTK_BIN/wine64" "$SDK_INSTALL/bin/rexglue.exe" "\$@" || exit \$?
 if [ -n "\$depfile" ] && [ -f "\$depfile" ]; then
