@@ -311,6 +311,17 @@ bool AnyMenuUp(uint8_t* base) {
          PPC_LOAD_U32(0x82FFE434u) != 0 || PPC_LOAD_U32(0x82FFE43Cu) != 0;
 }
 
+// A tutorial pop-up is on screen ("pushback", the activity intros...). It is
+// not a screen (none of the slots above is set, sub_82223320 only shows one
+// when no menu is up): sub_82223610 runs the queue at 0x82B8BE88 (head = the
+// tutorial's 32-byte record in 0x838FD080), and state 3 at +12 means a page is
+// shown and the game is paused (sub_82223178). Each page waits for action 80
+// "tutorial continue" or 53, both Start in the bindings (0x8203A448).
+bool TutorialShowing(uint8_t* base) {
+  const uint32_t tutorial = PPC_LOAD_U32(0x82B8BE88u);
+  return tutorial != 0 && PPC_LOAD_U32(tutorial + 12) == 3;
+}
+
 // Milliseconds since the gameplay camera last ran (it stops while the game
 // is paused by a screen).
 long long CameraIdleMs() {
@@ -326,6 +337,20 @@ bool UpdatePauseMenuState(uint8_t* base, uint16_t controller_buttons) {
                            (controller_buttons & X_INPUT_GAMEPAD_START) != 0;
   if (!player_loaded) {
     g_pause_menu_active = false;
+  } else if (TutorialShowing(base)) {
+    // Tutorial pages need Start, so Esc stays Start. The game stays paused
+    // from one page to the next, so the camera never cleared a pause counted
+    // on the first page, and Esc was Back (B) on the second: only M got out.
+    // The pause menu can't open meanwhile (it needs the game unpaused).
+    g_pause_menu_active = false;
+    if (toggle_down && !g_pause_toggle_down) {
+      static int logged = 0;
+      const uint32_t tutorial = PPC_LOAD_U32(0x82B8BE88u);
+      if (logged++ < 20)
+        REXLOG_INFO("KBM: Start went to tutorial {} | pause count {} slot A {:08X} Esc {} M {} Enter {}",
+                    int32_t(tutorial - 0x838FD080u) / 32, int32_t(PPC_LOAD_U32(0x8370DAE4u)),
+                    PPC_LOAD_U32(0x839E0DF8u), Down(VK_ESCAPE), Down('M'), Down(VK_RETURN));
+    }
   } else if (toggle_down && !g_pause_toggle_down) {
     // A screen that already paused the game (a help pop-up, a map) takes this
     // Start press itself; no pause menu opens. Counting it as the pause menu
@@ -366,6 +391,8 @@ Pad ReadKeyboard(uint8_t* base, bool pause_menu, bool player_creation, bool map_
   // Start. M is Start everywhere.
   const bool front_end = PPC_LOAD_U32(0x8309ABECu) == 0;
   press((Down(VK_ESCAPE) && !front_end) || Down('M'), X_INPUT_GAMEPAD_START);
+  // Tutorial pop-ups only take Start: Enter turns the page too.
+  press(Down(VK_RETURN) && !front_end && TutorialShowing(base), X_INPUT_GAMEPAD_START);
   press(Down(VK_TAB), X_INPUT_GAMEPAD_BACK);
   press(Down(VK_RETURN), X_INPUT_GAMEPAD_A);
   press(Down(VK_BACK) || (Down(VK_ESCAPE) && front_end), X_INPUT_GAMEPAD_B);
