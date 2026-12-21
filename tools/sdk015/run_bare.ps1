@@ -13,7 +13,7 @@
 # profile settings.
 # -Keys: "<second>:<key>" presses sent to the game window (keys: Down, Up, Left,
 # Right, Space, Return, Escape, Back, Tab, F1-F12, a letter or digit,
-# optionally "Shift+" first). With
+# optionally "Shift+" first, optionally "~<ms>" after to hold it longer than 200 ms). With
 # hid.mnk_mode on, Space = A, Return = Start, the arrows move the left stick
 # Shift+arrows are the D-pad (menus move with the D-pad), L = X, P = Y.
 param(
@@ -129,10 +129,12 @@ foreach ($e in $events) {
         # "Shift+Down" holds Shift around the key (the default D-pad binding).
         $parts = $e.Key -split "\+"
         $shift = $parts.Count -gt 1 -and $parts[0] -eq "Shift"
-        $name = $parts[-1]
+        # "E~800" holds the key 800 ms (default 200).
+        $name, $holdText = $parts[-1] -split "~"
+        $hold = if ($holdText) { [int]$holdText } else { 200 }
         $code = if ($vk.ContainsKey($name)) { [byte]$vk[$name] } elseif ($name -match '^[A-Za-z0-9]$') { [byte][char]$name.ToUpper() } else { throw "unknown key $name" }
         if ($shift) { [Keys]::Press(0xA0, $false); Start-Sleep -Milliseconds 50 }   # left Shift
-        [Keys]::Press($code, $false); Start-Sleep -Milliseconds 200
+        [Keys]::Press($code, $false); Start-Sleep -Milliseconds $hold
         [Keys]::Press($code, $true)
         if ($shift) { Start-Sleep -Milliseconds 50; [Keys]::Press(0xA0, $true) }
         Write-Output ("{0}s key {1}" -f $e.T, $e.Key)
