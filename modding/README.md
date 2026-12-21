@@ -227,9 +227,11 @@ build per mod API.
 Other v0.15 changes a code mod may run into:
 
 - `rexruntime.dll` and `rexgpu-xenos.dll` are gone. The mod data channel
-  (`SrModSend`, `SrModPoll`, `SrModMyIp`) is exported by the game's exe now:
-  look in `GetModuleHandleA(NULL)` first and in `rexruntime.dll` for the old
-  game, as `NetReady` in `core/Zombies/zombies.cpp` does. For beams and the
+  (`SrModSend`, `SrModPoll`, `SrModMyIp`) is exported by the game's exe now
+  (it sends over Epic when the online pack's `SaintsRebornOnline.dll` is
+  installed, else it reaches no one): look in `GetModuleHandleA(NULL)` first
+  and in `rexruntime.dll` for the old game, as `NetReady` in
+  `core/Zombies/zombies.cpp` does. For beams and the
   picture look, use `overlay_beams` and `set_look` instead of the GPU DLL's
   exports.
 - Addresses from 0xE0000000 up: on v0.10 their host address was

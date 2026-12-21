@@ -413,8 +413,9 @@ Run "cmake" $gameArgs
 Run "cmake" @("--build", $GameBuild, "-j", "$BuildJobs")
 
 Step "Copying the game to dist"
-# The online pack files describe the runtime in dist, which changes now: gone
-# until the online step below (the build's own runtime and co-op DLL are Epic-less).
+# The online pack files describe the build in dist, which changes now: gone
+# until the online step below (the build's own co-op DLL is Epic-less, and only
+# the pack brings SaintsRebornOnline.dll).
 Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $Dist "online_pack.txt"), (Join-Path $Dist "online_pack_wanted.txt")
 try {
     # The mod loader first: it is the program most often still open.
@@ -459,6 +460,8 @@ try {
         New-Item -ItemType Directory -Force -Path (Join-Path $CoopDir "eos") | Out-Null
         Copy-Item -Force -ErrorAction Stop (Join-Path $Eos "SDK\Bin\EOSSDK-Win64-Shipping.dll") (Join-Path $CoopDir "eos")
         if (Test-Path (Join-Path $Eos "eos.ini")) { Copy-Item -Force -ErrorAction Stop (Join-Path $Eos "eos.ini") $CoopDir }
+        # The Epic part of the online layer, which saintsrow.exe loads from its folder.
+        Copy-Item -Force -ErrorAction Stop (Join-Path $GameBuild "SaintsRebornOnline.dll") $Dist
     }
 } catch {
     Fail "Could not copy the game to dist ($($_.Exception.Message)). If Saints Reborn is running, close it and run setup again."

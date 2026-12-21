@@ -1,9 +1,11 @@
-# Version stamp of the online pack (the Epic-enabled SDK modules + co-op DLL):
-# a hash of the SDK commit and of every source those DLLs are built from that
-# the game build also uses (the SDK patch series, the co-op sources, the mod
-# headers). Setup installs the pack only when its stamp matches the source it
-# just built, so the pack's DLLs always fit the rest of the game; a pack for
-# another SDK version never matches. Line endings are ignored (CR bytes
+# Version stamp of the online pack (SaintsRebornOnline.dll, the Epic co-op
+# DLL, the Epic DLL and eos.ini): a hash of the SDK commit and of every source
+# those DLLs are built from that the game build also uses (the SDK patch
+# series, the co-op sources, the mod headers, the online layer in
+# project\src\online, whose Epic part is SaintsRebornOnline.dll and the rest
+# is in the exe). Setup installs the pack only when its stamp matches the
+# source it just built, so the pack's DLLs always fit the rest of the game; a
+# pack for another SDK version never matches. Line endings are ignored (CR bytes
 # dropped), so a CRLF and an LF checkout match. Hidden files count, extensions
 # ignore case and the files are sorted by character code, the same as the
 # Setup app (installer/src/online.rs).
@@ -14,6 +16,8 @@ function Get-OnlineStamp([string]$Root, [string]$SdkCommit) {
         Where-Object { $_.Extension -eq ".cpp" -or $_.Extension -eq ".h" } | ForEach-Object { $_.FullName })
     $files += @(Get-ChildItem -File -Force (Join-Path $Root "modding\include") |
         Where-Object { $_.Extension -eq ".h" } | ForEach-Object { $_.FullName })
+    $files += @(Get-ChildItem -File -Force (Join-Path $Root "project\src\online") |
+        Where-Object { $_.Extension -eq ".cpp" -or $_.Extension -eq ".h" } | ForEach-Object { $_.FullName })
     $latin1 = [Text.Encoding]::GetEncoding(28591)
     $text = New-Object Text.StringBuilder
     [void]$text.Append("sdk $SdkCommit`n")

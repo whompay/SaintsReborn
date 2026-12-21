@@ -1332,6 +1332,12 @@ fn copy_to_dist(
         if e.join("eos.ini").exists() {
             fs::copy(e.join("eos.ini"), coop.join("eos.ini"))?;
         }
+        // The Epic part of the online layer, which saintsrow.exe loads from
+        // its own folder (the online pack's copy for other builds).
+        fs::copy(
+            game_build.join("SaintsRebornOnline.dll"),
+            dist.join("SaintsRebornOnline.dll"),
+        )?;
     }
     Ok(())
 }

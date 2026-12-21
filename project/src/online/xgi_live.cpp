@@ -686,7 +686,7 @@ std::optional<uint32_t> XgiMessage(uint32_t message, uint32_t buffer_ptr, uint32
           "{:08X})",
           session_ptr, flags, num_slots_public, num_slots_private, user_xuid, session_info_ptr,
           nonce_ptr);
-      // Map check (eos_lan.cpp SrMapCheck): who hosts the session this game is in.
+      // Map check (eos_lan.cpp CheckHostMap): who hosts the session this game is in.
       {
         static std::mutex depth_mutex;
         std::lock_guard<std::mutex> dl(depth_mutex);

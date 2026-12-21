@@ -235,7 +235,7 @@ void RepairOnlinePack() {
   const std::string wanted = ReadSmallFile(dist / L"online_pack_wanted.txt");
   if (wanted.empty()) return;  // not set up by setup.ps1 (own Epic files or a developer build)
   std::error_code ec;
-  if (ReadSmallFile(dist / L"online_pack.txt") == wanted &&
+  if (ReadSmallFile(dist / L"online_pack.txt") == wanted && fs::exists(dist / L"SaintsRebornOnline.dll", ec) &&
       fs::exists(dist / L"core" / L"WhompaysCoop" / L"eos" / L"EOSSDK-Win64-Shipping.dll", ec))
     return;
   const fs::path script = dist.parent_path() / L"scripts" / L"online_pack.ps1";

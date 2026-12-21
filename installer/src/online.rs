@@ -1,8 +1,9 @@
-//! Online play over Epic comes as a separate "online pack" (the Epic-enabled
-//! SDK modules, co-op DLL, Epic DLL and eos.ini) from the GitHub release
-//! "online-pack". It is installed only when it was built from exactly the
-//! source that was just built; the stamp is the same one
-//! scripts/online_stamp.ps1 computes.
+//! Online play over Epic comes as a separate "online pack" from the GitHub
+//! release "online-pack": SaintsRebornOnline.dll (the Epic part of the online
+//! layer, next to saintsrow.exe), the Epic co-op DLL, the Epic DLL and
+//! eos.ini (scripts/make_online_pack.ps1 makes it). It is installed only when
+//! it was built from exactly the source that was just built; the stamp is the
+//! same one scripts/online_stamp.ps1 computes.
 
 use crate::config;
 use crate::fsx;
@@ -44,6 +45,11 @@ pub fn stamp(root: &Path, sdk_commit: &str) -> Result<String> {
             root.join("modding").join("include"),
             "\\modding\\include\\",
             &["h"][..],
+        ),
+        (
+            root.join("project").join("src").join("online"),
+            "\\project\\src\\online\\",
+            &["cpp", "h"][..],
         ),
     ] {
         for e in fs::read_dir(&dir).with_context(|| format!("could not read {}", dir.display()))? {
@@ -90,17 +96,25 @@ pub fn install(
         .join("WhompaysCoop")
         .join("eos")
         .join("EOSSDK-Win64-Shipping.dll");
-    if fsx::read_text(&installed).as_deref() == Some(wanted.as_str()) && eos_dll.exists() {
+    // The Epic part of the online layer, which saintsrow.exe loads from its
+    // own folder.
+    let online_dll = dist.join("SaintsRebornOnline.dll");
+    if fsx::read_text(&installed).as_deref() == Some(wanted.as_str())
+        && eos_dll.exists()
+        && online_dll.exists()
+    {
         r.log("Online play: on (online pack already installed).");
         return Ok(true);
     }
-    // The Epic files of a pack for another version (an older install, or a
-    // pack that no longer matches this source): gone before the new pack is
-    // fetched, so a refused or failed download leaves online play off. The
-    // game counts the Epic DLL alone as online play installed.
+    // The files of a pack for another version (an older install, or a pack
+    // that no longer matches this source): gone before the new pack is
+    // fetched, so a refused or failed download leaves online play off, not
+    // half on (a v0.10 game counted the Epic DLL alone as online play
+    // installed; an online DLL from other sources doesn't fit this exe).
     let coop = dist.join("core").join("WhompaysCoop");
     let _ = fsx::remove_dir(&coop.join("eos"));
     let _ = fs::remove_file(coop.join("eos.ini"));
+    let _ = fs::remove_file(&online_dll);
     let zip_path = downloads.join("SaintsReborn-Online.zip");
     let _ = fs::remove_file(&zip_path);
     report::download(r, config::ONLINE_PACK_URL, &zip_path, None)?;
@@ -139,6 +153,9 @@ pub fn install(
     }
     if !eos_dll.exists() {
         bail!("the Epic DLL is missing after installing the online pack");
+    }
+    if !online_dll.exists() {
+        bail!("SaintsRebornOnline.dll is missing after installing the online pack");
     }
     fsx::write_text(&installed, &wanted)?;
     let _ = fs::remove_file(&zip_path);

@@ -18,6 +18,10 @@
  *
  * Off when the EOS DLL / eos.ini aren't found, or with dist\lan_mode.txt = "lan"
  * (then the real LAN address is used as before).
+ *
+ * Built into SaintsRebornOnline.dll (only with the Epic SDK, SR_EOS), which
+ * the online pack puts next to saintsrow.exe; the game reaches it through
+ * online_dll.h (eos_lan_dll.cpp here, eos_lan_loader.cpp in the exe).
  */
 
 #include <ctime>
@@ -47,7 +51,7 @@
 #include <WS2tcpip.h>
 #include <windows.h>
 
-#include "online_internal.h"
+#include "eos_lan_dll.h"
 
 #include "eos_sdk.h"
 #include "eos_logging.h"
@@ -2006,11 +2010,15 @@ void Send(uint32_t dst_ip, uint16_t dst_port, uint16_t src_port, const uint8_t* 
 
 }  // namespace sr::eoslan
 
+// The C functions below are exported by saintsrow.exe (eos_lan_loader.cpp),
+// where the co-op DLL, the built-in mods and the exe's UI look them up; the
+// exe calls these through the DLL's table.
+//
 // The co-op mod (WhompaysCoop, eos_link.h) borrows Epic for co-op online:
 // SrEosLend makes this layer leave the LAN lobby and release its platform
 // (waits up to timeout_ms, 1 = done), SrEosReturn gives it back after co-op;
 // the LAN / PLAYERS list then log in again when wanted.
-extern "C" __declspec(dllexport) int SrEosLend(int timeout_ms) {
+extern "C" int SrEosLend(int timeout_ms) {
   using namespace sr::eoslan;
   {
     std::lock_guard<std::mutex> lock(activate_mutex);
@@ -2028,20 +2036,13 @@ extern "C" __declspec(dllexport) int SrEosLend(int timeout_ms) {
   return worker_running ? 0 : 1;
 }
 
-extern "C" __declspec(dllexport) void SrEosReturn() {
+extern "C" void SrEosReturn() {
   using namespace sr::eoslan;
   std::lock_guard<std::mutex> lock(activate_mutex);
   if (!lent_out) return;
   lent_out = false;
   if (state == State::Lent && !worker_running) state = State::Idle;
   ONLINE_INFO("EOS LAN: Epic back from co-op online");
-}
-
-// Exe (project/src/online_players.cpp): the host's lobby settings named
-// multiplayer map `id`; found = this game has a map with that id. Returns 0
-// when this game must not use it (see CheckHostMap).
-extern "C" __declspec(dllexport) int SrMapCheck(uint32_t id, int found) {
-  return sr::eoslan::CheckHostMap(uint16_t(id), found != 0) ? 1 : 0;
 }
 
 // Chat for the exe (project/src/chat.cpp).
@@ -2060,11 +2061,11 @@ std::vector<uint32_t> ChatTargets() {
 }
 }  // namespace
 // Number of players a message would reach now (0 = not in a lobby / match with anyone).
-extern "C" __declspec(dllexport) int SrChatAvailable() { return int(ChatTargets().size()); }
+extern "C" int SrChatAvailable() { return int(ChatTargets().size()); }
 // 1 while this game is in a lobby / match (hosting or joined), even alone.
-extern "C" __declspec(dllexport) int SrChatInSession() { return sr::eoslan::session_active.load() ? 1 : 0; }
+extern "C" int SrChatInSession() { return sr::eoslan::session_active.load() ? 1 : 0; }
 // Sends a line to everyone in this game's lobby / match. Returns the number of players.
-extern "C" __declspec(dllexport) int SrChatSend(const char* text) {
+extern "C" int SrChatSend(const char* text) {
   using namespace sr::eoslan;
   if (!text || !*text) return 0;
   const auto targets = ChatTargets();
@@ -2086,7 +2087,7 @@ extern "C" __declspec(dllexport) int SrChatSend(const char* text) {
   return int(targets.size());
 }
 // Next received line as "name\ttext" (UTF-8); 0 = none.
-extern "C" __declspec(dllexport) int SrChatPoll(char* out, int size) {
+extern "C" int SrChatPoll(char* out, int size) {
   using namespace sr::eoslan;
   if (!out || size <= 1) return 0;
   std::lock_guard<std::mutex> cl(chat_mutex);
@@ -2102,7 +2103,7 @@ extern "C" __declspec(dllexport) int SrChatPoll(char* out, int size) {
 // Mod data channel for the built-in mods (core\Zombies).
 // SrModSend: to_ip 0 = everyone in this game's lobby / match (as chat), else
 // that virtual IP. Returns the number of players it went to.
-extern "C" __declspec(dllexport) int SrModSend(uint32_t channel, const void* data, int len, uint32_t to_ip) {
+extern "C" int SrModSend(uint32_t channel, const void* data, int len, uint32_t to_ip) {
   using namespace sr::eoslan;
   if (!data || len < 0 || len > int(kFragData) - 8 || state != State::Ready) return 0;
   std::vector<uint8_t> d = {'S', 'R', 'M', '1'};
@@ -2118,7 +2119,7 @@ extern "C" __declspec(dllexport) int SrModSend(uint32_t channel, const void* dat
   return int(targets.size());
 }
 // Next message on `channel`: its length (0 = none), *from_ip = the sender's virtual IP.
-extern "C" __declspec(dllexport) int SrModPoll(uint32_t channel, void* out, int size, uint32_t* from_ip) {
+extern "C" int SrModPoll(uint32_t channel, void* out, int size, uint32_t* from_ip) {
   using namespace sr::eoslan;
   if (!out || size <= 0) return 0;
   std::lock_guard<std::mutex> cl(chat_mutex);
@@ -2132,12 +2133,12 @@ extern "C" __declspec(dllexport) int SrModPoll(uint32_t channel, void* out, int 
   return n > 0 ? n : -1;
 }
 // This game's virtual IP and the session host's (0 = none).
-extern "C" __declspec(dllexport) uint32_t SrModMyIp() { return sr::eoslan::my_ip; }
-extern "C" __declspec(dllexport) uint32_t SrModHostIp() { return sr::eoslan::session_host_ip.load(); }
+extern "C" uint32_t SrModMyIp() { return sr::eoslan::my_ip; }
+extern "C" uint32_t SrModHostIp() { return sr::eoslan::session_host_ip.load(); }
 
 // Multiplayer gangs (game: gangs_bridge.cpp / friends_ui.cpp).
 // SrMyPuid: this player's Epic ProductUserId (empty until Epic is ready).
-extern "C" __declspec(dllexport) int SrMyPuid(char* out, int size) {
+extern "C" int SrMyPuid(char* out, int size) {
   using namespace sr::eoslan;
   if (!out || size <= 1) return 0;
   std::lock_guard<std::mutex> pl(my_puid_mutex);
@@ -2148,7 +2149,7 @@ extern "C" __declspec(dllexport) int SrMyPuid(char* out, int size) {
 }
 // SrFriendsSnapshot: the friends list as the game sees it (FriendsList), one
 // line per player: "<xuid hex16>\t<name>\t<1 online / 0>\t<1 mutual / 0>\n".
-extern "C" __declspec(dllexport) int SrFriendsSnapshot(char* out, int size) {
+extern "C" int SrFriendsSnapshot(char* out, int size) {
   using namespace sr::eoslan;
   if (!out || size <= 1) return 0;
   std::string text;

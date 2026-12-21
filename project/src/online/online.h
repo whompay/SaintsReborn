@@ -4,7 +4,9 @@
 // On v0.10 this lived in the SDK patch (rexruntime). On v0.15 it is project
 // code: XAM exports are replaced with REX_EXPORT (an OBJECT library, never
 // STATIC), and the title's sockets reach the virtual LAN through the SDK's
-// rex::xam::INetHooks (patches/rexglue-sdk/30-online).
+// rex::xam::INetHooks (patches/rexglue-sdk/30-online). The Epic part
+// (eos_lan.cpp) is its own DLL, SaintsRebornOnline.dll, built only with the
+// Epic SDK and shipped in the online pack (online_dll.h).
 //
 // The app calls Configure() from TitleApp::OnConfigure. Everything else starts
 // by itself when the game uses it.
@@ -33,7 +35,7 @@ namespace sr::online {
 
 // online.signed_in_to_live and online.player_name (v0.10: the SDK cvars
 // xam_signed_in_to_live and xam_player_name). main.cpp sets them from the
-// files next to the exe (xbox_live / xbox_live.off / the Epic DLL,
+// files next to the exe (xbox_live / xbox_live.off / the online pack,
 // player_name.txt); the command line can too.
 class OnlineSettings : public rex::SettingOwner {
  public:
@@ -52,6 +54,10 @@ OnlineSettings& Settings();
 rex::Result<void> Configure(rex::SettingsRegistry& settings);
 
 bool SignedInToLive();
+// True when SaintsRebornOnline.dll, the Epic part of this layer from the
+// online pack, is next to the exe and fits this build (eos_lan_loader.cpp).
+// Loads it the first time.
+bool OnlinePlayInstalled();
 // The player name as set, without the reserved-name check (see SafeName).
 std::string PlayerNameSetting();
 

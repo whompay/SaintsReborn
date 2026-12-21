@@ -25,7 +25,11 @@ What it does:
    inputs have not changed. The profiles in `pgo/` are used only when
    `pgo/llvm_version.txt` names the clang version Setup uses.
 5. Installs the online pack when it matches the source (the stamp is the
-   same as `scripts/online_stamp.ps1`), and creates shortcuts.
+   same as `scripts/online_stamp.ps1`), and creates shortcuts. The pack
+   (`SaintsRebornOnline.dll` next to the exe, the Epic co-op DLL, the Epic DLL
+   and `eos.ini`) is made with `scripts/make_online_pack.ps1`, see
+   [docs/BUILDING.md](../docs/BUILDING.md#online-play-and-the-online-pack).
+   The files of a pack that doesn't match are removed first.
 
 On Linux (work in progress) it builds the same Windows game with the same compiler (a cross
 build) and the player runs it with Proton. The recompiler runs during the game

@@ -318,7 +318,7 @@ std::atomic<bool> g_stats_worker{false};
 
 }  // namespace sr::online
 
-extern "C" int SrMyPuid(char* out, int size);  // eos_lan.cpp / eos_lan_off.cpp
+extern "C" int SrMyPuid(char* out, int size);  // eos_lan_loader.cpp (eos_lan.cpp in SaintsRebornOnline.dll)
 
 namespace sr::online {
 

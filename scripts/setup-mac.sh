@@ -438,9 +438,12 @@ run cmake --build "$GAME_BUILD" -j "$JOBS"
 
 # ---------------------------------------------------------------------------
 step "Copying the game to dist"
-# The online pack files describe the runtime in dist, which changes now: gone
-# until the online step below (the build's own modules and co-op DLL are Epic-less).
+# The online pack's files fit the build they came with, which changes now:
+# gone until the online step below installs the pack for this build (the
+# build's own co-op DLL is Epic-less; a pack that doesn't match, or no pack,
+# leaves online play off rather than half on).
 rm -f "$DIST/online_pack.txt" "$DIST/online_pack_wanted.txt"
+rm -rf "$DIST/core/WhompaysCoop/eos" "$DIST/core/WhompaysCoop/eos.ini" "$DIST/SaintsRebornOnline.dll"
 # The mod loader first: it is the program most often still open.
 install_file "$GAME_BUILD/WhompaysModLoader.exe" "$DIST/WhompaysModLoader.exe"
 install_file "$GAME_BUILD/saintsrow.exe" "$DIST/saintsrow.exe"

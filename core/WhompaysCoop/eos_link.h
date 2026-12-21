@@ -134,14 +134,15 @@ inline std::string Ini(const std::string& file, const char* key) {
   return s;
 }
 
-// The game (rexruntime: System Link over the internet, MULTIPLAYER > PLAYERS)
-// runs its own EOS platform on its own thread; a second one next to it
-// corrupts the heap. So co-op online borrows Epic from the game for the
-// session (SrEosLend: the game leaves its lobby and releases its platform)
-// and gives it back at the end (SrEosReturn).
+// The game (its online layer, SaintsRebornOnline.dll from the online pack:
+// System Link over the internet, MULTIPLAYER > PLAYERS) runs its own EOS
+// platform on its own thread; a second one next to it corrupts the heap. So
+// co-op online borrows Epic from the game for the session (SrEosLend: the
+// game leaves its lobby and releases its platform) and gives it back at the
+// end (SrEosReturn).
 inline bool lent = false;
-// The game's online layer: in the exe (SDK v0.15 builds), in rexruntime.dll
-// before.
+// The online layer's functions: exported by the exe on SDK v0.15 builds
+// (it passes them on to SaintsRebornOnline.dll), by rexruntime.dll before.
 inline FARPROC RuntimeFunction(const char* name) {
   for (const char* module : {static_cast<const char*>(nullptr), "rexruntime.dll"}) {
     HMODULE m = GetModuleHandleA(module);

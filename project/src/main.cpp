@@ -697,14 +697,18 @@ protected:
 
         // Xbox Live sign-in: the game's Xbox Live menus (Quick / Custom Match,
         // party, leaderboards) run over Epic Online Services, so the profile
-        // counts as signed in whenever online play (the Epic DLL from the
-        // online pack) is installed. A file named "xbox_live" forces it on,
-        // "xbox_live.off" forces it off.
+        // counts as signed in whenever online play is installed: the online
+        // pack's SaintsRebornOnline.dll (the Epic part of the online layer,
+        // fitting this build) and the Epic DLL. The Epic DLL alone is not
+        // enough: co-op uses it too, and without the online layer behind them
+        // the Live menus would find nothing. A file named "xbox_live" forces
+        // it on, "xbox_live.off" forces it off.
         if (FileExists("xbox_live.off")) {
             live_reason_ = nullptr;
         } else if (FileExists("xbox_live")) {
             live_reason_ = "xbox_live";
-        } else if (FileExists("core/WhompaysCoop/eos/EOSSDK-Win64-Shipping.dll")) {
+        } else if (sr::online::OnlinePlayInstalled() &&
+                   FileExists("core/WhompaysCoop/eos/EOSSDK-Win64-Shipping.dll")) {
             live_reason_ = "online play installed";
         }
         sr::SetSignedInToLive(live_reason_ != nullptr);

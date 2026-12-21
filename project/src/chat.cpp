@@ -2,7 +2,7 @@
 // even alone) opens a "Say:" line under the chat lines; letters,
 // digits and punctuation from the keyboard layout, Backspace, Enter sends,
 // Esc cancels. While typing, the game and the mods get no keys (kbm.cpp,
-// wml::SetKeysSuppressed). Lines: runtime eos_lan.cpp SrChatSend / SrChatPoll
+// wml::SetKeysSuppressed). Lines: the exe's SrChatSend / SrChatPoll (eos_lan.cpp)
 // (lobbies and matches over Epic) and WhompaysCoop.dll WhompaysCoopChatSend /
 // WhompaysCoopChatPoll (co-op). Drawn by fps_overlay.cpp (DrawChat).
 #include "chat.h"

@@ -132,8 +132,8 @@ endif()
 #                 it runs (every 30 s and on close) - play a few minutes.
 #   SR_PGO=use -> optimized with SR_PGO_PROFILE (llvm-profdata merge output).
 # Separate build folders (build/game_pgo_gen, build/game_pgo_use) keep the
-# normal build untouched. The profiles in pgo/ were recorded with the v0.10
-# SDK and clang 19; record new ones before using them with this build.
+# normal build untouched. The profiles in pgo/ were recorded with this SDK
+# and the clang in pgo/llvm_version.txt (setup uses them only with that one).
 set(SR_PGO "off" CACHE STRING "Profile-guided optimization: off, gen or use")
 set(SR_PGO_PROFILE "${CMAKE_CURRENT_SOURCE_DIR}/../pgo/saintsrow.profdata" CACHE FILEPATH "Merged PGO profile")
 if(SR_PGO STREQUAL "gen")
@@ -187,7 +187,10 @@ set(SAINTSROW_SOURCES
     src/photo_mode.cpp
     src/user_data_migration.cpp
     # The online layer: Xbox Live and System Link over Epic Online Services.
+    # Its Epic part is SaintsRebornOnline.dll (below), which the exe loads
+    # when it is there (eos_lan_loader.cpp).
     src/online/online_core.cpp
+    src/online/eos_lan_loader.cpp
     src/online/online_identity.cpp
     src/online/lan.cpp
     src/online/xam_msg_online.cpp
@@ -198,15 +201,15 @@ set(SAINTSROW_SOURCES
     src/online/xlivebase_live.cpp
 )
 # Epic Online Services SDK (SR_EOS = folder with SDK\ and eos.ini, kept out of
-# the repository). Without it the online layer and co-op build without Epic:
-# no online play by join code, co-op by direct IP only.
+# the repository). With it the build also makes SaintsRebornOnline.dll and an
+# Epic co-op DLL (the online pack, scripts/make_online_pack.ps1). Without it
+# the exe is the same, and online play over Epic comes from the online pack
+# (co-op by direct IP only until it is installed).
 set(SR_EOS "" CACHE PATH "Epic Online Services folder (SDK\\ + eos.ini), optional")
 if(SR_EOS AND EXISTS "${SR_EOS}/SDK/Include/eos_sdk.h")
     set(SR_EOS_FOUND ON)
-    list(APPEND SAINTSROW_SOURCES src/online/eos_lan.cpp)
 else()
     set(SR_EOS_FOUND OFF)
-    list(APPEND SAINTSROW_SOURCES src/online/eos_lan_off.cpp)
 endif()
 # The port's own GPU front end (stubs.cpp): each command buffer goes to the
 # GPU from the game's D3D layer instead of through the ring buffer, as on
@@ -228,9 +231,6 @@ target_link_libraries(saintsrow_common PRIVATE wml_lua wml_minhook wml_zlib)
 target_compile_definitions(saintsrow_common PRIVATE _CRT_SECURE_NO_WARNINGS
     SR_GPU_DIRECT_SUBMIT=$<BOOL:${SR_GPU_DIRECT_SUBMIT}>)
 target_link_libraries(saintsrow_common PRIVATE winmm winhttp ws2_32 bcrypt)
-if(SR_EOS_FOUND)
-    target_include_directories(saintsrow_common PRIVATE ${SR_EOS}/SDK/Include)
-endif()
 target_compile_options(saintsrow_common PRIVATE ${SR_CODE_OPTIONS} $<$<CONFIG:Release>:-O3>)
 
 add_executable(saintsrow WIN32 src/main.cpp res/saintsreborn.rc)
@@ -274,6 +274,21 @@ elseif(SR_CPU_LEVEL_USED STREQUAL "v2" AND SR_COMPAT_EXE)
 endif()
 # saintsrow.map lets the built-in profiler name functions.
 target_link_options(saintsrow PRIVATE "LINKER:/MAP:saintsrow.map" "LINKER:/STACK:16777216")
+
+# SaintsRebornOnline.dll: the Epic part of the online layer (EOS virtual LAN,
+# Live lobbies, invites, friends, chat), only with the Epic SDK. It goes in
+# the online pack next to saintsrow.exe, which loads it at run time
+# (src/online/online_dll.h). Plain C++ without the SDK or the game's CPU
+# options: the one DLL in the pack runs with every player's build.
+if(SR_EOS_FOUND)
+    add_library(sr_online SHARED src/online/eos_lan.cpp src/online/eos_lan_dll.cpp)
+    target_include_directories(sr_online PRIVATE ${SR_EOS}/SDK/Include)
+    target_compile_definitions(sr_online PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_compile_options(sr_online PRIVATE -fno-char8_t)
+    target_link_libraries(sr_online PRIVATE ws2_32)
+    set_target_properties(sr_online PROPERTIES OUTPUT_NAME "SaintsRebornOnline" PREFIX "")
+    add_dependencies(saintsrow sr_online)
+endif()
 
 # ---------------------------------------------------------------------------
 # Whompay's Mod Loader launcher

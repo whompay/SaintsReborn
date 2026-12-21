@@ -18,7 +18,7 @@
 // a row joins it like an accepted invite (SrJoinLobby). Private Parties and
 // modded games never show (fair play).
 //
-// The count comes from the runtime (eos_lan.cpp): cvar online_players, first
+// The count comes from the online layer (eos_lan.cpp): cvar online_players, first
 // line "#ready" / "#connecting" / "#failed" / "#coop" / "#off", then one
 // "flags|name|activity" line per player. The cvar online_wanted starts Epic
 // when MULTIPLAYER opens; co-op online borrows Epic from the runtime
@@ -393,9 +393,11 @@ void sr::PlayersFillList(PPCContext& ctx, uint8_t* base) {
   const std::string text = sr::OnlineValue("online_players");
   std::string state;
   const size_t count = Parse(text, state).size();
+  // SrEosStub (online/eos_lan_loader.cpp): 1 without the online pack.
   static const bool no_epic = [] {
     HMODULE m = GetModuleHandleW(nullptr);
-    return m && GetProcAddress(m, "SrEosStub") != nullptr;
+    const auto stub = m ? reinterpret_cast<int (*)()>(GetProcAddress(m, "SrEosStub")) : nullptr;
+    return stub && stub() != 0;
   }();
   if (state.empty() && no_epic) state = "nosdk";
   g_built_from = CountKey(text);
@@ -573,7 +575,7 @@ void sr::LobbiesConfirm(uint8_t* base) {
   if (join) join(l.hex.c_str());
 }
 
-// Lobby invites (runtime eos_lan.cpp / xlivebase_app.cpp): the game's
+// Lobby invites (online/eos_lan.cpp / xlivebase_live.cpp): the game's
 // XInviteSend wrapper (sub_8265BBC0: user, count, XUIDs, text, XOVERLAPPED)
 // hands the invitees to the runtime, which delivers them over Epic.
 extern "C" void __imp__sub_8265BBC0(PPCContext& ctx, uint8_t* base);

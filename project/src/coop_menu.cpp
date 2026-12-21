@@ -746,7 +746,7 @@ PPC_FUNC(sub_8228CAD8) {
       g_mp_name_row = int(R16(base, menu + 58));
       AddRow(ctx, base, g_name_text);
       // (Players to Start is in the lobby's GAME list only.)
-      // Friends (runtime eos_lan.cpp): this player's code, and Add Friend.
+      // Friends (online/eos_lan.cpp): this player's code, and Add Friend.
       sr::SetOnlineValue("online_wanted", "true");
       g_code_shown = sr::OnlineValue("online_friend_code");
       WriteText(base, g_code_text,
