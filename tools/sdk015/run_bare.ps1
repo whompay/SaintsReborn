@@ -4,7 +4,7 @@
 # here). Config, logs, saves and caches all go to -Out, which is also app.root.
 #   run_bare.ps1 -Game <game folder> -Out <test folder> [-Seconds 90] [-Shots 20,45,80]
 #                [-Keys 25:Down,27:Space] [-Extra --hid.mnk_mode=true,--log.level=info]
-#                [-Exe <saintsrow.exe>] [-Prepare <installed dist folder>]
+#                [-Exe <saintsrow.exe>] [-Prepare <installed dist folder>] [-Close]
 # -Exe: the exe to run (default: the bare title from stage1.ps1; the project
 # build is build\sdk015-project\game\saintsrow.exe from build_project.ps1).
 # -Prepare: copy into -Out what a test of the project build needs from an
@@ -16,6 +16,8 @@
 # optionally "Shift+" first, optionally "~<ms>" after to hold it longer than 200 ms). With
 # hid.mnk_mode on, Space = A, Return = Start, the arrows move the left stick
 # Shift+arrows are the D-pad (menus move with the D-pad), L = X, P = Y.
+# -Close: at the end, close the window as a player would (the game's shutdown
+# runs) instead of ending the process; ended anyway after 20 s.
 param(
     [Parameter(Mandatory = $true)][string]$Game,
     [Parameter(Mandatory = $true)][string]$Out,
@@ -24,7 +26,8 @@ param(
     [string]$Keys = "",
     [string]$Extra = "",
     [string]$Exe = "",
-    [string]$Prepare = ""
+    [string]$Prepare = "",
+    [switch]$Close
 )
 # Lists come in as comma-separated strings so `powershell -File` can pass them.
 $shotList = @($Shots -split "," | Where-Object { $_ } | ForEach-Object { [int]$_ })
@@ -143,6 +146,15 @@ foreach ($e in $events) {
 while (-not $p.HasExited -and ((Get-Date) - $t0).TotalSeconds -lt $Seconds) { Start-Sleep -Milliseconds 250 }
 if ($p.HasExited) {
     Write-Output ("exited by itself after {0:n1} s, code {1}" -f ((Get-Date) - $t0).TotalSeconds, $p.ExitCode)
+} elseif ($Close) {
+    $closing = Get-Date
+    $p.CloseMainWindow() | Out-Null
+    if ($p.WaitForExit(20000)) {
+        Write-Output ("closed after {0} s: exited {1:n1} s later, code {2}" -f $Seconds, ((Get-Date) - $closing).TotalSeconds, $p.ExitCode)
+    } else {
+        Stop-Process -Id $p.Id -Force
+        Write-Output "closed after $Seconds s: still running 20 s later; stopped"
+    }
 } else {
     Stop-Process -Id $p.Id -Force
     Write-Output "still running after $Seconds s; stopped"
