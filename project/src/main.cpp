@@ -682,7 +682,9 @@ protected:
         if (FILE* gf = std::fopen("audio_gain.txt", "rb")) {
             double v = 0;
             if (std::fscanf(gf, "%lf", &v) == 1 && v >= 0.05 && v <= 2.0) {
-                sr::SetSetting("apu.gain", std::to_string(v));
+                char text[32];
+                std::snprintf(text, sizeof(text), "%g", v);  // as the setting writes it back
+                sr::SetSetting("apu.gain", text);
                 audio_gain_ = v;
             }
             std::fclose(gf);
