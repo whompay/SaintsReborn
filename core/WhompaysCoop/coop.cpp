@@ -203,8 +203,8 @@ bool handover=true;                // mod.ini [settings] handover = 1 (3.0 phase
 bool host_migration=false;         // mod.ini [settings] host_migration = 1 (3.0 phase 4, shared only): the session goes on when its host leaves
 bool pose_tiers=true;              // mod.ini [settings] pose_tiers = 1 (protocol 12): the session host passes poses on by distance (30 / 10 / 5 / 3 a second)
 uint32_t send_pacing_ms=10;        // mod.ini [settings] send_pacing_ms (protocol 12): a link's packets of unreliable messages alone at most once per this many ms (0: every pass)
-int max_players=8;                 // mod.ini [settings] max_players (3.0, 2-12): the session host refuses a join past it; the slots stay 12
-std::atomic<int> session_max{8};   // the session's cap (the session host's max_players; network thread, for the player list)
+int max_players=12;                // mod.ini [settings] max_players (3.0, 2-12): the session host refuses a join past it; the slots stay 12
+std::atomic<int> session_max{12};  // the session's cap (the session host's max_players; network thread, for the player list)
 uint8_t SessionHost() { return session_host.load(); }
 bool IsSessionHost() { return hosting.load(); }
 bool OwnsWorld() { return world_mode_shared || IsSessionHost(); }    // this game's registry streams to other games
@@ -28021,7 +28021,7 @@ extern "C" WML_EXPORT int wml_mod_init(const WmlApi* loader, const WmlMod* mod) 
     pose_tiers=GetPrivateProfileIntA("settings","pose_tiers",1,ini.c_str())!=0;   // (protocol 12)
     send_pacing_ms=uint32_t(std::clamp(int(GetPrivateProfileIntA("settings","send_pacing_ms",10,ini.c_str())),0,50));
     if(!pose_tiers) ProbeLog("mod.ini pose_tiers = 0: the session host passes on every pose (no distance tiers)");
-    max_players=std::clamp(int(GetPrivateProfileIntA("settings","max_players",8,ini.c_str())),2,int(kSlots));   // (3.0)
+    max_players=std::clamp(int(GetPrivateProfileIntA("settings","max_players",12,ini.c_str())),2,int(kSlots));   // (3.0)
     { char l[140]; std::snprintf(l,sizeof(l),"mod.ini max_players = %d: a session this game hosts takes at most %d players (itself included)",max_players,max_players); ProbeLog(l); }
     look_restore=GetPrivateProfileIntA("settings","look_restore",1,ini.c_str())!=0;   // (3.0: on when the line is missing)
     ProbeLog(look_restore ? "mod.ini look_restore = 1: in a session, this player's look is put back after the game's revert to the save (a mission's end, cancel or restart)"
