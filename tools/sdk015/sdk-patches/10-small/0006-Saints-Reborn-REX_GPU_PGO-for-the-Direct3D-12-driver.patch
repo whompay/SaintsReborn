@@ -1,7 +1,7 @@
-From bbfbbc572a22d090dd8869f07f0e44d477993fe5 Mon Sep 17 00:00:00 2001
+From 22780eaa464c80a763763f545fb86d6d8c362f65 Mon Sep 17 00:00:00 2001
 From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 16:52:26 -0700
-Subject: [PATCH 6/6] Saints Reborn: REX_GPU_PGO for the Direct3D 12 driver
+Subject: [PATCH 6/7] Saints Reborn: REX_GPU_PGO for the Direct3D 12 driver
 
 Port of the v0.10 patch's REX_GPU_PGO option (src/graphics/CMakeLists.txt,
 plus the profile writer from d3d12/command_processor.cpp). Same cache

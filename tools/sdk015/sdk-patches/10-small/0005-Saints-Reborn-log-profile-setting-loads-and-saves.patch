@@ -1,7 +1,7 @@
-From e31ac436c73c37c75562ea43057916cb111c0a04 Mon Sep 17 00:00:00 2001
+From 784b4ca8d523346df690125c8ebaa8b4ca7d7a64 Mon Sep 17 00:00:00 2001
 From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 16:50:08 -0700
-Subject: [PATCH 5/6] Saints Reborn: log profile setting loads and saves
+Subject: [PATCH 5/7] Saints Reborn: log profile setting loads and saves
 
 Port of the logging in the v0.10 patch's src/system/xam/user_profile.cpp:
 "Profile load: <file> found/NOT FOUND" and "Profile save: <file> (N

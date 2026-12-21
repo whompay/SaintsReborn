@@ -1,7 +1,7 @@
-From 515b3a7206c6c20ce4123f6fe20d6153e55f2c59 Mon Sep 17 00:00:00 2001
+From bdbb118c12e6a57020344e35c6f83f96b0cd4319 Mon Sep 17 00:00:00 2001
 From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 16:48:27 -0700
-Subject: [PATCH 4/6] Saints Reborn: kernel.marketplace_content_root for map
+Subject: [PATCH 4/7] Saints Reborn: kernel.marketplace_content_root for map
  packs
 
 Port of the v0.10 patch's map-pack content root and its logging

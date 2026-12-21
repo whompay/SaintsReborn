@@ -1,0 +1,431 @@
+From 1d36387632ca3d5b073934af8b1eba8e644664f2 Mon Sep 17 00:00:00 2001
+From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:45:07 -0700
+Subject: [PATCH 7/7] Saints Reborn: RAM read cache for packfiles
+ (filesystem.read_cache_mb)
+
+Port of the v0.10 patch's host read cache (src/filesystem/devices/
+read_cache.h, host_path_file.cpp, cvar host_read_cache_mb). Saints Row
+reads the same ranges of its packfiles again and again while streaming
+the city; exact repeats of reads up to 1 MiB are served from RAM, LRU
+within the budget, at most 32768 entries. Misses keep the host read and
+its short-read and error behaviour; only complete reads are stored.
+Entries belong to one open stream and go when it closes.
+
+On v0.15 the host file is HostStream in src/filesystem/host_layer.cpp.
+The cache is used for .vpp_xbox2 files opened for reading from a read
+only host layer (a folder game:, a VFS overlay folder), never for
+writable layers (saves, content packages, the write overlay).
+
+The budget is the new setting filesystem.read_cache_mb (u32, MiB, 0 =
+off, at most 4096; v0.10: host_read_cache_mb), registered by
+rexfilesystem in Connect, as rexapu does with its settings. The project
+sets it (v0.10's main.cpp picked 1024 MiB with 15 GB of RAM or more,
+else 256, capped by free RAM, 0 for the World Studio editor host). The
+"RAM READ CACHE" statistics line is logged every 2 s while reads use it.
+
+Whether it still helps on v0.15 is measured by the stage 6 session.
+---
+ docs/site/pages/reference/cvars.md |   8 ++
+ src/filesystem/filesystem_module.h |  18 +++-
+ src/filesystem/host_layer.cpp      |  88 +++++++++++++++-
+ src/filesystem/read_cache.h        | 160 +++++++++++++++++++++++++++++
+ 4 files changed, 269 insertions(+), 5 deletions(-)
+ create mode 100644 src/filesystem/read_cache.h
+
+diff --git a/docs/site/pages/reference/cvars.md b/docs/site/pages/reference/cvars.md
+index bd72881e..5478318e 100644
+--- a/docs/site/pages/reference/cvars.md
++++ b/docs/site/pages/reference/cvars.md
+@@ -405,6 +405,14 @@ These settings exist while the `rexkernel` SDK module is connected. Declared by
+ | `title.entry` | `string` | `"default.xex"` | locked in game | Executable under `game:` that `TitleRuntime::Load` loads. When empty, `Load` loads no executable. |
+ | `title.imports` | `string` | `""` | locked in game | Files under `game:` the executable may import from, separated by `\|`. |
+ 
++### filesystem
++
++These settings exist while the `rexfilesystem` SDK module is connected. Declared by `FileSystemSettings`, which `rexfilesystem` adds to the registry in `Connect`.
++
++| Name | Type | Default | Restriction | Meaning |
++|---|---|---|---|---|
++| `filesystem.read_cache_mb` | `u32` | `0` |  | RAM budget in MiB, at most 4096, for repeated reads of packfiles (`.vpp_xbox2`) opened for reading from a read only host folder, such as a folder `game:` or a VFS overlay folder. A read of up to 1 MiB that matches a stored one exactly is served from RAM. 0 turns the cache off. A change applies to the files opened after it. |
++
+ ### ui
+ 
+ Every program has these settings. Declared by [`UISettings`](../devices/ui.md).
+diff --git a/src/filesystem/filesystem_module.h b/src/filesystem/filesystem_module.h
+index 2bd06453..dbde4ac8 100644
+--- a/src/filesystem/filesystem_module.h
++++ b/src/filesystem/filesystem_module.h
+@@ -13,9 +13,11 @@
+ #include <rex/logging/logger.h>
+ #include <rex/memory/host.h>
+ #include <rex/module.h>
++#include <rex/settings_registry.h>
+ 
+ #include "filesystem/container.h"
+ #include "filesystem/file_system.h"
++#include "filesystem/read_cache.h"
+ #include "filesystem/xdbf_title_data.h"
+ #include "filesystem/xex_image.h"
+ #include <rex/kernel/types/xex.h>
+@@ -28,16 +30,26 @@ class FileSystemModule final : public Module, public IFileSystemFactory {
+  public:
+   REX_MODULE_NAME("rexfilesystem")
+   REX_SERVES(::rex::filesystem::IFileSystemFactory)
+-  REX_NEEDS(ILogger)
++  REX_NEEDS(ISettingsRegistry, ILogger)
+ 
+   [[nodiscard]] Result<void> Connect(IInterfaceFactory& factory) override {
+     memory::SetTagName(kFilesystem, "Filesystem");
++    settings_registry_ = factory.Get<ISettingsRegistry>();
+     logger_ = factory.Get<ILogger>();
+-    return logger_->AddCategories(log::kFileSystemLog);
++    REX_TRY_VOID(logger_->AddCategories(log::kFileSystemLog));
++    if (auto registered = settings_registry_->Register(settings_); !registered) {
++      logger_->RemoveCategories(log::kFileSystemLog);
++      return registered;
++    }
++    SetFileSystemSettings(&settings_);
++    return Ok();
+   }
+ 
+   void Disconnect() override {
++    SetFileSystemSettings(nullptr);
++    settings_registry_->Unregister(settings_);
+     logger_->RemoveCategories(log::kFileSystemLog);
++    settings_registry_ = nullptr;
+     logger_ = nullptr;
+   }
+ 
+@@ -175,6 +187,8 @@ class FileSystemModule final : public Module, public IFileSystemFactory {
+     return (*patched)->GetSecurity().section_digest;
+   }
+ 
++  ISettingsRegistry* settings_registry_ = nullptr;
++  FileSystemSettings settings_;
+   ILogger* logger_ = nullptr;
+ };
+ 
+diff --git a/src/filesystem/host_layer.cpp b/src/filesystem/host_layer.cpp
+index 025c4b39..b4fd5f28 100644
+--- a/src/filesystem/host_layer.cpp
++++ b/src/filesystem/host_layer.cpp
+@@ -1,14 +1,18 @@
+ #include "filesystem/host_layer.h"
+ 
+ #include <algorithm>
++#include <atomic>
++#include <chrono>
+ #include <format>
+ #include <fstream>
++#include <mutex>
+ #include <system_error>
+ 
+ #include <rex/types.h>
+ #include <rex/filesystem/file_system_error.h>
+ #include <rex/filesystem/file_stat.h>
+ #include <rex/filesystem/file_open.h>
++#include <rex/logging/log_category.h>
+ #include <rex/result.h>
+ #include <rex/math.h>
+ #include <rex/memory/virtual_memory.h>
+@@ -16,10 +20,56 @@
+ #include <rex/string/text.h>
+ #include <rex/string/path.h>
+ 
++#include "filesystem/read_cache.h"
++
+ namespace rex::filesystem {
+ 
+ namespace {
+ 
++// Saints Reborn (v0.10 patch, host_path_file.cpp): the packfile read cache.
++// One cache for every host layer, sized by filesystem.read_cache_mb.
++std::atomic<const FileSystemSettings*> g_settings{nullptr};
++std::atomic<u64> g_next_read_cache_id{1};
++
++ReadCache& GetReadCache() {
++  static ReadCache cache;
++  return cache;
++}
++
++// Returns the cache ID for a new stream, 0 when the cache is off.
++u64 OpenReadCacheStream() {
++  const FileSystemSettings* settings = g_settings.load(std::memory_order_acquire);
++  const u32 budget_mb = settings ? std::min<u32>(settings->read_cache_mb.Get(), 4096) : 0;
++  GetReadCache().SetBudget(static_cast<size_t>(budget_mb) * 1024 * 1024);
++  return budget_mb ? g_next_read_cache_id.fetch_add(1, std::memory_order_relaxed) : 0;
++}
++
++// Logs the cache statistics at most every 2 s, only while reads go through it.
++void LogReadCache() {
++  static std::mutex mutex;
++  std::unique_lock lock(mutex, std::try_to_lock);
++  if (!lock.owns_lock()) {
++    return;
++  }
++  static auto last = std::chrono::steady_clock::now();
++  const auto now = std::chrono::steady_clock::now();
++  const double seconds = std::chrono::duration<double>(now - last).count();
++  if (seconds < 2.0) {
++    return;
++  }
++  static ReadCache::Stats before;
++  const ReadCache::Stats current = GetReadCache().GetStats();
++  REXFS_INFO(
++      "RAM READ CACHE {} MiB / {} entries | hits {:.0f}/s misses {:.0f}/s | host reads avoided "
++      "{:.1f} MiB/s",
++      current.bytes >> 20, current.entries,
++      static_cast<double>(current.hits - before.hits) / seconds,
++      static_cast<double>(current.misses - before.misses) / seconds,
++      static_cast<double>(current.saved_bytes - before.saved_bytes) / (1048576.0 * seconds));
++  before = current;
++  last = now;
++}
++
+ constexpr u32 kAllocationUnits = 128 * 1024;
+ constexpr std::string_view kWhiteoutFile = ".rexwhiteouts";
+ constexpr std::string_view kPartialSuffix = ".rexpart";
+@@ -32,19 +82,35 @@ bool IsHostName(std::string_view name) {
+ 
+ class HostStream final : public NodeStream {
+  public:
+-  HostStream(Access access, std::unique_ptr<HostFile> file)
+-      : access_(access), file_(std::move(file)) {}
++  HostStream(Access access, std::unique_ptr<HostFile> file, u64 read_cache_id)
++      : access_(access), file_(std::move(file)), read_cache_id_(read_cache_id) {}
++
++  ~HostStream() override {
++    if (read_cache_id_) {
++      GetReadCache().EraseFile(read_cache_id_);
++    }
++  }
+ 
+   [[nodiscard]] Result<size_t> Read(std::span<u8> buffer, u64 offset) override {
+     if (!CanRead(access_)) {
+       return Err<size_t>(
+           BuildError(FileSystemError::kAccessDenied, "the file was opened without read"));
+     }
++    const bool cacheable =
++        read_cache_id_ && !buffer.empty() && buffer.size() <= ReadCache::kMaxReadSize;
++    if (cacheable && GetReadCache().Read(read_cache_id_, offset, buffer)) {
++      LogReadCache();
++      return buffer.size();
++    }
+     REX_TRY(const size_t count, file_->Read(offset, buffer));
+     if (count == 0 && !buffer.empty()) {
+       return Err<size_t>(
+           BuildError(FileSystemError::kEndOfFile, "read starts at or past the end of the file"));
+     }
++    if (cacheable && count == buffer.size()) {
++      GetReadCache().Store(read_cache_id_, offset, buffer);
++      LogReadCache();
++    }
+     return count;
+   }
+ 
+@@ -89,10 +155,18 @@ class HostStream final : public NodeStream {
+   Access access_;
+   std::unique_ptr<HostFile> file_;
+   std::unique_ptr<memory::MappedMemory> map_;
++  u64 read_cache_id_ = 0;
+ };
+ 
+ }  // namespace
+ 
++void SetFileSystemSettings(const FileSystemSettings* settings) {
++  g_settings.store(settings, std::memory_order_release);
++  if (!settings) {
++    GetReadCache().SetBudget(0);
++  }
++}
++
+ HostLayer::HostLayer(std::filesystem::path root, bool writable, bool hides_bookkeeping)
+     : root_(std::move(root)), writable_(writable), hides_bookkeeping_(hides_bookkeeping) {}
+ 
+@@ -177,7 +251,15 @@ Result<std::vector<LayerEntry>> HostLayer::List(std::string_view path) {
+ 
+ Result<std::unique_ptr<NodeStream>> HostLayer::Open(std::string_view path, Access access) {
+   REX_TRY(std::unique_ptr<HostFile> file, HostFile::OpenExisting(HostPath(path), access));
+-  return std::unique_ptr<NodeStream>(std::make_unique<HostStream>(access, std::move(file)));
++  // Only packfiles opened for reading from a read only folder (the game, a VFS overlay) use the
++  // read cache; saves and other writable data always read from the host.
++  u64 read_cache_id = 0;
++  if (!writable_ && !CanWrite(access) && !CanSetLength(access) &&
++      string::utf8_ends_with_case(path, ".vpp_xbox2")) {
++    read_cache_id = OpenReadCacheStream();
++  }
++  return std::unique_ptr<NodeStream>(
++      std::make_unique<HostStream>(access, std::move(file), read_cache_id));
+ }
+ 
+ Result<LayerEntry> HostLayer::Create(std::string_view path, FileAttributes attributes) {
+diff --git a/src/filesystem/read_cache.h b/src/filesystem/read_cache.h
+new file mode 100644
+index 00000000..af8a25ba
+--- /dev/null
++++ b/src/filesystem/read_cache.h
+@@ -0,0 +1,160 @@
++/**
++ * @file        filesystem/read_cache.h
++ * @brief       RAM cache of repeated reads from immutable host files
++ *
++ * Saints Reborn (v0.10 patch, src/filesystem/devices/read_cache.h): Saints Row
++ * reads the same ranges of its packfiles (.vpp_xbox2) again and again while
++ * streaming the city. Keeping those reads in RAM saves the host reads.
++ */
++
++#pragma once
++
++#include <cstring>
++#include <list>
++#include <mutex>
++#include <new>
++#include <span>
++#include <unordered_map>
++#include <vector>
++
++#include <rex/setting.h>
++#include <rex/types.h>
++
++namespace rex::filesystem {
++
++/** The filesystem settings, scope "filesystem". */
++class FileSystemSettings final : public SettingOwner {
++ public:
++  FileSystemSettings() : SettingOwner("filesystem") {}
++
++  REX_SETTING(u32, read_cache_mb, 0,
++              "RAM budget in MiB for repeated reads of packfiles (.vpp_xbox2) on read only host "
++              "folders. 0 turns the cache off",
++              Range{0, 4096});
++};
++
++/**
++ * Exact-range cache for immutable game files. A miss keeps the original host read, with its short
++ * read and error behaviour; only complete reads are stored. IDs belong to open streams, so closing
++ * and reopening a file never reuses old contents.
++ */
++class ReadCache {
++ public:
++  struct Stats {
++    u64 hits = 0;
++    u64 misses = 0;
++    u64 saved_bytes = 0;
++    size_t bytes = 0;
++    size_t entries = 0;
++  };
++
++  void SetBudget(size_t bytes) {
++    std::lock_guard lock(mutex_);
++    budget_ = bytes;
++    Trim(0);
++  }
++
++  bool Read(u64 file, u64 offset, std::span<u8> output) {
++    std::lock_guard lock(mutex_);
++    auto it = entries_.find(Key{file, offset, output.size()});
++    if (it == entries_.end()) {
++      ++stats_.misses;
++      return false;
++    }
++    auto node = it->second;
++    std::memcpy(output.data(), node->data.data(), output.size());
++    lru_.splice(lru_.begin(), lru_, node);
++    ++stats_.hits;
++    stats_.saved_bytes += output.size();
++    return true;
++  }
++
++  void Store(u64 file, u64 offset, std::span<const u8> input) {
++    std::lock_guard lock(mutex_);
++    if (input.empty() || input.size() > budget_ || input.size() > kMaxReadSize) {
++      return;
++    }
++    Key key{file, offset, input.size()};
++    if (entries_.contains(key)) {
++      return;
++    }
++    // Allocate before changing the accounting. A cache failure must not fail the read.
++    try {
++      std::vector<u8> copy(input.begin(), input.end());
++      Trim(input.size());
++      lru_.push_front(Node{key, std::move(copy)});
++      try {
++        entries_.emplace(key, lru_.begin());
++      } catch (...) {
++        lru_.pop_front();
++        throw;
++      }
++      stats_.bytes += input.size();
++    } catch (const std::bad_alloc&) {
++      // The caller already has valid data; caching is optional.
++    }
++  }
++
++  void EraseFile(u64 file) {
++    std::lock_guard lock(mutex_);
++    for (auto it = lru_.begin(); it != lru_.end();) {
++      if (it->key.file != file) {
++        ++it;
++        continue;
++      }
++      stats_.bytes -= it->data.size();
++      entries_.erase(it->key);
++      it = lru_.erase(it);
++    }
++  }
++
++  Stats GetStats() {
++    std::lock_guard lock(mutex_);
++    Stats result = stats_;
++    result.entries = entries_.size();
++    return result;
++  }
++
++  /** Reads larger than this go to the host every time. */
++  static constexpr size_t kMaxReadSize = 1024 * 1024;
++
++ private:
++  struct Key {
++    u64 file;
++    u64 offset;
++    size_t size;
++    bool operator==(const Key&) const = default;
++  };
++  struct Hash {
++    size_t operator()(const Key& key) const {
++      size_t h = std::hash<u64>{}(key.file);
++      h ^= std::hash<u64>{}(key.offset) + 0x9e3779b9 + (h << 6) + (h >> 2);
++      return h ^ (std::hash<size_t>{}(key.size) + 0x9e3779b9 + (h << 6) + (h >> 2));
++    }
++  };
++  struct Node {
++    Key key;
++    std::vector<u8> data;
++  };
++
++  void Trim(size_t incoming) {
++    while (!lru_.empty() &&
++           (stats_.bytes > budget_ - incoming || (incoming != 0 && entries_.size() >= 32768))) {
++      auto& node = lru_.back();
++      stats_.bytes -= node.data.size();
++      entries_.erase(node.key);
++      lru_.pop_back();
++    }
++  }
++
++  std::mutex mutex_;
++  size_t budget_ = 0;
++  Stats stats_;
++  std::list<Node> lru_;
++  std::unordered_map<Key, std::list<Node>::iterator, Hash> entries_;
++};
++
++/** Points the host layer at the filesystem settings, null to turn the cache off. */
++void SetFileSystemSettings(const FileSystemSettings* settings);
++
++}  // namespace rex::filesystem
+-- 
+2.55.0.windows.5
+
