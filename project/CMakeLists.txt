@@ -308,6 +308,35 @@ if(SR_EOS_FOUND)
 endif()
 set_target_properties(whompays_coop PROPERTIES OUTPUT_NAME "WhompaysCoop" PREFIX "")
 
+# Co-op's unit tests (no game), not part of the normal build: the target
+# whompays_coop_tests builds and runs them (core/WhompaysCoop/Build.ps1 -Test).
+# native_test compiles coop.cpp itself, so it checks the PPCContext of this SDK.
+set(COOP_TESTS clothing_test net_test world_test)
+foreach(t IN LISTS COOP_TESTS)
+    add_executable(coop_${t} EXCLUDE_FROM_ALL ../core/WhompaysCoop/tests/${t}.cpp)
+endforeach()
+target_link_libraries(coop_net_test PRIVATE ws2_32)
+add_executable(coop_native_test EXCLUDE_FROM_ALL ../core/WhompaysCoop/native_test.cpp)
+target_include_directories(coop_native_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../modding/include)
+target_link_libraries(coop_native_test PRIVATE rex::sdk ws2_32 user32)
+target_compile_options(coop_native_test PRIVATE -msse4.1 -Wno-macro-redefined)
+list(APPEND COOP_TESTS native_test)
+set(COOP_TEST_RUNS COMMAND coop_clothing_test COMMAND coop_net_test COMMAND coop_world_test COMMAND coop_native_test)
+if(SR_EOS_FOUND)
+    # Only the rules that need no Epic login (eos_test --self).
+    add_executable(coop_eos_test EXCLUDE_FROM_ALL ../core/WhompaysCoop/eos_test.cpp)
+    target_compile_definitions(coop_eos_test PRIVATE WHOMPAYS_EOS)
+    target_include_directories(coop_eos_test PRIVATE ${SR_EOS}/SDK/Include)
+    target_link_libraries(coop_eos_test PRIVATE ws2_32)
+    list(APPEND COOP_TESTS eos_test)
+    list(APPEND COOP_TEST_RUNS COMMAND coop_eos_test --self)
+endif()
+foreach(t IN LISTS COOP_TESTS)
+    target_compile_definitions(coop_${t} PRIVATE _CRT_SECURE_NO_WARNINGS)
+    target_compile_options(coop_${t} PRIVATE -UNDEBUG)  # (their asserts check in Release too)
+endforeach()
+add_custom_target(whompays_coop_tests ${COOP_TEST_RUNS} VERBATIM)
+
 # Zombies (built in: multiplayer Mode "Zombies"). Built next to its mod.ini in
 # core/Zombies, so setup's copy of core\ into dist takes it along.
 add_library(zombies SHARED ../core/Zombies/zombies.cpp)

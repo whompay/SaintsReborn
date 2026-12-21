@@ -19,14 +19,17 @@ static int SelfTest() {
   check(eos::RelayFor(false) == EOS_ERelayControl::EOS_RC_ForceRelays, "online_direct = 0 forces Epic's relays");
   check(eos::RelayFor(true) == EOS_ERelayControl::EOS_RC_AllowRelays, "online_direct = 1 allows direct, relay as fallback");
   check(!eos::direct_allowed, "relay only before mod.ini is read");
-  check(eos::DeviceIdUnusable(EOS_EResult::EOS_UnexpectedError), "#83's EOS_UnexpectedError renews the device ID");
-  check(eos::DeviceIdUnusable(EOS_EResult::EOS_NotFound), "no saved device ID renews it");
-  check(eos::DeviceIdUnusable(EOS_EResult::EOS_Connect_InvalidToken), "a bad device token renews it");
-  check(!eos::DeviceIdUnusable(EOS_EResult::EOS_Success), "success is not a failure");
-  check(!eos::DeviceIdUnusable(EOS_EResult::EOS_DuplicateNotAllowed), "an already saved device ID is used, not deleted");
-  check(!eos::DeviceIdUnusable(EOS_EResult::EOS_NoConnection), "no internet doesn't delete the device ID");
-  check(!eos::DeviceIdUnusable(EOS_EResult::EOS_TimedOut), "a timeout doesn't delete the device ID");
-  check(!eos::DeviceIdUnusable(EOS_EResult::EOS_InvalidUser), "a new device ID (no player yet) isn't deleted");
+  check(eos::DeviceIdUnusable(false, EOS_EResult::EOS_UnexpectedError), "#83's EOS_UnexpectedError while making it renews the device ID");
+  check(eos::DeviceIdUnusable(true, EOS_EResult::EOS_NotFound), "no saved device ID at the login renews it");
+  check(!eos::DeviceIdUnusable(true, EOS_EResult::EOS_Connect_InvalidToken), "a bad token at the login keeps the device ID (and the friend code)");
+  check(!eos::DeviceIdUnusable(true, EOS_EResult::EOS_InvalidCredentials), "a credentials error at the login keeps the device ID");
+  check(!eos::DeviceIdUnusable(true, EOS_EResult::EOS_Connect_AuthExpired), "an expired login keeps the device ID");
+  check(!eos::DeviceIdUnusable(true, EOS_EResult::EOS_UnexpectedError), "an unexpected error at the login keeps the device ID");
+  check(!eos::DeviceIdUnusable(false, EOS_EResult::EOS_Success), "success is not a failure");
+  check(!eos::DeviceIdUnusable(false, EOS_EResult::EOS_DuplicateNotAllowed), "an already saved device ID is used, not deleted");
+  check(!eos::DeviceIdUnusable(false, EOS_EResult::EOS_NoConnection), "no internet doesn't delete the device ID");
+  check(!eos::DeviceIdUnusable(true, EOS_EResult::EOS_TimedOut), "a timeout doesn't delete the device ID");
+  check(!eos::DeviceIdUnusable(true, EOS_EResult::EOS_InvalidUser), "a new device ID (no player yet) isn't deleted");
   std::printf("%s\n", bad ? "self test FAILED" : "self test OK");
   return bad ? 1 : 0;
 }
