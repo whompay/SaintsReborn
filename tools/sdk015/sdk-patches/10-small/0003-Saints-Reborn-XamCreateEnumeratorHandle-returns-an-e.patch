@@ -1,4 +1,4 @@
-From 41ec2cdce1beb89c55d11c49013ff6180f80ffe2 Mon Sep 17 00:00:00 2001
+From b11bf472893a7f0b9b2be20928cb95edfe64002f Mon Sep 17 00:00:00 2001
 From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 20:27:44 -0700
 Subject: [PATCH 3/6] Saints Reborn: XamCreateEnumeratorHandle returns an empty
@@ -38,7 +38,7 @@ only). A candidate for upstream.
  1 file changed, 89 insertions(+), 5 deletions(-)
 
 diff --git a/src/xam/xam_enum.cpp b/src/xam/xam_enum.cpp
-index 8a7d9983..4025a0cf 100644
+index 8a7d9983..f161a494 100644
 --- a/src/xam/xam_enum.cpp
 +++ b/src/xam/xam_enum.cpp
 @@ -17,8 +17,10 @@
@@ -151,8 +151,8 @@ index 8a7d9983..4025a0cf 100644
 +  static int logged = 0;
 +  if (logged++ < 10) {
 +    REXXAM_INFO(
-+        "XamCreateEnumeratorHandle(user {}, app {:X}, messages {:X}/{:X}, {} items, {} private "
-+        "bytes): empty list",
++        "XamCreateEnumeratorHandle(user {}, app {:X}, messages {:X}/{:X}, {} per enumerate, "
++        "{}-byte private block): empty list",
 +        user_index, app_id, open_message, close_message, item_count, private_size);
 +  }
 +  return kernel::X_ERROR_SUCCESS;
