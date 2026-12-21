@@ -1,6 +1,6 @@
-From 632a664efd2ad58907fd4f4250f89814d8352d85 Mon Sep 17 00:00:00 2001
+From 8dfd82461246d8e48c7edfd1147cb9b557eac9bd Mon Sep 17 00:00:00 2001
 From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
-Date: Sun, 20 Dec 2026 23:54:42 -0700
+Date: Mon, 21 Dec 2026 02:31:40 -0700
 Subject: [PATCH] Memory: the project side of the second physical block
 
 - project/src/physical_ext.h: the game's address conversions with the
@@ -9,6 +9,9 @@ Subject: [PATCH] Memory: the project side of the second physical block
   29-bit masks.
 - main.cpp: runtime.physical_ext from physical_ext.txt, default 0 until
   the whole game has been tested with it on v0.15.
+- render_fixes.cpp: the 10 s MEMORY line counts the console's 512 MB once
+  (with the block the 16 MB page heap is the 64 KB one) and the block
+  apart.
 - saintsrow_manifest.toml: the [entrypoint.physical_ext] codegen table
   (224 conversions, 21 masks left alone).
 
@@ -20,10 +23,10 @@ Needs sdk-patches/50-bigmem.
  project/src/native_renderer_bridge.cpp | 15 ++++++++-------
  project/src/native_tex.inc             |  4 ++--
  project/src/physical_ext.h             | 20 ++++++++++++++++++++
- project/src/render_fixes.cpp           |  1 +
+ project/src/render_fixes.cpp           | 18 +++++++++++++++---
  project/src/shadow_probe.cpp           |  1 +
  project/src/stubs.cpp                  |  2 +-
- 9 files changed, 58 insertions(+), 11 deletions(-)
+ 9 files changed, 72 insertions(+), 14 deletions(-)
  create mode 100644 project/src/physical_ext.h
 
 diff --git a/project/saintsrow_manifest.toml b/project/saintsrow_manifest.toml
@@ -192,7 +195,7 @@ index 0000000..3af101c
 +constexpr uint32_t kPhysicalEnd = 0x40000000u;
 +}  // namespace sr
 diff --git a/project/src/render_fixes.cpp b/project/src/render_fixes.cpp
-index a270145..ad89a41 100644
+index a270145..50421b9 100644
 --- a/project/src/render_fixes.cpp
 +++ b/project/src/render_fixes.cpp
 @@ -30,6 +30,7 @@
@@ -203,6 +206,37 @@ index a270145..ad89a41 100644
  #include "wml/mod_loader.h"
  
  #include <rex/kernel/heap.h>
+@@ -1776,16 +1777,27 @@ PPC_FUNC(sub_82128848) {
+             auto* state = rex::kernel::ThreadState::Get();
+             auto* memory = state ? state->GetAddressSpace() : nullptr;
+             uint32_t unreserved = 0, reserved = 0, used = 0, reserved_bytes = 0;
++            std::string second_block;
+             if (memory) {
++                // With the second physical block (runtime.physical_ext) the 16 MB page heap is the
++                // 64 KB one: count the console's 512 MB once and the block apart.
+                 const rex::kernel::BaseHeap* heaps[3] = {memory->LookupHeapByType(true, 0x1000),
+                                                          memory->LookupHeapByType(true, 0x10000),
+                                                          memory->LookupHeapByType(true, 0x1000000)};
+-                memory->GetHeapsPageStats(heaps, 3, unreserved, reserved, used, reserved_bytes);
++                rex::kernel::PhysicalHeap* block = memory->GetExtendedPhysicalHeap();
++                memory->GetHeapsPageStats(heaps, block ? 2 : 3, unreserved, reserved, used, reserved_bytes);
++                if (block) {
++                    const rex::kernel::BaseHeap* block_heap[1] = {block};
++                    uint32_t block_unreserved = 0, block_reserved = 0, block_used = 0, block_bytes = 0;
++                    memory->GetHeapsPageStats(block_heap, 1, block_unreserved, block_reserved, block_used,
++                                              block_bytes);
++                    second_block = std::format(" (+{} MB in the second block)", uint64_t(block_used) * 4096 >> 20);
++                }
+             }
+             std::string pool;
+             for (uint32_t off = 0; off < 0x40; off += 4) pool += std::format(" {:08X}", Rd32(base, 0x838B4D90 + off));
+-            REXLOG_INFO("MEMORY guest physical: used {} MB of 512, reserved {} MB | city page pool:{}",
+-                        uint64_t(used) * 4096 >> 20, uint64_t(reserved_bytes) >> 20, pool);
++            REXLOG_INFO("MEMORY guest physical: used {} MB of 512{}, reserved {} MB | city page pool:{}",
++                        uint64_t(used) * 4096 >> 20, second_block, uint64_t(reserved_bytes) >> 20, pool);
+             // The detailed-chunk mempools picked by 8211D940 (max 2 detailed
+             // chunks): 0x827DD37C, 0x827DD3C0, 0x827DD438, and 0x827DD48C.
+             if (mem_lines <= 3) {
 diff --git a/project/src/shadow_probe.cpp b/project/src/shadow_probe.cpp
 index 2eb17c1..d163ef9 100644
 --- a/project/src/shadow_probe.cpp

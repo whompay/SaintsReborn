@@ -1,0 +1,115 @@
+From e1fd461f539b9333d555d5f8a3ce3e6257bfeef8 Mon Sep 17 00:00:00 2001
+From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 02:29:00 -0700
+Subject: [PATCH 3/3] Saints Reborn: MmQueryStatistics without a budget counts
+ the whole 512 MB
+
+With runtime.title_memory_mb 0 nothing keeps the title out of the
+kernel's 32 MB, but MmQueryStatistics still reported kernel_pages 0x2000
+and the title's free pages against 480 MB: 31 MB less than the title can
+allocate. A title or mod that sizes its pools from title.available_pages
+(Saints Reborn's co-op clothing pool) then gives memory back that is
+there. Without a budget the figures are against the whole 512 MB less
+1 MB for the kernel (kernel_pages 0x100), as on rexglue v0.10; with a
+budget they stay as they are.
+---
+ src/kernel/xboxkrnl/xboxkrnl_memory.cpp  |  9 ++++++---
+ tests/unit/kernel/memory_budget_test.cpp | 23 ++++++++++++++++++-----
+ 2 files changed, 24 insertions(+), 8 deletions(-)
+
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_memory.cpp b/src/kernel/xboxkrnl/xboxkrnl_memory.cpp
+index a03f1b2c..a7316b7a 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_memory.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_memory.cpp
+@@ -528,9 +528,13 @@ u32 MmQueryStatistics_entry(GuestPtrT<X_MM_QUERY_STATISTICS_RESULT> stats_ptr) {
+ 
+   stats_ptr->size = requested_size;
+ 
+-  // 512 MB of 4 KB pages.
++  // 512 MB of 4 KB pages. Without a title budget (runtime.title_memory_mb 0) nothing keeps the
++  // title out of the kernel's 32 MB, so the figures are against the whole 512 MB as before the
++  // budget (1 MB for the kernel): a title or mod that sizes its pools from title.available_pages
++  // gets what it can really allocate.
++  auto* memory = kernel::GetCurrentState().GetAddressSpace();
+   stats_ptr->total_physical_pages = 0x00020000;
+-  stats_ptr->kernel_pages = 0x00002000;
++  stats_ptr->kernel_pages = memory->GetBudgetPages() ? 0x00002000 : 0x00000100;
+ 
+   u32 reserved_pages = 0;
+   u32 unreserved_pages = 0;
+@@ -556,7 +560,6 @@ u32 MmQueryStatistics_entry(GuestPtrT<X_MM_QUERY_STATISTICS_RESULT> stats_ptr) {
+ 
+   REX_ASSERT(used_pages < stats_ptr->total_physical_pages);
+ 
+-  auto* memory = kernel::GetCurrentState().GetAddressSpace();
+   const u32 title_pages = stats_ptr->total_physical_pages - stats_ptr->kernel_pages;
+   const u32 budget = memory->GetBudgetPages() ? memory->GetBudgetPages() : title_pages;
+   const u32 used = memory->GetBudgetPages() ? memory->GetTitlePages() : used_pages;
+diff --git a/tests/unit/kernel/memory_budget_test.cpp b/tests/unit/kernel/memory_budget_test.cpp
+index 694f8b31..4c25126f 100644
+--- a/tests/unit/kernel/memory_budget_test.cpp
++++ b/tests/unit/kernel/memory_budget_test.cpp
+@@ -12,6 +12,7 @@
+ #include "rex_test.h"
+ 
+ #include <atomic>
++#include <iterator>
+ #include <latch>
+ #include <thread>
+ 
+@@ -274,7 +275,7 @@ void FreeVirtual(Caller& c, u32 address) {
+   CHECK(c.Kernel("NtFreeVirtualMemory", {base_ptr, size_ptr, 0x8000, 0}) == 0);
+ }
+ 
+-u32 AvailablePages(Caller& c) {
++u32 AvailablePages(Caller& c, u32 kernel_pages = 0x2000) {
+   const u32 stats = c.Alloc(104);
+   c.Store32(stats, 104);
+   CHECKED_ELSE(c.Kernel("MmQueryStatistics", {stats}) == 0) {
+@@ -282,10 +283,20 @@ u32 AvailablePages(Caller& c) {
+     return 0;
+   }
+   CHECK(c.Load32(stats + 4) == 0x20000);
+-  CHECK(c.Load32(stats + 8) == 0x2000);
++  CHECK(c.Load32(stats + 8) == kernel_pages);
+   return c.Load32(stats + 12);
+ }
+ 
++/** The used 4 KB pages of the physical heaps, as MmQueryStatistics counts them. */
++u32 UsedPhysicalPages(GuestAddressSpace& memory) {
++  const rex::kernel::BaseHeap* heaps[3] = {memory.LookupHeapByType(true, 0x1000),
++                                           memory.LookupHeapByType(true, 0x10000),
++                                           memory.LookupHeapByType(true, 0x1000000)};
++  u32 unreserved = 0, reserved = 0, used = 0, reserved_bytes = 0;
++  memory.GetHeapsPageStats(heaps, std::size(heaps), unreserved, reserved, used, reserved_bytes);
++  return used;
++}
++
+ }  // namespace
+ 
+ REX_TEST_CASE("NtAllocateVirtualMemory counts its commit and fails past the budget",
+@@ -351,16 +362,18 @@ REX_TEST_CASE("MmQueryStatistics without a cap reports the free physical pages",
+   fixture.RunOnGuestThread([](Caller& c) {
+     GuestAddressSpace& memory = *StateOf(c.GetRuntime()).GetAddressSpace();
+     memory.SetBudget(0);
+-    const u32 first = AvailablePages(c);
++    // Nothing keeps the title out of the kernel's 32 MB: the whole 512 MB less 1 MB, as v0.10.
++    const u32 first = AvailablePages(c, 0x100);
++    CHECK(first == 0x20000 - 0x100 - UsedPhysicalPages(memory));
+     const u32 address =
+         c.Kernel("MmAllocatePhysicalMemoryEx", {0, 0x10000, 0x04, 0, 0xFFFFFFFF, 0});
+     CHECKED_ELSE(address != 0) {
+       FAIL_CHECK("the check above failed");
+       return;
+     }
+-    CHECK(AvailablePages(c) == first - 16);
++    CHECK(AvailablePages(c, 0x100) == first - 16);
+     c.Kernel("MmFreePhysicalMemory", {0, address});
+-    CHECK(AvailablePages(c) == first);
++    CHECK(AvailablePages(c, 0x100) == first);
+     memory.SetBudget(480);
+   });
+ }
+-- 
+2.55.0.windows.5
+

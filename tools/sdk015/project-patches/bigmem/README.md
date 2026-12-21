@@ -8,7 +8,7 @@ stage 2 port, so this stage keeps it as a patch file.
 
 | File | What | Applies to |
 |---|---|---|
-| `0001-Memory-the-project-side-of-the-second-physical-block.patch` | `project/src/physical_ext.h` (the game's address conversions with the second block known) and its use in the native renderer files and `stubs.cpp` instead of their 29-bit masks; `main.cpp` sets `runtime.physical_ext` from `physical_ext.txt` (default 0); the `[entrypoint.physical_ext]` table in `project/saintsrow_manifest.toml` | `sdk015/stage4-gpu` at `1a91e76` (`git apply --check` passes). Needs 50-bigmem in the SDK: without it the codegen warns about the unknown table and `runtime.physical_ext` is an unknown setting |
+| `0001-Memory-the-project-side-of-the-second-physical-block.patch` | `project/src/physical_ext.h` (the game's address conversions with the second block known) and its use in the native renderer files and `stubs.cpp` instead of their 29-bit masks; `main.cpp` sets `runtime.physical_ext` from `physical_ext.txt` (default 0); `render_fixes.cpp`'s 10 s MEMORY line counts the console's 512 MB once and the block apart; the `[entrypoint.physical_ext]` table in `project/saintsrow_manifest.toml` | `sdk015/integration` at `28c464b` (`git apply --check` passes). Needs 50-bigmem in the SDK: without it the codegen warns about the unknown table and `runtime.physical_ext` is an unknown setting |
 | `manifest-physical_ext.toml` | the same codegen table on its own (the stage 1 bare title appends it to its manifest) | v0.15 manifest |
 
 ## What is different on v0.15
