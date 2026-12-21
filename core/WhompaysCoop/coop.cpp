@@ -222,7 +222,10 @@ std::atomic<uint32_t> mission_lock_hash{0};               // ... and the mission
 uint8_t MissionHost() { return world_mode_shared ? mission_lock_slot.load() : SessionHost(); }
 bool IsMissionHost() { return world_mode_shared ? mission_lock_slot.load()!=kNoMissionHost && mission_lock_slot.load()==my_slot.load() : IsSessionHost(); }
 std::atomic<bool> stop_thread{false};
-std::thread net_thread;
+// Never destroyed (2026-12-21): a game on SDK v0.15 ends its process normally, which destroys this DLL's globals
+// after Windows has ended the other threads. A game closed with a session open still had this thread joinable
+// there, and std::thread's destructor then calls std::terminate (0xC0000409 on every close while hosting).
+std::thread& net_thread = *new std::thread;
 std::mutex status_mutex;
 std::string status = "F6 open  |  1 host  2 join  3 stop  4 host online  5 copy of you";
 std::string host_ip = "127.0.0.1";   // (status_mutex: a host migration moves it, on the network thread)
