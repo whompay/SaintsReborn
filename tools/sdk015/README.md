@@ -11,6 +11,7 @@ Port of Saints Reborn from rexglue v0.10.0 to v0.15.0. Plan and results:
 | `build_sdk.ps1 [-Rebuild] [-Tests]` | Clones v0.15.0 into `build/rexglue-sdk-v015` if missing, makes branch `saints-reborn/v0.15` from the patch series below, builds and installs into `build/rexglue-sdk-v015-install`, then removes the CMake user-registry entry the install adds. |
 | `stage1.ps1 -Game <folder with default.xex> [-CodegenOnly]` | v0.15 codegen on a copy of `config/saintsrow_manifest.toml` and the bare title build (`bare/`) in `build/sdk015-bare`. |
 | `run_bare.ps1 -Game <game folder> -Out <test folder> ...` | Runs the built title windowed with the game folder read-only and every write (config, logs, saves, caches) in `-Out`; timed keys (`-Keys 23:Shift+Down,25:Space,28:L`), pictures (`-Shots 20,45`), extra settings (`-Extra --hid.mnk_mode=true`). Waits while another game or build runs. |
+| `stage5.ps1 -Game <folder with default.xex> [-Eos <EOS SDK folder>] [-CodegenOnly]` | Stage 5 test build: the bare title plus the online layer `project/src/online` (`bare_online/`), in `build/sdk015-online`. Without `-Eos` / `$env:SR_EOS` the layer builds with Epic off. |
 | `shot.ps1 -ProcessId <pid> -Out <png>` | Picture of a game window without taking the foreground (PrintWindow full content, then Windows.Graphics.Capture). |
 
 ## SDK patch series

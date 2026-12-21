@@ -4,6 +4,7 @@
 # here). Config, logs, saves and caches all go to -Out.
 #   run_bare.ps1 -Game <game folder> -Out <test folder> [-Seconds 90] [-Shots 20,45,80]
 #                [-Keys 25:Down,27:Space] [-Extra --hid.mnk_mode=true,--log.level=info]
+#                [-Exe <saintsrow.exe>] (default: the stage 1 bare title)
 # -Keys: "<second>:<key>" presses sent to the game window (keys: Down, Up, Left,
 # Right, Space, Return, Escape, Back, a letter or digit, optionally "Shift+"
 # first). With
@@ -15,7 +16,8 @@ param(
     [int]$Seconds = 90,
     [string]$Shots = "20,45,80",
     [string]$Keys = "",
-    [string]$Extra = ""
+    [string]$Extra = "",
+    [string]$Exe = ""
 )
 # Lists come in as comma-separated strings so `powershell -File` can pass them.
 $shotList = @($Shots -split "," | Where-Object { $_ } | ForEach-Object { [int]$_ })
@@ -23,8 +25,8 @@ $keyList = @($Keys -split "," | Where-Object { $_ })
 $extraList = @($Extra -split "," | Where-Object { $_ })
 $ErrorActionPreference = "Stop"
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
-$Exe = Join-Path $Root "build\sdk015-bare\out\saintsrow.exe"
-if (-not (Test-Path $Exe)) { throw "bare title not built (stage1.ps1)" }
+if (-not $Exe) { $Exe = Join-Path $Root "build\sdk015-bare\out\saintsrow.exe" }
+if (-not (Test-Path $Exe)) { throw "title not built: $Exe (stage1.ps1 / stage5.ps1)" }
 New-Item -ItemType Directory -Force $Out | Out-Null
 $Out = (Resolve-Path $Out).Path
 
