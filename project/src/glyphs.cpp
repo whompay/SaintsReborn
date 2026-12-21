@@ -15,6 +15,8 @@
 // the write through its memory watch and uploads the new picture.
 
 #include "glyphs.h"
+#include "sr_settings.h"
+#include "saintsrow_config.h"
 
 #include <atomic>
 #include <chrono>
@@ -26,11 +28,9 @@
 #include <unordered_map>
 #include <vector>
 
-#include <rex/filesystem.h>
-#include <rex/logging.h>
-#include <rex/system/kernel_state.h>
-#include <rex/system/xmemory.h>
-#include <rex/thread/mutex.h>
+#include <rex/kernel/title_runtime.h>
+#include <span>
+#include <rex/logging/log_category.h>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -86,7 +86,7 @@ uint64_t KeySmall(const uint8_t* p) {
 }
 
 bool LoadFonts() {
-  const auto path = rex::filesystem::GetExecutableFolder() / "kbm_ui.bin";
+  const auto path = sr::AppRoot() / "kbm_ui.bin";
   FILE* f = std::fopen(path.string().c_str(), "rb");
   if (!f) {
     REXLOG_INFO("Glyphs: {} not found; button prompts stay as controller buttons", path.string());
@@ -171,7 +171,7 @@ std::vector<FoundFont> g_found_fonts;
 // Host pointer for a guest physical-view address (the 0xE0000000 view sits
 // 4 KB further on in the host mapping, as REX_RAW_ADDR does).
 uint8_t* HostPointer(uint8_t* base, uint32_t address) {
-  return base + address + (address >= 0xE0000000u ? 0x1000u : 0u);
+  return base + address + SrHostOffset(address);
 }
 
 // Physical memory is visible through three guest views (0xA0000000 4 KB
@@ -281,19 +281,13 @@ void Worker() {
         continue;
       }
       if (have != want && want < int(t.data.size())) {
-        for (size_t b = 0; b < t.offsets.size(); ++b)
-          std::memcpy(p + t.offsets[b], t.data[want].data() + b * 16, 16);
-        // Tell the GPU side the texture memory changed so it is re-read.
-        // The watch may be registered through any of the physical views, so
-        // report the change through all three (the 0xE0000000 view is
-        // offset by 4 KB).
-        if (auto* memory = rex::system::kernel_memory()) {
-          const uint32_t a = g_found_fonts[i].address;
-          const uint32_t phys = a >= 0xE0000000u ? (a - 0xE0000000u + 0x1000u) : (a & 0x1FFFFFFFu);
-          const uint32_t views[3] = {0xA0000000u + phys, 0xC0000000u + phys, 0xE0000000u + phys - 0x1000u};
-          for (uint32_t v : views)
-            memory->TriggerPhysicalMemoryCallbacks(rex::thread::global_critical_region::AcquireDirect(), v,
-                                                   t.size, true, false);
+        // Written through the SDK's guest memory, which tells the GPU side
+        // the texture memory changed (write watches) so it is re-read.
+        auto* memory = REX_GUEST_MEMORY();
+        for (size_t b = 0; b < t.offsets.size(); ++b) {
+          const auto* block = reinterpret_cast<const std::byte*>(t.data[want].data() + b * 16);
+          if (!memory || !memory->CopyTo(g_found_fonts[i].address + t.offsets[b], std::span(block, 16)))
+            std::memcpy(p + t.offsets[b], block, 16);
         }
         REXLOG_INFO("Glyphs: {} at {:08X} switched to {} (was {})", t.name, g_found_fonts[i].address,
                     want == 0 ? "controller" : want == 1 ? "keyboard (menus)" : want == 2 ? "keyboard (on foot)" : want == 3 ? "keyboard (vehicle)" : "keyboard (creator)",

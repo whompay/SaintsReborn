@@ -8,17 +8,14 @@
 #include <utility>
 #include <vector>
 
-namespace rex::filesystem {
-class VirtualFileSystem;
-}
-
 namespace wml {
 
-// Reads mods/modlist.ini, runs patch scripts and registers the file
-// replacements of enabled mods. Call after the runtime has mounted the game
-// folder, before the XEX loads.
-void Initialize(const std::filesystem::path& exe_dir, const std::filesystem::path& game_dir,
-                rex::filesystem::VirtualFileSystem* vfs, const std::string& game_mount_path);
+// Reads mods/modlist.ini and runs patch scripts. Returns the host folders
+// whose files replace game files, first folder on top (they go over game: as
+// VFS overlays: rex::kernel::TitleRuntime::SetVFSOverlays). Call before the
+// game is loaded.
+std::vector<std::filesystem::path> Initialize(const std::filesystem::path& exe_dir,
+                                              const std::filesystem::path& game_dir);
 
 // Loads code (DLL) and script (Lua) mods and runs their initialisation.
 // Call after the XEX has been loaded, before the game starts running.

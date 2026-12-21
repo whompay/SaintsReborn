@@ -152,7 +152,7 @@ input. This repository adds the Saints Row-specific parts:
 
 | Path | Contents |
 |---|---|
-| `config/saintsrow_manifest.toml` | Recompiler configuration: ABI helpers, functions static analysis misses, mid-function hooks |
+| `project/saintsrow_manifest.toml` | Recompiler configuration: functions static analysis misses, mid-function hooks |
 | `project/src/stubs.cpp` | Game-specific replacements for recompiled functions and kernel calls |
 | `project/src/main.cpp` | Program entry: memory setup, window, runtime |
 | `project/src/render_fixes.cpp` | Rendering setup changes for PC (single-pass rendering) |

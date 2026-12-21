@@ -1,6 +1,6 @@
 #include "native_renderer_bridge.h"
 
-#include <rex/logging.h>
+#include <rex/logging/log_category.h>
 
 #include <Windows.h>
 

@@ -6,6 +6,7 @@
 // (lobbies and matches over Epic) and WhompaysCoop.dll WhompaysCoopChatSend /
 // WhompaysCoopChatPoll (co-op). Drawn by fps_overlay.cpp (DrawChat).
 #include "chat.h"
+#include "sr_online.h"
 
 #include "coop_menu.h"
 #include "wml/mod_loader.h"
@@ -16,8 +17,7 @@
 #include <functional>
 #include <mutex>
 
-#include <rex/cvar.h>
-#include <rex/logging.h>
+#include <rex/logging/log_category.h>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -61,6 +61,8 @@ size_t Utf8Chars(const std::string& s) {
 }
 
 #ifdef _WIN32
+// A C function exported by a module of the process (nullptr: the exe, which
+// holds the online layer's Sr* functions).
 template <class F>
 F Export(const wchar_t* module, const char* name) {
   HMODULE m = GetModuleHandleW(module);
@@ -71,7 +73,7 @@ F Export(const wchar_t* module, const char* name) {
 int LobbyPlayers() {
 #ifdef _WIN32
   using Fn = int (*)();
-  static const Fn fn = Export<Fn>(L"rexruntime.dll", "SrChatAvailable");
+  static const Fn fn = Export<Fn>(nullptr, "SrChatAvailable");
   return fn ? fn() : 0;
 #else
   return 0;
@@ -80,7 +82,7 @@ int LobbyPlayers() {
 bool InSession() {
 #ifdef _WIN32
   using Fn = int (*)();
-  static const Fn fn = Export<Fn>(L"rexruntime.dll", "SrChatInSession");
+  static const Fn fn = Export<Fn>(nullptr, "SrChatInSession");
   return fn && fn() != 0;
 #else
   return false;
@@ -107,7 +109,7 @@ bool CoopConnected() {
 }
 
 std::string MyName() {
-  std::string n = rex::cvar::GetFlagByName("xam_player_name");
+  std::string n = sr::PlayerName();
   if (n.empty()) {
     const char* env = std::getenv("USERNAME");
     n = env && *env ? env : "Player";
@@ -176,7 +178,7 @@ std::string KeyText(int vk) {
 void Send(const std::string& text) {
 #ifdef _WIN32
   using SendFn = int (*)(const char*);
-  static const SendFn lobby = Export<SendFn>(L"rexruntime.dll", "SrChatSend");
+  static const SendFn lobby = Export<SendFn>(nullptr, "SrChatSend");
   const SendFn coop = Export<SendFn>(L"WhompaysCoop.dll", "WhompaysCoopChatSend");
   int reached = 0;
   if (lobby) reached += lobby(text.c_str());
@@ -192,7 +194,7 @@ void Send(const std::string& text) {
 void PollIncoming() {
 #ifdef _WIN32
   using PollFn = int (*)(char*, int);
-  static const PollFn lobby = Export<PollFn>(L"rexruntime.dll", "SrChatPoll");
+  static const PollFn lobby = Export<PollFn>(nullptr, "SrChatPoll");
   const PollFn coop = Export<PollFn>(L"WhompaysCoop.dll", "WhompaysCoopChatPoll");
   char buf[512];
   for (PollFn fn : {lobby, coop}) {

@@ -1,24 +1,16 @@
 # Saints Row (Xbox 360, 2006) - ReXGlue codegen manifest.
 # Paths are relative to this file. setup.ps1 extracts the ISO to dist/game.
+# The build runs codegen (rexglue_project in CMakeLists.txt) when this file or
+# the game executable changes.
 
 [project]
-sdk_version = "0.10.0"
+sdk_version = "0.15.0"
 name = "saintsrow"
 
 [entrypoint]
 file_path = "../dist/game/default.xex"
-out_directory_path = "../build/generated"
+out_directory_path = "generated/default"
 includes = []
-
-# ABI register save/restore helpers
-savegprlr_14_address = 0x82702850
-restgprlr_14_address = 0x827028A0
-savefpr_14_address = 0x82702F10
-restfpr_14_address = 0x82702F5C
-savevmx_14_address = 0x8275B150
-restvmx_14_address = 0x8275B3E8
-savevmx_64_address = 0x8275B1E4
-restvmx_64_address = 0x8275B47C
 
 [entrypoint.functions]
 # Unresolved branch targets
@@ -60,7 +52,7 @@ restvmx_64_address = 0x8275B47C
 0x82608C90 = { name = "sub_82608C90", size = 8 }
 0x82608CD8 = { name = "sub_82608CD8", size = 16 }
 
-# Mid-function hooks, implemented in project/src/stubs.cpp.
+# Mid-function hooks, implemented in project/src/midasm_hooks.cpp.
 [[entrypoint.midasm_hook]]
 address = 0x821061BC
 name = "SrSkipNullVoiceDispatch"

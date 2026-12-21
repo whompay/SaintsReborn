@@ -143,16 +143,16 @@ void CapLog(CapCensus& c, uint64_t now_ms) {
     const uint64_t k = x.key;
     std::string why, callers, pairs;
     for (uint32_t w = 0; w < kCwCount; ++w) {
-      if (x.why[w]) why += fmt::format(" {} {:.1f}", kCapWhyName[w], x.why[w] / frames);
+      if (x.why[w]) why += std::format(" {} {:.1f}", kCapWhyName[w], x.why[w] / frames);
     }
     // callers: key = caller << 32 | path << 24 | (pass_id & 0xFFFFFF)
     for (uint32_t j = 0; j < CapTop::kN; ++j) {
       if (x.callers.cnt[j])
-        callers += fmt::format(" {:08X}/p{}/m{:X}:{:.1f}", uint32_t(x.callers.key[j] >> 32),
+        callers += std::format(" {:08X}/p{}/m{:X}:{:.1f}", uint32_t(x.callers.key[j] >> 32),
                                uint32_t(x.callers.key[j] >> 24) & 0xFFu, uint32_t(x.callers.key[j]) & 0xFFFFFFu,
                                x.callers.cnt[j] / frames);
       if (x.pairs.cnt[j])
-        pairs += fmt::format(" {:08X}/{:08X}:{:.1f}", uint32_t(x.pairs.key[j] >> 32), uint32_t(x.pairs.key[j]),
+        pairs += std::format(" {:08X}/{:08X}:{:.1f}", uint32_t(x.pairs.key[j] >> 32), uint32_t(x.pairs.key[j]),
                              x.pairs.cnt[j] / frames);
     }
     REXLOG_INFO("NATIVE CAPTURE CENSUS pass pitch {} msaa {} cbase {:X} dbase {:X} {}{}: {:.1f} draws/frame, self-sufficient {:.2f} %, "
@@ -652,7 +652,7 @@ void CapRunLog(double frames) {
   CapRunStats& s = g_run_stats;
   std::string brk;
   for (uint32_t i = 0; i < kCbCount; ++i) {
-    if (s.brk[i]) brk += fmt::format(" {} {:.1f}", kCapBreakName[i], s.brk[i] / frames);
+    if (s.brk[i]) brk += std::format(" {} {:.1f}", kCapBreakName[i], s.brk[i] / frames);
   }
   REXLOG_INFO("NATIVE CAPTURE OWNED RUNS (29B, per frame): runs {:.1f}, owned draws {:.1f}, region words {:.0f} -> marker+restore {:.0f}, "
               "no-fit {:.2f}, SDK refused {:.2f} | runs ended by:{}",
@@ -661,7 +661,7 @@ void CapRunLog(double frames) {
   std::string why;
   for (uint32_t i = 0; i < 8; ++i) {
     const uint64_t v = g_own_why[i].exchange(0, std::memory_order_relaxed);
-    if (v) why += fmt::format(" {} {:.1f}", kOwnWhyName[i], double(v) / frames);
+    if (v) why += std::format(" {} {:.1f}", kOwnWhyName[i], double(v) / frames);
   }
   REXLOG_INFO("NATIVE CAPTURE OWNABLE (MAIN31, per frame, first failing reason; tiled allowed {}):{}",
               g_capture_own_tiled.load(std::memory_order_relaxed) ? 1 : 0, why.empty() ? " -" : why);

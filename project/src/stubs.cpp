@@ -1,9 +1,8 @@
-// Saints Row - game-specific overrides of recompiled guest functions and
-// kernel exports.
+// Saints Row - game-specific overrides of recompiled guest functions.
 //
 // PPC_FUNC(sub_X) replaces the recompiled function sub_X; the original body
-// remains callable as __imp__sub_X. PPC_FUNC_IMPL(__imp__Name) replaces the
-// SDK's implementation of a kernel import.
+// remains callable as __imp__sub_X. Kernel exports the port replaces are in
+// exports.cpp.
 
 #include "native_renderer_bridge.h"
 #include "saintsrow_config.h"
@@ -13,13 +12,9 @@
 #include "wml/mod_loader.h"
 #include "world_studio_bridge.h"
 #include "photo_mode.h"
+#include "sr_runtime.h"
 
-#include <rex/graphics/graphics_system.h>
-#include <rex/ppc/function.h>
-#include <rex/runtime.h>
-#include <rex/system/kernel_state.h>
-#include <rex/system/xevent.h>
-#include <rex/system/xsemaphore.h>
+#include <rex/logging/log_category.h>
 
 #include <intrin.h>
 #include <atomic>
@@ -40,13 +35,13 @@
 
 namespace {
 
-// Host pointer for a guest virtual address. The 0xE0000000 heap sits 4 KB
-// further into host memory, matching what the recompiled code does.
+// Host pointer for a guest virtual address, as the recompiled code computes it
+// (see SrHostOffset).
 inline uint8_t* GuestPtr(uint8_t* base, uint32_t addr) {
-    return base + addr + (addr >= 0xE0000000u ? 0x1000u : 0u);
+    return base + addr + SrHostOffset(addr);
 }
 
-// Big-endian 32-bit guest read that honours the 0xE0000000 host offset.
+// Big-endian 32-bit guest read.
 inline uint32_t GRd32(uint8_t* base, uint32_t addr) {
     return __builtin_bswap32(*reinterpret_cast<volatile uint32_t*>(GuestPtr(base, addr)));
 }
@@ -59,31 +54,15 @@ inline bool IsGuestImageAddress(uint32_t addr) {
 }  // namespace
 
 // ============================================================================
-// XAM user / content stubs
-// ============================================================================
-
-// Report user 0 as signed in locally so the game proceeds past its sign-in check.
-extern "C" uint32_t XamUserGetSigninState_entry(uint32_t user_index) {
-    if (user_index == 0) return 1;  // eSignedInLocally
-    return 0;                       // eNotSignedIn
-}
-
-// Return a zeroed sign-in info block; the game falls back to defaults.
-extern "C" void XamUserGetSigninInfo_entry(uint32_t user_index, uint32_t flags, void* info_ptr) {
-    if (info_ptr) {
-        memset(info_ptr, 0, 0x100);
-    }
-}
-
-// Report every content license bit as granted.
-extern "C" uint32_t XamContentGetLicenseMask_entry(uint32_t* mask_ptr, void* overlapped) {
-    if (mask_ptr) *mask_ptr = 0xFFFFFFFF;
-    return 0;  // X_ERROR_SUCCESS
-}
-
-// ============================================================================
 // Main loop / frame flags
 // ============================================================================
+
+#if SR_GPU_DIRECT_SUBMIT
+// Direct submission (SR_GPU_DIRECT_SUBMIT, see CMakeLists.txt): the port hands
+// each command buffer to the GPU itself instead of letting the SDK execute
+// the ring buffer. It needs the command stream calls of the port's GPU
+// patches to the SDK. Without them the SDK runs the game's ring buffer as the
+// console does, and none of the hooks marked SR_GPU_DIRECT_SUBMIT are built.
 
 // Device state that must be set for a frame to reach VdSwap: clear the
 // swap-skip flag, mark the frame dirty, keep the frame counter non-zero and
@@ -96,14 +75,17 @@ static void ForceFrameFlags(uint8_t* base, uint32_t dev) {
     }
     PPC_STORE_U8(dev + 10809, PPC_LOAD_U8(dev + 10809) | 0x2);
 }
+#endif  // SR_GPU_DIRECT_SUBMIT
 
 // Present: force the frame flags on the device (r3) before the real call.
 extern "C" void __imp__sub_825E54A8(PPCContext& ctx, uint8_t* base);
 PPC_FUNC(sub_825E54A8) {
+#if SR_GPU_DIRECT_SUBMIT
     const uint32_t dev = ctx.r3.u32;
     if (dev) {
         ForceFrameFlags(base, dev);
     }
+#endif
     // The game is held to 60 frames per second at most (it normally caps
     // itself at 30; mods can raise that).
     // In the background, with a second copy on the same PC, run at 30 at
@@ -239,9 +221,11 @@ PPC_FUNC(sub_825E54A8) {
     sr::world_studio::OnPresent(ctx, base);
     sr::photo::OnPresent(base);
     __imp__sub_825E54A8(ctx, base);
+#if SR_GPU_DIRECT_SUBMIT
     // Command buffers run on the GPU thread while the game carries on; keep
     // at most one frame of them queued.
     REX_KERNEL_STATE()->emulator()->graphics_system()->SubmitCommandStream(nullptr, 1);
+#endif
     sr::PerfFrameEnd();
 }
 
@@ -456,7 +440,9 @@ PPC_FUNC(sub_8262FFE0) {
     __imp__sub_8262FFE0(ctx, base);
     sr::world_studio::AfterFrameTimer(base);
     HavokStepFix(base);
+#if SR_GPU_DIRECT_SUBMIT
     ForceFrameFlags(base, 0x40001E00);
+#endif
 }
 
 // Main game loop: same function-pointer gate as above, checked on entry.
@@ -475,6 +461,7 @@ PPC_FUNC(sub_82185498) {
     __imp__sub_82185498(ctx, base);
 }
 
+#if SR_GPU_DIRECT_SUBMIT
 // IDirect3DQuery::GetData. For occlusion queries (type 9) the original
 // returns "1 sample visible" without reading the results whenever the device's
 // "direct" bit is set, which ForceFrameFlags always does, so occluded lights
@@ -526,6 +513,7 @@ PPC_FUNC(sub_825D4748) {
     PPC_STORE_U32(out, sum);
     ctx.r3.u64 = 0;  // S_OK
 }
+#endif  // SR_GPU_DIRECT_SUBMIT
 
 // System-link network tick (was stubbed out as "physics update" during bring-up).
 // It reads received packets, runs the host/client logic and the host's load step that
@@ -552,6 +540,7 @@ PPC_FUNC(sub_82604C10) {
     ctx.r3.u64 = 0;
 }
 
+#if SR_GPU_DIRECT_SUBMIT
 // ============================================================================
 // GPU command submission
 // ============================================================================
@@ -792,7 +781,7 @@ PPC_FUNC(sub_825DF2C0) {
     if (stuck >= 20000) {
         static uint32_t terminator = 0;
         if (!terminator) {
-            terminator = REX_KERNEL_STATE()->memory()->SystemHeapAlloc(16);
+            terminator = sr::SystemHeapAlloc(16);
             if (terminator) {
                 *(volatile uint32_t*)(base + terminator) = __builtin_bswap32(0xC0000000u);
                 *(volatile uint32_t*)(base + terminator + 4) = __builtin_bswap32(0xC0000000u);
@@ -857,154 +846,7 @@ PPC_FUNC(sub_825DF608) {
     }
     __imp__sub_825DF608(ctx, base);
 }
-
-// ============================================================================
-// Kernel object overrides
-// ============================================================================
-
-namespace rex { namespace kernel { namespace xboxkrnl {
-    extern void KeInitializeSemaphore_entry(ppc_ptr_t<rex::system::X_KSEMAPHORE>, uint32_t, uint32_t);
-    extern void KeInitializeEvent_entry(ppc_ptr_t<rex::system::X_KEVENT>, uint32_t, uint32_t);
-    extern uint32_t ExCreateThread_entry(mapped_u32, uint32_t, mapped_u32, uint32_t, mapped_void,
-                                         mapped_void, uint32_t);
-}}}
-
-// The game re-initializes its IO semaphores and events in place, overwriting
-// the dispatch header's wait-list words that the SDK uses to associate the
-// guest object with its native object. The SDK would then create a new native
-// object while existing threads still wait on the old one. Remember the
-// wait-list words from the first initialization and restore them on re-init
-// so the original native object keeps being used.
-namespace {
-struct TrackedObject {
-    uint32_t addr;
-    uint32_t wait_list_flink;
-    uint32_t wait_list_blink;
-};
-constexpr int kMaxTrackedObjects = 32;
-TrackedObject g_tracked_sems[kMaxTrackedObjects] = {};
-int g_tracked_sem_count = 0;
-TrackedObject g_tracked_events[kMaxTrackedObjects] = {};
-int g_tracked_event_count = 0;
-}  // namespace
-
-// KeInitializeSemaphore: on re-init keep the native object and set the count
-// (a requested count of 0 becomes 2, one per IO thread, so waiting IO threads
-// wake up and look for new work).
-PPC_FUNC_IMPL(__imp__KeInitializeSemaphore) {
-    const uint32_t sem_addr = ctx.r3.u32;
-    const uint32_t count = ctx.r4.u32;
-
-    for (int i = 0; i < g_tracked_sem_count; i++) {
-        if (g_tracked_sems[i].addr == sem_addr) {
-            PPC_STORE_U32(sem_addr + 8, g_tracked_sems[i].wait_list_flink);
-            PPC_STORE_U32(sem_addr + 12, g_tracked_sems[i].wait_list_blink);
-            PPC_STORE_U32(sem_addr + 4, (count == 0) ? 2 : count);  // signal_state
-            return;
-        }
-    }
-
-    HostToGuestFunction<rex::kernel::xboxkrnl::KeInitializeSemaphore_entry>(ctx, base);
-    if (g_tracked_sem_count < kMaxTrackedObjects) {
-        g_tracked_sems[g_tracked_sem_count++] = {sem_addr, PPC_LOAD_U32(sem_addr + 8),
-                                                 PPC_LOAD_U32(sem_addr + 12)};
-    }
-}
-
-// KeInitializeEvent: on re-init let the SDK reinitialize, then restore the
-// original association and the requested signal state.
-PPC_FUNC_IMPL(__imp__KeInitializeEvent) {
-    const uint32_t evt_addr = ctx.r3.u32;
-    const uint32_t initial_state = ctx.r5.u32;
-
-    for (int i = 0; i < g_tracked_event_count; i++) {
-        if (g_tracked_events[i].addr == evt_addr) {
-            HostToGuestFunction<rex::kernel::xboxkrnl::KeInitializeEvent_entry>(ctx, base);
-            PPC_STORE_U32(evt_addr + 8, g_tracked_events[i].wait_list_flink);
-            PPC_STORE_U32(evt_addr + 12, g_tracked_events[i].wait_list_blink);
-            PPC_STORE_U32(evt_addr + 4, initial_state);  // signal_state
-            return;
-        }
-    }
-
-    HostToGuestFunction<rex::kernel::xboxkrnl::KeInitializeEvent_entry>(ctx, base);
-    if (g_tracked_event_count < kMaxTrackedObjects) {
-        g_tracked_events[g_tracked_event_count++] = {evt_addr, PPC_LOAD_U32(evt_addr + 8),
-                                                     PPC_LOAD_U32(evt_addr + 12)};
-    }
-}
-
-// Set while sub_8260CC50 runs in thread-reuse mode (see below).
-static std::atomic<bool> g_skip_thread_creation{false};
-static uint32_t g_io_thread_handles[8] = {};
-static int g_io_thread_handle_count = 0;
-
-// ExCreateThread: remember the first 8 thread handles created. While
-// g_skip_thread_creation is set, hand out one of those (round-robin) instead
-// of creating a thread; the caller only references, re-prioritizes and resumes
-// it, which is harmless on a running thread.
-PPC_FUNC_IMPL(__imp__ExCreateThread) {
-    const uint32_t handle_out_addr = ctx.r3.u32;
-
-    if (g_skip_thread_creation.load()) {
-        if (g_io_thread_handle_count > 0 && handle_out_addr) {
-            static int reuse_idx = 0;
-            const uint32_t handle = g_io_thread_handles[reuse_idx % g_io_thread_handle_count];
-            reuse_idx++;
-            PPC_STORE_U32(handle_out_addr, handle);
-            ctx.r3.u64 = 0;  // success
-        } else {
-            ctx.r3.s64 = -1;
-        }
-        return;
-    }
-
-    HostToGuestFunction<rex::kernel::xboxkrnl::ExCreateThread_entry>(ctx, base);
-    if (ctx.r3.u32 == 0 && handle_out_addr && g_io_thread_handle_count < 8) {
-        const uint32_t new_handle = PPC_LOAD_U32(handle_out_addr);
-        if (new_handle) {
-            g_io_thread_handles[g_io_thread_handle_count++] = new_handle;
-        }
-    }
-}
-
-// XAudio engine creation. It is called repeatedly and creates worker threads
-// each time; after 200 re-creations, reuse existing thread handles instead of
-// creating more threads, which otherwise ends in STATUS_NO_MEMORY.
-extern "C" void __imp__sub_8260CC50(PPCContext& ctx, uint8_t* base);
-PPC_FUNC(sub_8260CC50) {
-    static bool first_call_done = false;
-    if (!first_call_done) {
-        first_call_done = true;
-        __imp__sub_8260CC50(ctx, base);
-        return;
-    }
-    static int real_count = 0;
-    const bool reuse = (real_count >= 200);
-    if (reuse) {
-        g_skip_thread_creation.store(true);
-    } else {
-        real_count++;
-    }
-    __imp__sub_8260CC50(ctx, base);
-    if (reuse) {
-        g_skip_thread_creation.store(false);
-    }
-}
-
-// Route the NtAllocateVirtualMemory import thunk directly to the kernel export.
-extern "C" void __imp__NtAllocateVirtualMemory(PPCContext& ctx, uint8_t* base);
-PPC_FUNC(sub_827893D4) {
-    __imp__NtAllocateVirtualMemory(ctx, base);
-}
-
-// XamLoaderTerminateTitle: never let the game terminate the title itself; the
-// calling thread is parked instead.
-PPC_FUNC(sub_82789084) {
-    while (true) {
-        std::this_thread::sleep_for(std::chrono::seconds(1));
-    }
-}
+#endif  // SR_GPU_DIRECT_SUBMIT
 
 // ============================================================================
 // Streaming / loading
@@ -1139,23 +981,6 @@ PPC_FUNC(sub_82656CA8) {
     }
     __imp__sub_82656CA8(ctx, base);
 }
-
-// ----------------------------------------------------------------------------
-// Mid-function hooks (wired up by [[midasm_hook]] entries in the manifest)
-// ----------------------------------------------------------------------------
-
-// sub_82105FE8 @ 0x821061BC: per-voice virtual call. Slots whose voice failed
-// to be created are null; skip the dispatch (jumps to 0x821061D8) for those.
-bool SrSkipNullVoiceDispatch(PPCRegister& r28) {
-    return r28.u32 == 0;
-}
-
-// sub_8265F4F0 @ 0x8265F50C / 0x8265F554 / 0x8265F660: byte loads that bound
-// the following loops, whose 8-bit counters could otherwise never reach a
-// value above 255 left behind by a recovered fault. Keep them 8-bit.
-void SrClampByteR10(PPCRegister& r10) { r10.u64 &= 0xFFu; }
-void SrClampByteR7(PPCRegister& r7) { r7.u64 &= 0xFFu; }
-void SrClampByteR8(PPCRegister& r8) { r8.u64 &= 0xFFu; }
 
 // Guest CRT memset(dst = r3, byte = r4, len = r5) and memcpy(dst = r3, src = r4,
 // len = r5). Both are hot; run them natively. r3 stays dst, as in the originals.

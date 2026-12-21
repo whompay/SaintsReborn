@@ -1,5 +1,7 @@
 /build/
 /dist/
+# Recompiled code, written by the build (project/saintsrow_manifest.toml)
+/project/generated/
 *.iso
 installer/out/
 installer/target/

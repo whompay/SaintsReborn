@@ -16,21 +16,23 @@
 #include <unordered_map>
 #include <vector>
 
-#include <rex/filesystem/devices/host_path_device.h>
-#include <rex/filesystem/vfs.h>
-#include <rex/cvar.h>
-#include <rex/logging.h>
+#include <rex/logging/log_category.h>
 #include <rex/ppc/context.h>
-#include <rex/ppc/func.h>
+#include <rex/ppc/recompiled_code.h>
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #endif
 
 #include <MinHook.h>
 
+#include "sr_settings.h"
 #include "wml.h"
 #include "wml_internal.h"
 
@@ -60,8 +62,8 @@ bool g_minhook_ready = false;
 std::unordered_map<uint32_t, void*> g_hook_heads;
 
 void BuildFunctionMap() {
-  for (const PPCFuncMapping* m = PPCFuncMappings; m->host; ++m) {
-    g_function_map.emplace(static_cast<uint32_t>(m->guest), m->host);
+  for (const PPCFuncMapping* m = kPPCFuncMappings; m->host; ++m) {
+    g_function_map.emplace(static_cast<uint32_t>(m->address), m->host);
   }
 }
 
@@ -214,7 +216,7 @@ bool g_beams_shown = false;
 typedef void (*RexWorldBeamsFunction)(const float* data, int count);
 RexWorldBeamsFunction WorldBeamsFunction() {
   static RexWorldBeamsFunction fn = [] {
-    HMODULE gpu = GetModuleHandleW(L"rexgpu-xenos.dll");
+    HMODULE gpu = GetModuleHandleW(L"rexgpu-xenos-d3d12.dll");
     auto f = gpu ? reinterpret_cast<RexWorldBeamsFunction>(GetProcAddress(gpu, "RexWorldBeamsCamera")) : nullptr;
     Log("WML", f ? "Beams: drawn in the 3D scene" : "Beams: drawn as an overlay");
     return f;
@@ -272,11 +274,11 @@ void ApiSetLook(const float* data, int count) {
   }
   static RexLookSettingsFunction fn = nullptr;
   if (!fn) {
-    HMODULE gpu = GetModuleHandleW(L"rexgpu-xenos.dll");
+    HMODULE gpu = GetModuleHandleW(L"rexgpu-xenos-d3d12.dll");
     fn = gpu ? reinterpret_cast<RexLookSettingsFunction>(GetProcAddress(gpu, "RexLookSettings")) : nullptr;
     if (!fn) {
       static bool logged = false;
-      if (!logged) Log("WML", "Look: the GPU backend has no RexLookSettings (update rexgpu-xenos.dll)");
+      if (!logged) Log("WML", "Look: the GPU backend has no RexLookSettings (update rexgpu-xenos-d3d12.dll)");
       logged = true;
     }
   }
@@ -286,13 +288,13 @@ void ApiSetLook(const float* data, int count) {
   static std::string aniso_before;
   const float aniso = on && count >= 14 ? data[13] : 0.0f;
   if (aniso >= 1.0f) {
-    if (!aniso_set) aniso_before = rex::cvar::GetFlagByName("anisotropic_override");
+    if (!aniso_set) aniso_before = sr::GetSetting("gpu.anisotropic_override");
     aniso_set = true;
     // override values: 1 = 1x, 2 = 2x, 3 = 4x, 4 = 8x, 5 = 16x
     const int level = aniso >= 16 ? 5 : aniso >= 8 ? 4 : aniso >= 4 ? 3 : aniso >= 2 ? 2 : 1;
-    rex::cvar::SetFlagByName("anisotropic_override", std::to_string(level));
+    sr::SetSetting("gpu.anisotropic_override", std::to_string(level));
   } else if (aniso_set) {
-    rex::cvar::SetFlagByName("anisotropic_override", aniso_before);
+    sr::SetSetting("gpu.anisotropic_override", aniso_before);
     aniso_set = false;
   }
 }
@@ -648,8 +650,7 @@ void SetF(PPCContext& ctx, int i, double v) {
 // Public entry points
 // ---------------------------------------------------------------------------
 
-void Initialize(const fs::path& exe_dir, const fs::path& game_dir,
-                rex::filesystem::VirtualFileSystem* vfs, const std::string& game_mount_path) {
+std::vector<fs::path> Initialize(const fs::path& exe_dir, const fs::path& game_dir) {
   g_mods_dir = exe_dir / "mods";
   std::error_code ec;
   fs::create_directories(g_mods_dir, ec);
@@ -680,14 +681,15 @@ void Initialize(const fs::path& exe_dir, const fs::path& game_dir,
     Log("WML", "No mods enabled (use WhompaysModLoader.exe to turn mods on)");
   }
 
+  // Folders laid over the game files; the first one wins a conflict.
+  std::vector<fs::path> overlays;
   auto mount = [&](const fs::path& folder, const std::string& owner, const std::string& what) {
-    if (!vfs) return;
-    auto device =
-        std::make_unique<rex::filesystem::HostPathDevice>(game_mount_path, folder, true);
-    if (!device->Initialize() || !vfs->RegisterOverlayDevice(std::move(device))) {
+    std::error_code exists_error;
+    if (!fs::is_directory(folder, exists_error)) {
       Log(owner, "Could not mount " + what);
       return;
     }
+    overlays.push_back(folder);
     Log(owner, "Replacing game files from " + PathToUtf8(folder));
   };
 
@@ -704,6 +706,7 @@ void Initialize(const fs::path& exe_dir, const fs::path& game_dir,
   for (const auto& mod : g_mods)
     if (std::find(core_ids.begin(), core_ids.end(), mod.id) == core_ids.end()) player_mods.push_back(mod);
   StartFairCheck(player_mods, game_dir, g_mods_dir / ".cache");
+  return overlays;
 }
 
 void Start(uint8_t* guest_base) {

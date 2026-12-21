@@ -17,7 +17,7 @@ fine.
 ## Making changes
 
 - Game-specific behaviour goes in `project/src/stubs.cpp` (function overrides)
-  or `config/saintsrow_manifest.toml` (recompiler configuration).
+  or `project/saintsrow_manifest.toml` (recompiler configuration).
 - Changes to the SDK go in `patches/rexglue-sdk.patch`. To update it, edit the
   SDK checkout in `build/rexglue-sdk` and run
   `git -C build/rexglue-sdk diff > patches/rexglue-sdk.patch`, then rebuild with

@@ -127,9 +127,14 @@ inline std::string Ini(const std::string& file, const char* key) {
 // session (SrEosLend: the game leaves its lobby and releases its platform)
 // and gives it back at the end (SrEosReturn).
 inline bool lent = false;
+// The game's online layer: in the exe (SDK v0.15 builds), in rexruntime.dll
+// before.
 inline FARPROC RuntimeFunction(const char* name) {
-  HMODULE m = GetModuleHandleA("rexruntime.dll");
-  return m ? GetProcAddress(m, name) : nullptr;
+  for (const char* module : {static_cast<const char*>(nullptr), "rexruntime.dll"}) {
+    HMODULE m = GetModuleHandleA(module);
+    if (FARPROC f = m ? GetProcAddress(m, name) : nullptr) return f;
+  }
+  return nullptr;
 }
 inline bool Borrow() {
   if (lent) return true;

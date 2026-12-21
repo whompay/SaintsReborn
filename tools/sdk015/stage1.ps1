@@ -27,7 +27,7 @@ Copy-Item -Force (Join-Path $PSScriptRoot "bare\src\*") (Join-Path $Proj "src")
 # Manifest: the project's own, with the v0.15 output layout and this game path.
 # The [entrypoint.functions] and [[entrypoint.midasm_hook]] tables are kept as
 # they are; v0.15 warns about keys it no longer knows (the *_14_address ones).
-$manifest = Get-Content -Raw (Join-Path $Root "config\saintsrow_manifest.toml")
+$manifest = Get-Content -Raw (Join-Path $Root "project\saintsrow_manifest.toml")
 $xexToml = $Xex.Replace("\", "/")
 $manifest = $manifest -replace '(?m)^sdk_version = .*$', 'sdk_version = "0.15.0"'
 $manifest = $manifest -replace '(?m)^file_path = .*$', "file_path = `"$xexToml`""

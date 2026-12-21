@@ -1,13 +1,19 @@
-# SDK v0.15 port, stage 1: boot the bare title for a fixed time, keep its log and
+# SDK v0.15 port: boot a title build for a fixed time, keep its log and
 # pictures of its window. The game is read from -Game, read-only (v0.15 mounts a
 # game folder read-only unless title.game_writable is set, and it is forced off
-# here). Config, logs, saves and caches all go to -Out.
+# here). Config, logs, saves and caches all go to -Out, which is also app.root.
 #   run_bare.ps1 -Game <game folder> -Out <test folder> [-Seconds 90] [-Shots 20,45,80]
 #                [-Keys 25:Down,27:Space] [-Extra --hid.mnk_mode=true,--log.level=info]
-#                [-Exe <saintsrow.exe>] (default: the stage 1 bare title)
+#                [-Exe <saintsrow.exe>] [-Prepare <installed dist folder>]
+# -Exe: the exe to run (default: the bare title from stage1.ps1; the project
+# build is build\sdk015-project\game\saintsrow.exe from build_project.ps1).
+# -Prepare: copy into -Out what a test of the project build needs from an
+# installed game's dist folder (copies, never links; the dist folder is only
+# read): the core parts, player_name.txt, kbm_ui.bin, the newest save and the
+# profile settings.
 # -Keys: "<second>:<key>" presses sent to the game window (keys: Down, Up, Left,
-# Right, Space, Return, Escape, Back, a letter or digit, optionally "Shift+"
-# first). With
+# Right, Space, Return, Escape, Back, Tab, F1-F12, a letter or digit,
+# optionally "Shift+" first, optionally "~<ms>" after to hold it longer than 200 ms). With
 # hid.mnk_mode on, Space = A, Return = Start, the arrows move the left stick
 # Shift+arrows are the D-pad (menus move with the D-pad), L = X, P = Y.
 param(
@@ -17,7 +23,8 @@ param(
     [string]$Shots = "20,45,80",
     [string]$Keys = "",
     [string]$Extra = "",
-    [string]$Exe = ""
+    [string]$Exe = "",
+    [string]$Prepare = ""
 )
 # Lists come in as comma-separated strings so `powershell -File` can pass them.
 $shotList = @($Shots -split "," | Where-Object { $_ } | ForEach-Object { [int]$_ })
@@ -26,9 +33,34 @@ $extraList = @($Extra -split "," | Where-Object { $_ })
 $ErrorActionPreference = "Stop"
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 if (-not $Exe) { $Exe = Join-Path $Root "build\sdk015-bare\out\saintsrow.exe" }
-if (-not (Test-Path $Exe)) { throw "title not built: $Exe (stage1.ps1 / stage5.ps1)" }
+if (-not (Test-Path $Exe)) { throw "$Exe not built (stage1.ps1 / stage5.ps1 / build_project.ps1)" }
 New-Item -ItemType Directory -Force $Out | Out-Null
 $Out = (Resolve-Path $Out).Path
+
+if ($Prepare) {
+    $dist = (Resolve-Path $Prepare).Path
+    if (Test-Path (Join-Path $dist "core")) {
+        Copy-Item -Recurse -Force (Join-Path $dist "core") $Out
+    }
+    foreach ($f in "player_name.txt", "kbm_ui.bin") {
+        if (Test-Path (Join-Path $dist $f)) { Copy-Item -Force (Join-Path $dist $f) $Out }
+    }
+    # Saves: the v0.10 layout keeps them in the game folder; v0.15 in app.user_root.
+    $saves = Join-Path $dist "game\B13EBABEBABEBABE\545107D1\00000001"
+    $newest = Get-ChildItem -Directory $saves -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
+    if ($newest) {
+        $to = Join-Path $Out "user\B13EBABEBABEBABE\545107D1\00000001"
+        New-Item -ItemType Directory -Force $to | Out-Null
+        Copy-Item -Recurse -Force $newest.FullName $to
+    }
+    $profile = Get-ChildItem -Directory (Join-Path $dist "game\545107D1\profile") -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($profile) {
+        $to = Join-Path $Out "user\545107D1\profile\User"
+        New-Item -ItemType Directory -Force $to | Out-Null
+        Copy-Item -Force (Join-Path $profile.FullName "*") $to
+    }
+    Write-Output ("prepared {0}: core, player_name.txt, kbm_ui.bin, save {1}" -f $Out, $(if ($newest) { $newest.Name } else { "none" }))
+}
 
 $gameArgs = @(
     "--app.root=$Out",
@@ -45,7 +77,8 @@ $gameArgs = @(
 ) + $extraList
 "$Exe $($gameArgs -join ' ')" | Set-Content (Join-Path $Out "command.txt")
 
-$vk = @{ Down = 0x28; Up = 0x26; Left = 0x25; Right = 0x27; Space = 0x20; Return = 0x0D; Escape = 0x1B; Back = 0x08 }
+$vk = @{ Down = 0x28; Up = 0x26; Left = 0x25; Right = 0x27; Space = 0x20; Return = 0x0D; Escape = 0x1B; Back = 0x08; Tab = 0x09 }
+foreach ($n in 1..12) { $vk["F$n"] = 0x6F + $n }  # F1 = 0x70
 $events = @()
 foreach ($k in $shotList) { $events += [pscustomobject]@{ T = [double]$k; Kind = "shot"; Key = "" } }
 foreach ($k in $keyList) { $t, $n = $k -split ":"; $events += [pscustomobject]@{ T = [double]$t; Kind = "key"; Key = $n } }
@@ -96,10 +129,12 @@ foreach ($e in $events) {
         # "Shift+Down" holds Shift around the key (the default D-pad binding).
         $parts = $e.Key -split "\+"
         $shift = $parts.Count -gt 1 -and $parts[0] -eq "Shift"
-        $name = $parts[-1]
+        # "E~800" holds the key 800 ms (default 200).
+        $name, $holdText = $parts[-1] -split "~"
+        $hold = if ($holdText) { [int]$holdText } else { 200 }
         $code = if ($vk.ContainsKey($name)) { [byte]$vk[$name] } elseif ($name -match '^[A-Za-z0-9]$') { [byte][char]$name.ToUpper() } else { throw "unknown key $name" }
         if ($shift) { [Keys]::Press(0xA0, $false); Start-Sleep -Milliseconds 50 }   # left Shift
-        [Keys]::Press($code, $false); Start-Sleep -Milliseconds 200
+        [Keys]::Press($code, $false); Start-Sleep -Milliseconds $hold
         [Keys]::Press($code, $true)
         if ($shift) { Start-Sleep -Milliseconds 50; [Keys]::Press(0xA0, $true) }
         Write-Output ("{0}s key {1}" -f $e.T, $e.Key)

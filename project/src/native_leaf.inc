@@ -200,7 +200,7 @@ PPC_FUNC(sub_821287B0) {
     namespace nl = native_leaf;
     const int mode = nl::Mode();
     if (mode == 0 || *native_geom::G(base, 0x8370D726u) != 0) { __imp__sub_821287B0(ctx, base); return; }
-    ctx.fpscr.disableFlushMode();
+    ctx.fpscr.DisableFlushMode();
     const double d = nl::Dist(base, ctx.r3.u32, ctx.r4.u32);
     if (mode == 2 && nl::Verify()) {
         __imp__sub_821287B0(ctx, base);
@@ -216,7 +216,7 @@ PPC_FUNC(sub_8263A140) {
     using native_geom::u32;
     const int mode = nl::Mode();
     if (mode == 0) { __imp__sub_8263A140(ctx, base); return; }
-    ctx.fpscr.disableFlushMode();
+    ctx.fpscr.DisableFlushMode();
     const u32 out = ctx.r4.u32;
     u32 o[3];
     nl::Spline(base, ctx.r3.u32, ctx.f1.f64, o);
@@ -234,7 +234,7 @@ PPC_FUNC(sub_82637C90) {
     using native_geom::u32;
     const int mode = nl::Mode();
     if (mode == 0) { __imp__sub_82637C90(ctx, base); return; }
-    ctx.fpscr.disableFlushMode();
+    ctx.fpscr.DisableFlushMode();
     const u32 r = nl::TreeTest(base, ctx.r3.u32, ctx.r4.u32);
     if (mode == 2 && nl::Verify()) {
         __imp__sub_82637C90(ctx, base);
@@ -249,7 +249,7 @@ PPC_FUNC(sub_8262E958) {
     using native_geom::u32;
     const int mode = nl::Mode();
     if (mode == 0) { __imp__sub_8262E958(ctx, base); return; }
-    ctx.fpscr.disableFlushMode();
+    ctx.fpscr.DisableFlushMode();
     const u32 out = ctx.r3.u32;
     u32 o[9];
     nl::Mat3(base, ctx.r4.u32, ctx.r5.u32, o);

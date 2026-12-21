@@ -322,7 +322,7 @@ bool sr_rleaf_826446F8(PPCContext& ctx, uint8_t* base) {
     using native_geom::u32;
     const int mode = nr::Mode();
     if (mode == 0) return false;
-    ctx.fpscr.disableFlushMode();
+    ctx.fpscr.DisableFlushMode();
     const u32 out = ctx.r3.u32, hi = ctx.r4.u32, lo = ctx.r5.u32, pt = ctx.r6.u32;
     if (mode == 2 && nr::Verify()) {
         double mine = 0;
@@ -341,7 +341,7 @@ PPC_FUNC(sub_82629CD0) {
     using native_geom::u32;
     const int mode = nr::Mode();
     if (mode == 0) { __imp__sub_82629CD0(ctx, base); return; }
-    ctx.fpscr.disableFlushMode();
+    ctx.fpscr.DisableFlushMode();
     const u32 v = ctx.r3.u32, m = ctx.r4.u32;
     if (mode == 2 && nr::Verify()) {
         const nr::Span sp[1] = {{v, 12}};

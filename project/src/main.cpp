@@ -1,5 +1,6 @@
 // Saints Row (Xbox 360, 2006) - ReXGlue recompiled project.
-// Bootstraps the runtime, creates the window and launches the XEX module.
+// The app: settings the port starts with, the window's keys, and the work
+// done when the game is loaded and launched (rex::app::TitleApp).
 
 #include <chrono>
 #include <cstdio>
@@ -16,24 +17,18 @@
 #include "kbm.h"
 #include "perf_monitor.h"
 #include "profiler.h"
+#include "sr_online.h"
+#include "sr_settings.h"
 #include "wml/mod_loader.h"
 
-#include <rex/cvar.h>
-#include <rex/filesystem.h>
-#include <rex/runtime.h>
-#include <rex/logging.h>
-#include <rex/system/kernel_state.h>
-#include <rex/system/xthread.h>
-#include <rex/kernel/init.h>
-#if REX_HAS_D3D12
-#include <rex/graphics/d3d12/graphics_system.h>
-#include <rex/system/gpu_plugin.h>
-#endif
-#include <rex/audio/sdl/sdl_audio_system.h>
-#include <rex/input/input_system.h>
-#include <rex/ui/window.h>
-#include <rex/ui/window_listener.h>
-#include <rex/ui/windowed_app.h>
+#include <rex/app/title_app.h>
+#include <rex/filesystem/mount.h>
+#include <rex/hid/input_system.h>
+#include <rex/kernel/title_runtime.h>
+#include <rex/logging/log_category.h>
+#include <rex/platform/file.h>
+#include <rex/ui/ui_event.h>
+#include <rex/ui/ui_system.h>
 
 #include <algorithm>
 #include <atomic>
@@ -60,19 +55,10 @@ void StartPgoWriter() {
 }  // namespace
 #endif
 
-REXCVAR_DECLARE(bool, mnk_mode);
-REXCVAR_DECLARE(std::string, input_backend);
-
 #ifdef _WIN32
 #include <windows.h>
+#include <timeapi.h>
 #include "wml_pagequery.h"
-// Hybrid laptops (iGPU + NVIDIA / AMD dGPU): ask the drivers for the fast GPU.
-// These only count when the EXE exports them (the SDK's copies live in the
-// GPU plugin DLL, which the drivers don't look at).
-extern "C" {
-__declspec(dllexport) DWORD NvOptimusEnablement = 0x00000001;
-__declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
-}
 
 // fast_fma.h (x86-64-v2 build): file "fma_crt" = always the C runtime's fma.
 extern "C" bool sr_fma_use_crt = false;
@@ -84,22 +70,22 @@ extern "C" bool sr_fma_use_crt = false;
 // The recompiled game dereferences null and garbage pointers in several
 // places that happened to be harmless on the console. The pieces below turn
 // those accesses into reads of zero / skipped instructions instead of crashes.
+// The handler runs after the SDK's own (guest page protection, write watches
+// and MMIO), so it only sees faults the SDK does not handle.
 
 // Host address of the zeroed "null object" page at guest 0x0F000000. A call
 // whose target lands inside it is treated like a call through a null pointer.
 static uint64_t g_null_object_host_addr = 0;
 
-// Host address of guest address 0. Usually 0x100000000, but the SDK maps the
-// guest memory higher when that range is taken (some PCs have other software
-// loaded there); the handler below must use the real base or the game crashes
-// at startup.
+// Host address of guest address 0 (the SDK chooses where guest memory goes).
 static uint64_t g_guest_base = 0x100000000ull;
 
 static void InitNullObjectPage(uint8_t* membase) {
     uint8_t* host = membase + 0x0F000000;
-    g_null_object_host_addr = (uint64_t)host;
-    VirtualAlloc(host, 0x10000, MEM_COMMIT, PAGE_READWRITE);
-    memset(host, 0, 0x10000);
+    if (VirtualAlloc(host, 0x10000, MEM_COMMIT, PAGE_READWRITE)) {
+        g_null_object_host_addr = (uint64_t)host;
+        memset(host, 0, 0x10000);
+    }
 }
 
 // Commit guest 0x00000000-0x00FFFFFF as zero-filled read-write memory, so
@@ -447,63 +433,39 @@ null_page_handler:
 }
 #endif  // _WIN32
 
-class SaintsRowApp : public rex::ui::WindowedApp,
-                     public rex::ui::WindowListener,
-                     public rex::ui::WindowInputListener {
+namespace {
+
+bool FileExists(const char* path) {
+    if (FILE* f = std::fopen(path, "rb")) {
+        std::fclose(f);
+        return true;
+    }
+    return false;
+}
+
+}  // namespace
+
+class SaintsRowApp final : public rex::app::TitleApp, public rex::ui::IUIEventListener {
 public:
-    // F11 toggles between fullscreen and windowed, F1 shows the frame rate,
-    // F10 cycles the frame rate cap (30/60/90/120/off).
-    void OnKeyDown(rex::ui::KeyEvent& e) override {
-        if (e.virtual_key() == rex::ui::VirtualKey::kF11 && !e.prev_state() && window_) {
-            window_->SetFullscreen(!window_->IsFullscreen());
-            fullscreen_ = window_->IsFullscreen();
-            e.set_handled(true);
-        }
-        if (e.virtual_key() == rex::ui::VirtualKey::kF1 && !e.prev_state()) {
-            fps_overlay_.Toggle();
-            fps_shown_ = fps_overlay_.IsVisible();
-            e.set_handled(true);
-        }
-        if (e.virtual_key() == rex::ui::VirtualKey::kF10 && !e.prev_state()) {
-            fps_overlay_.ShowNotice(sr::CycleFpsCap());
-            e.set_handled(true);
-        }
-    }
-    void OnMouseWheel(rex::ui::MouseEvent& e) override {
-        sr::AddMouseWheel(e.scroll_y());
-        sr::world_studio::AddMouseWheel(float(e.scroll_y()) / float(rex::ui::MouseEvent::kScrollPerDetent));
-    }
-    // The cursor is hidden while the game has focus (the mouse moves the camera).
-    void OnGotFocus(rex::ui::UISetupEvent& e) override {
-        (void)e;
-        if (window_ && !sr::world_studio::EditorHostEnabled())
-            window_->SetCursorVisibility(rex::ui::Window::CursorVisibility::kHidden);
-    }
-    void OnLostFocus(rex::ui::UISetupEvent& e) override {
-        (void)e;
-        if (window_) window_->SetCursorVisibility(rex::ui::Window::CursorVisibility::kVisible);
-    }
-    static std::unique_ptr<rex::ui::WindowedApp> Create(rex::ui::WindowedAppContext& ctx) {
-        return std::make_unique<SaintsRowApp>(ctx);
-    }
+    SaintsRowApp() : TitleApp("saintsrow", GetRecompiledModule()) {}
 
-    SaintsRowApp(rex::ui::WindowedAppContext& ctx)
-        : WindowedApp(ctx, "saintsrow", "[game_directory]") {
-        AddPositionalOption("game_directory");
-    }
-
-    bool OnInitialize() override {
+protected:
+    // The port's defaults, at the title layer: the config file
+    // (saintsrow.toml) and the command line still override each of them.
+    rex::Result<void> OnConfigure(rex::SettingsRegistry& settings) override {
+        (void)settings;
 #ifdef SR_PGO_GEN
         StartPgoWriter();
 #endif
-        auto exe_dir = rex::filesystem::GetExecutableFolder();
+        const auto exe_dir = rex::platform::GetExecutableFolder();
 
         // Game data: the command-line argument if given, otherwise a "game"
         // folder next to the exe, falling back to "extracted" two or one
-        // levels above the exe.
+        // levels above the exe. title.game_root (config file or command
+        // line) wins over all of them.
         std::filesystem::path game_dir;
-        if (auto arg = GetArgument("game_directory")) {
-            game_dir = *arg;
+        if (const auto args = GetArgs(); !args.empty()) {
+            game_dir = args.front();
         } else {
             auto next_to_exe = exe_dir / "game";
             auto two_up = exe_dir / ".." / ".." / "extracted";
@@ -514,39 +476,49 @@ public:
                 game_dir = std::filesystem::exists(two_up) ? two_up : one_up;
             }
         }
+        sr::SetSetting("title.game_root", game_dir.string());
 
-        std::string log_level_str = REXCVAR_GET(log_level);
-        if (REXCVAR_GET(log_verbose) && log_level_str == "info") {
-            log_level_str = "trace";
-        }
-        // The GPU emulation warns about the same harmless things on every
-        // frame; logging (and flushing) them costs frame time.
-        auto log_config = rex::BuildLogConfig("saintsrow_sdk.log", log_level_str, {{"gpu", "error"}});
-        log_config.flush_level = spdlog::level::err;
-        rex::InitLogging(log_config);
-        rex::RegisterLogLevelCallback();
-        REXLOG_INFO("Saints Row starting");
-        REXLOG_INFO("  Game directory: {}", game_dir.string());
-        if (FILE* ff = std::fopen("fma_crt", "rb")) {
-            std::fclose(ff);
-            sr_fma_use_crt = true;
-            REXLOG_INFO("fma: C runtime fma for every call (fma_crt)");
-        }
+        // Logs in logs\saintsrow_sdk_<run>.log under app.root, the newest
+        // 256 MB of them kept. The GPU emulation warns about the same
+        // harmless things on every frame; logging (and flushing) them costs
+        // frame time.
+        sr::SetSetting("log.file_name", "saintsrow_sdk");
+        sr::SetSetting("log.folder_budget", "268435456");
+        sr::SetSetting("log.categories.gpu", "error");
+
+        if (FileExists("fma_crt")) sr_fma_use_crt = true;
         // Test aid: the C runtime's fma without FMA3, as on CPUs from 2012 and
         // earlier (only matters for saintsrow_compat.exe).
-        if (FILE* sf = std::fopen("crt_fma_soft", "rb")) {
-            std::fclose(sf);
-            _set_FMA3_enable(0);
-            REXLOG_INFO("fma: C runtime FMA3 path off (crt_fma_soft)");
-        }
+        if (FileExists("crt_fma_soft")) _set_FMA3_enable(0);
+
+        // Near-null reads and writes are part of the game's normal running
+        // (see NullPageHandler): the first 64 KB of guest memory stay usable.
+        sr::SetSetting("runtime.protect_zero", "false");
+        // No title memory cap below the console's 512 MB: the port's own
+        // pools (render_fixes.cpp) and the core parts' bigger clothing and
+        // body data need the console's whole memory, as on the v0.10 SDK,
+        // which had no cap.
+        sr::SetSetting("runtime.title_memory_mb", "0");
+        // Every content license bit granted (XamContentGetLicenseMask).
+        sr::SetSetting("kernel.license_mask", "4294967295");
+        // Map packs (online map downloads) next to the exe, as before.
+        sr::SetSetting("kernel.marketplace_content_root", "{app.root}/maps");
+
+        // The window: fullscreen unless a file named "start_windowed" exists.
+        // The World Studio editor host is shown inside the Studio window (it
+        // becomes a child window there), so it stays windowed: a fullscreen
+        // window keeps snapping back over the monitor.
+        const bool studio_host = sr::world_studio::EditorHostEnabled();
+        sr::SetSetting("ui.title", "Saints Reborn");
+        sr::SetSetting("ui.fullscreen", FileExists("start_windowed") || studio_host ? "false" : "true");
+        // V-Sync from the options menu: a file named "vsync" next to the exe.
+        sr::SetSetting("gpu.vsync", FileExists("vsync") ? "true" : "false");
+        // Persistent shader / pipeline cache: file "shader_cache.off" = off.
+        if (FileExists("shader_cache.off")) sr::SetSetting("gpu.xenos.store_shaders", "false");
+
+        // What this PC has (weak laptops get lighter defaults, see hw_profile.h).
+        const sr::HwProfile& hw = sr::GetHwProfile();
         {
-            // What this PC has (weak laptops get lighter defaults, see hw_profile.h).
-            const sr::HwProfile& hw = sr::GetHwProfile();
-            REXLOG_INFO("Hardware: CPU {} cores / {} threads, RAM {} MB | GPU '{}' (vendor {:04X}), {} MB VRAM, "
-                        "{} MB shared{} | {} Direct3D 12 adapter(s)",
-                        hw.physical_cores, hw.logical_cpus, hw.total_ram_mb, hw.adapter_name, hw.vendor_id,
-                        hw.dedicated_vram_mb, hw.shared_mem_mb, hw.integrated ? " (integrated)" : "",
-                        hw.adapter_count);
             // Two GPUs (hybrid laptop): render on the one with the most VRAM,
             // not simply the first one DXGI lists (usually the integrated one).
             // "gpu_adapter.txt" next to the exe (a DXGI adapter index) overrides.
@@ -557,75 +529,27 @@ public:
                 std::fclose(af);
             }
             if (adapter >= 0) {
-                rex::cvar::SetFlagByName("d3d12_adapter", std::to_string(adapter));
-                REXLOG_INFO("GPU adapter {} chosen", adapter);
+                sr::SetSetting("gpu.d3d12.adapter", std::to_string(adapter));
+                gpu_adapter_ = adapter;
             }
         }
-        sr::StartPerfMonitor();
-        sr::LoadFpsCap();
-        sr::StartProfiler();
 
-        runtime_ = std::make_unique<rex::Runtime>(game_dir);
-        runtime_->set_app_context(&app_context());
-
-        // The window must exist before runtime_->Setup() so the GPU plugin can
-        // build a presenting swapchain rather than a headless provider.
-        window_ = rex::ui::Window::Create(app_context(), "Saints Reborn", 1280, 720);
-        if (!window_) {
-            REXLOG_ERROR("Failed to create window");
-            return false;
-        }
-        window_->AddListener(this);
-        window_->AddInputListener(this, 0);
-        window_->Open();
-        // The World Studio editor host is shown inside the Studio window
-        // (it becomes a child window there), so it stays windowed and keeps
-        // the cursor: a fullscreen window keeps snapping back over the monitor.
-        const bool studio_host = sr::world_studio::EditorHostEnabled();
-        window_->SetCursorVisibility(studio_host ? rex::ui::Window::CursorVisibility::kVisible
-                                                 : rex::ui::Window::CursorVisibility::kHidden);
-        // Start fullscreen unless a file named "start_windowed" exists next to the exe.
-        {
-            FILE* sw = std::fopen("start_windowed", "rb");
-            if (sw) {
-                std::fclose(sw);
-            } else if (!studio_host) {
-                window_->SetFullscreen(true);
-            }
-            fullscreen_ = window_->IsFullscreen();
-        }
-        runtime_->set_display_window(window_.get());
-
-        rex::RuntimeConfig config;
-        // Load the GPU backend plugin and set up presentation before Setup(),
-        // which would otherwise create a headless provider.
-        config.graphics = rex::system::LoadGpuPlugin("xenos");
-        if (!config.graphics) {
-            REXLOG_ERROR("Failed to load xenos GPU plugin");
-            return false;
+        // Keyboard and mouse are handled in kbm.cpp (on top of the controller
+        // state of user 0), so the SDK's own key bindings and mouse look are
+        // turned off; its keyboard pad stays connected for kbm.cpp to fill.
+        // Mouse speed from "mouse_sensitivity.txt" next to the exe (1.0 =
+        // default).
+        sr::SetSetting("hid.mnk_mode", "true");
+        sr::SetSetting("hid.mnk_mouse", "false");
+        for (const char* bind : {"a", "b", "x", "y", "left_trigger", "right_trigger",
+                                 "left_shoulder", "right_shoulder", "lstick_up",
+                                 "lstick_down", "lstick_left", "lstick_right",
+                                 "lstick_press", "rstick_up", "rstick_down", "rstick_left",
+                                 "rstick_right", "rstick_press", "dpad_up", "dpad_down",
+                                 "dpad_left", "dpad_right", "back", "start", "guide"}) {
+            sr::SetSetting(std::string("hid.keybind_") + bind, "");
         }
         {
-            auto status = config.graphics->SetupPresentation(&app_context());
-            if (XFAILED(status)) {
-                REXLOG_ERROR("SetupPresentation failed: {:08X}", status);
-                return false;
-            }
-        }
-        config.audio_factory = REX_AUDIO_BACKEND(rex::audio::sdl::SDLAudioSystem);
-        REXCVAR_SET(mnk_mode, true);
-        {
-            // Keyboard and mouse are handled in kbm.cpp, so the SDK's own key
-            // bindings and mouse look are turned off. Mouse speed from
-            // "mouse_sensitivity.txt" next to the exe (1.0 = default).
-            rex::cvar::SetFlagByName("mnk_mouse", "false");
-            for (const char* bind : {"a", "b", "x", "y", "left_trigger", "right_trigger",
-                                     "left_shoulder", "right_shoulder", "lstick_up",
-                                     "lstick_down", "lstick_left", "lstick_right",
-                                     "lstick_press", "rstick_up", "rstick_down", "rstick_left",
-                                     "rstick_right", "rstick_press", "dpad_up", "dpad_down",
-                                     "dpad_left", "dpad_right", "back", "start", "guide"}) {
-                rex::cvar::SetFlagByName(std::string("keybind_") + bind, "");
-            }
             double sensitivity = 1.0;
             if (FILE* mf = std::fopen("mouse_sensitivity.txt", "rb")) {
                 double v = 0;
@@ -634,34 +558,20 @@ public:
             }
             sr::SetMouseSensitivity(sensitivity);
         }
+
         // Xbox Live sign-in: the game's Xbox Live menus (Quick / Custom Match,
         // party, leaderboards) run over Epic Online Services, so the profile
         // counts as signed in whenever online play (the Epic DLL from the
         // online pack) is installed. A file named "xbox_live" forces it on,
         // "xbox_live.off" forces it off.
-        {
-            auto exists = [](const char* path) {
-                if (FILE* f = std::fopen(path, "rb")) {
-                    std::fclose(f);
-                    return true;
-                }
-                return false;
-            };
-            const char* why = nullptr;
-            if (exists("xbox_live.off")) {
-                why = nullptr;
-            } else if (exists("xbox_live")) {
-                why = "xbox_live";
-            } else if (exists("core/WhompaysCoop/eos/EOSSDK-Win64-Shipping.dll")) {
-                why = "online play installed";
-            }
-            if (why) {
-                rex::cvar::SetFlagByName("xam_signed_in_to_live", "true");
-                REXLOG_INFO("Xbox Live sign-in: on ({})", why);
-            } else {
-                REXLOG_INFO("Xbox Live sign-in: off (no online play files, or xbox_live.off)");
-            }
+        if (FileExists("xbox_live.off")) {
+            live_reason_ = nullptr;
+        } else if (FileExists("xbox_live")) {
+            live_reason_ = "xbox_live";
+        } else if (FileExists("core/WhompaysCoop/eos/EOSSDK-Win64-Shipping.dll")) {
+            live_reason_ = "online play installed";
         }
+        sr::SetSignedInToLive(live_reason_ != nullptr);
         // Player name (CO-OP tab > Player Name): player_name.txt next to the exe.
         if (FILE* nf = std::fopen("player_name.txt", "rb")) {
             char nb[64] = {};
@@ -669,22 +579,14 @@ public:
             std::fclose(nf);
             std::string name(nb, n);
             while (!name.empty() && (name.back() == '\n' || name.back() == '\r' || name.back() == ' ')) name.pop_back();
-            if (!name.empty()) {
-                rex::cvar::SetFlagByName("xam_player_name", name.substr(0, 15));
-                REXLOG_INFO("Player name: {}", name.substr(0, 15));
-            }
+            if (!name.empty()) sr::SetPlayerName(name.substr(0, 15));
         }
-        // V-Sync from the options menu: a file named "vsync" next to the exe.
-        if (FILE* vf = std::fopen("vsync", "rb")) {
-            std::fclose(vf);
-            rex::cvar::SetFlagByName("present_vsync", "true");
-        }
+
         {
             // Internal resolution scale (1-3, default 2), read from
             // "res_scale.txt" next to the exe.
             // Without the file: 1x on weak GPUs (less than 3 GB VRAM or
             // integrated), 2x otherwise.
-            const sr::HwProfile& hw = sr::GetHwProfile();
             int scale = hw.weak_gpu() ? 1 : 2;
             bool scale_from_file = false;
             if (FILE* rf = std::fopen("res_scale.txt", "rb")) {
@@ -696,31 +598,35 @@ public:
                 std::fclose(rf);
             }
             if (!scale_from_file) sr::SetDefaultResScale(scale);
-            const std::string sv = std::to_string(scale);
-            // The port hands the GPU every command buffer separately; ending a
-            // host GPU submission after each one costs far more than it saves.
-            // Submit once per frame instead.
-            rex::cvar::SetFlagByName("d3d12_submit_on_primary_buffer_end", "false");
-            // Streaming while driving: keep far more textures resident than the
-            // defaults (384/768 MB) instead of deleting and re-creating them,
-            // and allocate the GPU copy of guest memory up front rather than
-            // mapping it piece by piece (each mapping waits for the GPU).
-            // Scaled to the GPU's memory: on a 1-2 GB laptop GPU these limits
-            // would push textures out into system RAM over the PCIe bus.
-            {
-                const uint64_t budget = hw.gpu_budget_mb();
-                uint64_t soft = 2048, hard = 4096;
-                if (budget > 0) {
-                    soft = std::clamp<uint64_t>(budget * 35 / 100, 384, 2048);
-                    hard = std::clamp<uint64_t>(budget * 60 / 100, 768, 4096);
-                }
-                rex::cvar::SetFlagByName("texture_cache_memory_limit_soft", std::to_string(soft));
-                rex::cvar::SetFlagByName("texture_cache_memory_limit_hard", std::to_string(hard));
-                REXLOG_INFO("Texture cache limits: {} / {} MB (GPU budget {} MB)", soft, hard, budget);
+            sr::SetSetting("gpu.resolution_scale_x", std::to_string(scale));
+            sr::SetSetting("gpu.resolution_scale_y", std::to_string(scale));
+            res_scale_ = scale;
+        }
+        // The port hands the GPU every command buffer separately; ending a
+        // host GPU submission after each one costs far more than it saves.
+        // Submit once per frame instead.
+        sr::SetSetting("gpu.d3d12.submit_on_primary_buffer_end", "false");
+        // Streaming while driving: keep far more textures resident than the
+        // defaults (384/768 MB) instead of deleting and re-creating them,
+        // and allocate the GPU copy of guest memory up front rather than
+        // mapping it piece by piece (each mapping waits for the GPU).
+        // Scaled to the GPU's memory: on a 1-2 GB laptop GPU these limits
+        // would push textures out into system RAM over the PCIe bus.
+        {
+            const uint64_t budget = hw.gpu_budget_mb();
+            texture_soft_mb_ = 2048;
+            texture_hard_mb_ = 4096;
+            if (budget > 0) {
+                texture_soft_mb_ = std::clamp<uint64_t>(budget * 35 / 100, 384, 2048);
+                texture_hard_mb_ = std::clamp<uint64_t>(budget * 60 / 100, 768, 4096);
             }
-            rex::cvar::SetFlagByName("d3d12_tiled_shared_memory", "false");
-            // Host RAM cache for repeated immutable packfile reads. Grow on
-            // demand, keeping the Xbox guest address space and GPU budgets intact.
+            sr::SetSetting("gpu.xenos.texture_cache_memory_limit_soft", std::to_string(texture_soft_mb_));
+            sr::SetSetting("gpu.xenos.texture_cache_memory_limit_hard", std::to_string(texture_hard_mb_));
+        }
+        sr::SetSetting("gpu.d3d12.tiled_shared_memory", "false");
+        // Host RAM cache for repeated immutable packfile reads. Grow on
+        // demand, keeping the Xbox guest address space and GPU budgets intact.
+        {
             int ram_cache_mb = 256;
 #ifdef _WIN32
             MEMORYSTATUSEX ram{};
@@ -729,8 +635,7 @@ public:
                 ram_cache_mb = ram.ullTotalPhys >= 15ull * 1024 * 1024 * 1024 ? 1024 : 256;
             }
 #endif
-            const auto cache_setting = rex::filesystem::GetExecutableFolder() / "ram_cache_mb.txt";
-            if (FILE* cf = std::fopen(cache_setting.string().c_str(), "rb")) {
+            if (FILE* cf = std::fopen("ram_cache_mb.txt", "rb")) {
                 int value = 0;
                 if (std::fscanf(cf, "%d", &value) == 1 && value >= 0 && value <= 4096) {
                     ram_cache_mb = value;
@@ -745,87 +650,144 @@ public:
 #endif
             // World Studio editor host: cutscene packs are rebuilt while the game
             // runs; a cached copy would play the old version.
-            if (sr::world_studio::EditorHostEnabled()) ram_cache_mb = 0;
-            rex::cvar::SetFlagByName("host_read_cache_mb", std::to_string(ram_cache_mb));
-            REXLOG_INFO("Packfile RAM read cache budget: {} MiB (fills on demand)", ram_cache_mb);
-            // Let the game prepare the next command buffers while the GPU thread
-            // executes earlier ones (queue depth 4; each queued buffer carries
-            // copies of the command memory it uses). The GPU thread may also run
-            // at most 4 ms behind: on PCs where it couldn't keep up it fell a
-            // frame or more behind with 8 queued, and the game reused memory the
-            // queued work still needed (garbled graphics, then a crash).
-            // "gpu_queue.txt" next to the exe sets another depth,
-            // "gpu_max_lag.txt" another lag in microseconds (0 = no limit); a file
-            // named "sync_gpu" turns queueing off (wait for every buffer).
-            {
-                int max_lag_us = 4000;
-                if (FILE* lf = std::fopen("gpu_max_lag.txt", "rb")) {
-                    int v = 0;
-                    if (std::fscanf(lf, "%d", &v) == 1 && v >= 0 && v <= 1000000) max_lag_us = v;
-                    std::fclose(lf);
-                }
-                rex::cvar::SetFlagByName("gpu_async_max_lag_us", std::to_string(max_lag_us));
-                int depth = 4;
-                if (FILE* qf = std::fopen("gpu_queue.txt", "rb")) {
-                    int v = 0;
-                    if (std::fscanf(qf, "%d", &v) == 1 && v >= 0 && v <= 64) depth = v;
-                    std::fclose(qf);
-                }
-                if (FILE* sf = std::fopen("sync_gpu", "rb")) {
-                    std::fclose(sf);
-                    depth = 0;
-                }
-                rex::cvar::SetFlagByName("gpu_async_depth", std::to_string(depth));
-                REXLOG_INFO("GPU command queue depth: {}, max lag {} us", depth, max_lag_us);
+            if (studio_host) ram_cache_mb = 0;
+            sr::SetSetting("filesystem.sr_host_read_cache_mb", std::to_string(ram_cache_mb));
+            ram_cache_mb_ = ram_cache_mb;
+        }
+        // Let the game prepare the next command buffers while the GPU thread
+        // executes earlier ones (queue depth 4; each queued buffer carries
+        // copies of the command memory it uses). The GPU thread may also run
+        // at most 4 ms behind: on PCs where it couldn't keep up it fell a
+        // frame or more behind with 8 queued, and the game reused memory the
+        // queued work still needed (garbled graphics, then a crash).
+        // "gpu_queue.txt" next to the exe sets another depth,
+        // "gpu_max_lag.txt" another lag in microseconds (0 = no limit); a file
+        // named "sync_gpu" turns queueing off (wait for every buffer).
+        {
+            int max_lag_us = 4000;
+            if (FILE* lf = std::fopen("gpu_max_lag.txt", "rb")) {
+                int v = 0;
+                if (std::fscanf(lf, "%d", &v) == 1 && v >= 0 && v <= 1000000) max_lag_us = v;
+                std::fclose(lf);
             }
+            int depth = 4;
+            if (FILE* qf = std::fopen("gpu_queue.txt", "rb")) {
+                int v = 0;
+                if (std::fscanf(qf, "%d", &v) == 1 && v >= 0 && v <= 64) depth = v;
+                std::fclose(qf);
+            }
+            if (FileExists("sync_gpu")) depth = 0;
+            sr::SetSetting("gpu.xenos.sr_async_max_lag_us", std::to_string(max_lag_us));
+            sr::SetSetting("gpu.xenos.sr_async_depth", std::to_string(depth));
+        }
+
 #ifdef _WIN32
-            // Test aid: a file named "test_high_base" next to the exe takes the
-            // usual guest memory address first, so the game runs with its
-            // memory mapped higher, as on PCs where that range is in use.
-            if (FILE* hf = std::fopen("test_high_base", "rb")) {
-                std::fclose(hf);
-                void* taken = VirtualAlloc(reinterpret_cast<void*>(0x100000000ull), 0x10000, MEM_RESERVE, PAGE_NOACCESS);
-                REXLOG_INFO("test_high_base: usual guest memory address {}", taken ? "taken" : "was already in use");
-            }
+        // Test aid: a file named "test_high_base" next to the exe takes the
+        // usual guest memory address first, so the game runs with its
+        // memory mapped higher, as on PCs where that range is in use.
+        if (FileExists("test_high_base")) {
+            high_base_taken_ = VirtualAlloc(reinterpret_cast<void*>(0x100000000ull), 0x10000, MEM_RESERVE,
+                                            PAGE_NOACCESS) != nullptr;
+        }
 #endif
-            rex::cvar::SetFlagByName("draw_resolution_scale_x", sv);
-            rex::cvar::SetFlagByName("draw_resolution_scale_y", sv);
-            REXLOG_INFO("Draw resolution scale: {}x", scale);
-        }
-        REXCVAR_SET(input_backend, "xinput");
-        config.input_factory = REX_INPUT_BACKEND(rex::input::CreateDefaultInputSystem);
-        config.kernel_init = rex::kernel::InitializeKernel;
+        sr::LoadFpsCap();
+        return rex::Ok();
+    }
 
-        rex::PPCImageInfo image_info{};
-        image_info.code_base = static_cast<uint32_t>(REX_CODE_BASE);
-        image_info.code_size = static_cast<uint32_t>(REX_CODE_SIZE);
-        image_info.image_base = static_cast<uint32_t>(REX_IMAGE_BASE);
-        image_info.image_size = static_cast<uint32_t>(REX_IMAGE_SIZE);
-        image_info.func_mappings = PPCFuncMappings;
-
-        auto status = runtime_->Setup(image_info, std::move(config));
-        if (XFAILED(status)) {
-            REXLOG_ERROR("Runtime setup failed: {:08X}", status);
-            return false;
+    // The window is open and the systems run; the game is not loaded yet.
+    rex::Result<void> OnInit() override {
+        const auto root = sr::AppRoot();
+        const std::filesystem::path game_dir = sr::GetSetting("title.game_root");
+        REXLOG_INFO("Saints Row starting");
+        REXLOG_INFO("  Game directory: {}", game_dir.string());
+        if (sr_fma_use_crt) REXLOG_INFO("fma: C runtime fma for every call (fma_crt)");
+        if (FileExists("crt_fma_soft")) REXLOG_INFO("fma: C runtime FMA3 path off (crt_fma_soft)");
+        {
+            const sr::HwProfile& hw = sr::GetHwProfile();
+            REXLOG_INFO("Hardware: CPU {} cores / {} threads, RAM {} MB | GPU '{}' (vendor {:04X}), {} MB VRAM, "
+                        "{} MB shared{} | {} Direct3D 12 adapter(s)",
+                        hw.physical_cores, hw.logical_cpus, hw.total_ram_mb, hw.adapter_name, hw.vendor_id,
+                        hw.dedicated_vram_mb, hw.shared_mem_mb, hw.integrated ? " (integrated)" : "",
+                        hw.adapter_count);
+            if (gpu_adapter_ >= 0) REXLOG_INFO("GPU adapter {} chosen", gpu_adapter_);
         }
-        if (runtime_->input_system()) {
-            auto* input_sys = static_cast<rex::input::InputSystem*>(runtime_->input_system());
-            input_sys->AttachWindow(window_.get());
-            // Ignore controller/keyboard input while the game window is not focused.
-            input_sys->SetActiveCallback([w = window_.get()] { return w->HasFocus(); });
-            REXLOG_INFO("Input attached: controllers, keyboard and mouse");
+        REXLOG_INFO("Xbox Live sign-in: {}", live_reason_ ? std::string("on (") + live_reason_ + ")"
+                                                          : std::string("off (no online play files, or xbox_live.off)"));
+        if (!sr::PlayerName().empty()) REXLOG_INFO("Player name: {}", sr::PlayerName());
+        REXLOG_INFO("Texture cache limits: {} / {} MB", texture_soft_mb_, texture_hard_mb_);
+        REXLOG_INFO("Packfile RAM read cache budget: {} MiB (fills on demand)", ram_cache_mb_);
+        REXLOG_INFO("Draw resolution scale: {}x", res_scale_);
+        if (FileExists("test_high_base"))
+            REXLOG_INFO("test_high_base: usual guest memory address {}", high_base_taken_ ? "taken" : "was already in use");
+#ifdef _WIN32
+        // 1 ms Windows timer resolution: the SDK sets it at startup. File
+        // "timer_resolution_default" = the Windows default again.
+        if (FileExists("timer_resolution_default")) {
+            timeEndPeriod(1);
+            REXLOG_INFO("Timer resolution: Windows default (timer_resolution_default)");
         }
+#endif
+        sr::StartPerfMonitor();
+        sr::StartProfiler();
 
         // Whompay's Mod Loader: file replacements must be in place before the
-        // game opens anything.
-        wml::Initialize(exe_dir, game_dir, runtime_->file_system(), "\\Device\\Harddisk0\\Partition1");
-
-        status = runtime_->LoadXexImage("game:\\default.xex");
-        if (XFAILED(status)) {
-            REXLOG_ERROR("Failed to load XEX: {:08X}", status);
-            return false;
+        // game opens anything; they go over game: when the game is loaded.
+        {
+            std::vector<rex::filesystem::MountSource> overlays;
+            for (const auto& folder : wml::Initialize(root, game_dir)) overlays.push_back({folder, nullptr});
+            if (!overlays.empty()) {
+                if (auto set = GetTitleRuntime().SetVFSOverlays(std::move(overlays)); !set) {
+                    REXLOG_ERROR("Mod files could not be laid over the game files: {}", set.error().GetDescription());
+                }
+            }
         }
-        REXLOG_INFO("XEX image loaded");
+
+        // The hidden arrow: the mouse moves the camera (kbm.cpp). The World
+        // Studio editor host keeps it.
+        if (!sr::world_studio::EditorHostEnabled()) GetInput().SetPointerMode(rex::PointerMode::kHidden);
+
+        ui_listener_ = GetUI().AddEventListener(*this);
+        if (!fps_overlay_.Initialize(GetUI())) {
+            REXLOG_WARN("Frame rate counter unavailable");
+        } else {
+            // Text from native mods is drawn by the same overlay. The
+            // listeners are called on game threads.
+            wml::SetOverlayTextListener([this](bool shown) {
+                GetUI().PostTask([this, shown]() { fps_overlay_.SetModTextVisible(shown); });
+            });
+            // Photo mode's panel is drawn in the mod text window: up while photo mode is on.
+            sr::photo::SetPanelListener([this](bool on) {
+                GetUI().PostTask([this, on]() { fps_overlay_.SetModTextVisible(on || !wml::OverlayText().empty()); });
+            });
+            wml::SetOverlayBeamsListener([this](bool shown) {
+                GetUI().PostTask([this, shown]() { fps_overlay_.SetBeamsVisible(shown); });
+            });
+            // FPS counter from the options menu: a file named "show_fps".
+            if (FileExists("show_fps") && !fps_overlay_.IsVisible()) fps_overlay_.Toggle();
+            fps_shown_ = fps_overlay_.IsVisible();
+            if (sr::world_studio::EditorHostEnabled()) fps_overlay_.SetStudioGizmoVisible(true);
+        }
+        // PC settings rows in the game's options menu (options_menu.cpp).
+        sr::OptionsHost host;
+        host.is_fullscreen = [] { return sr::GetSetting("ui.fullscreen") == "true"; };
+        host.set_fullscreen = [](bool fs) { sr::SetSetting("ui.fullscreen", fs ? "true" : "false"); };
+        host.fps_counter_shown = [this]() { return fps_shown_.load(); };
+        host.set_fps_counter = [this](bool on) {
+            GetUI().PostTask([this, on]() {
+                if (fps_overlay_.IsVisible() != on) fps_overlay_.Toggle();
+                fps_shown_ = fps_overlay_.IsVisible();
+            });
+        };
+        sr::SetOptionsHost(std::move(host));
+        sr::ReportPortSettings();
+        return rex::Ok();
+    }
+
+    // The game is loaded (guest memory mapped, executable in place) and its
+    // threads have not started yet.
+    rex::Result<void> OnTitleLaunch(rex::kernel::TitleRuntime& title) override {
+        sr::SetSettingsRuntimeLayer(true);
+        uint8_t* membase = title.GetMembase().GetBase();
 
         // Render without the Xbox 360's 2x MSAA. With MSAA the frame doesn't
         // fit the console's 10 MB of EDRAM, so the game draws everything twice
@@ -835,160 +797,48 @@ public:
         // instead. [0x827D7834] is the scenario index (r_set_tiling_scenario:
         // 0 = no_aa, 1 = 2x_aa, the default). A file named "keep_msaa" next to
         // the exe keeps the original.
-        {
-            FILE* km = std::fopen("keep_msaa", "rb");
-            if (km) {
-                std::fclose(km);
-                REXLOG_INFO("Tiling scenario: 2x_aa (keep_msaa)");
-            } else {
-                uint8_t* membase = runtime_->memory()->virtual_membase();
-                const uint32_t zero = 0;
-                std::memcpy(membase + 0x827D7834u, &zero, 4);
-                REXLOG_INFO("Tiling scenario: no_aa");
-            }
+        if (FileExists("keep_msaa")) {
+            REXLOG_INFO("Tiling scenario: 2x_aa (keep_msaa)");
+        } else {
+            const uint32_t zero = 0;
+            std::memcpy(membase + 0x827D7834u, &zero, 4);
+            REXLOG_INFO("Tiling scenario: no_aa");
         }
         sr::ApplyStartupGraphics(sr::GetHwProfile().weak_gpu());
 
 #ifdef _WIN32
         // Commit the zero region before installing the handler, so near-null
-        // reads never fault in the first place.
-        g_guest_base = reinterpret_cast<uint64_t>(runtime_->memory()->virtual_membase());
-        InitNullZeroRegion(runtime_->memory()->virtual_membase());
-        InitNullObjectPage(runtime_->memory()->virtual_membase());
+        // reads never fault in the first place. Installed last, after the
+        // SDK's handler.
+        g_guest_base = reinterpret_cast<uint64_t>(membase);
+        InitNullZeroRegion(membase);
+        InitNullObjectPage(membase);
         g_main_thread_id = GetCurrentThreadId();
-        AddVectoredExceptionHandler(1, NullPageHandler);
+        if (!null_page_handler_) null_page_handler_ = AddVectoredExceptionHandler(0, NullPageHandler);
 #endif
         // Code and script mods start once the executable is in memory.
-        wml::Start(runtime_->memory()->virtual_membase());
+        wml::Start(membase);
         // Online fair play: modded or not, cheat-tool watch, online notices.
-        sr::StartOnlineIntegrity(exe_dir);
+        sr::StartOnlineIntegrity(sr::AppRoot());
         // Discord status ("Playing Saints Reborn", what and how long).
-        sr::StartDiscordPresence(exe_dir, runtime_->memory()->virtual_membase());
-
-        spdlog::default_logger()->flush();
-
-        // Connect the GPU presenter to the window.
-        auto* gs = runtime_->graphics_system();
-        if (gs && gs->presenter()) {
-            if (!fps_overlay_.Initialize(window_.get(), gs->provider(), gs->presenter())) {
-                REXLOG_WARN("Frame rate counter unavailable");
-            }
-            // Text from native mods is drawn by the same overlay.
-            wml::SetOverlayTextListener([this](bool shown) {
-                app_context().CallInUIThread([this, shown]() { fps_overlay_.SetModTextVisible(shown); });
-            });
-            // Photo mode's panel is drawn in the mod text window: up while photo mode is on.
-            sr::photo::SetPanelListener([this](bool on) {
-                app_context().CallInUIThread([this, on]() {
-                    fps_overlay_.SetModTextVisible(on || !wml::OverlayText().empty());
-                });
-            });
-            wml::SetOverlayBeamsListener([this](bool shown) {
-                app_context().CallInUIThread([this, shown]() { fps_overlay_.SetBeamsVisible(shown); });
-            });
-            window_->SetPresenter(gs->presenter());
-            // PC settings rows in the game's options menu (options_menu.cpp).
-            sr::OptionsHost host;
-            host.is_fullscreen = [this]() { return fullscreen_.load(); };
-            host.set_fullscreen = [this](bool fs) {
-                app_context().CallInUIThread([this, fs]() {
-                    if (!window_) return;
-                    window_->SetFullscreen(fs);
-                    fullscreen_ = window_->IsFullscreen();
-                });
-            };
-            host.fps_counter_shown = [this]() { return fps_shown_.load(); };
-            host.set_fps_counter = [this](bool on) {
-                app_context().CallInUIThread([this, on]() {
-                    if (fps_overlay_.IsVisible() != on) fps_overlay_.Toggle();
-                    fps_shown_ = fps_overlay_.IsVisible();
-                });
-            };
-            sr::SetOptionsHost(std::move(host));
-            // FPS counter from the options menu: a file named "show_fps".
-            if (FILE* ff = std::fopen("show_fps", "rb")) {
-                std::fclose(ff);
-                app_context().CallInUIThread([this]() {
-                    if (!fps_overlay_.IsVisible()) fps_overlay_.Toggle();
-                    fps_shown_ = fps_overlay_.IsVisible();
-                });
-            }
-            if (sr::world_studio::EditorHostEnabled()) {
-                app_context().CallInUIThread([this]() { fps_overlay_.SetStudioGizmoVisible(true); });
-            }
-        } else {
-            REXLOG_ERROR("No presenter available to connect to window");
-        }
-
-        app_context().CallInUIThreadDeferred([this]() {
-            // 1 ms Windows timer resolution (as most PC games do). The game's
-            // own Sleep calls (guest 82716020 -> KeDelayExecutionThread ->
-            // ::Sleep) otherwise round up to the default 15.6 ms tick since
-            // Windows 10 2004 (per-process resolution); only the sampling
-            // profiler raised it before. Same idea as the SR2 Juiced Patch's
-            // "wait properly" fix. File "timer_resolution_default" = off.
-            {
-                FILE* f = std::fopen("timer_resolution_default", "rb");
-                if (f) {
-                    std::fclose(f);
-                    REXLOG_INFO("Timer resolution: Windows default (timer_resolution_default)");
-                } else {
-                    using TimeBeginPeriod = unsigned(__stdcall*)(unsigned);
-                    HMODULE winmm = LoadLibraryW(L"winmm.dll");
-                    auto tbp = winmm ? reinterpret_cast<TimeBeginPeriod>(GetProcAddress(winmm, "timeBeginPeriod")) : nullptr;
-                    const unsigned r = tbp ? tbp(1) : 1u;
-                    REXLOG_INFO("Timer resolution: 1 ms {}", r == 0 ? "set" : "NOT set");
-                }
-            }
-            auto main_thread = runtime_->PrepareModuleLaunch();
-            // Persistent shader / pipeline cache (dist\cache\shaders): pipelines
-            // compiled in earlier sessions are created at startup instead of
-            // the first time something new is drawn (missing surfaces for a
-            // few frames and hitches while flying into new areas). The first
-            // start with it only records them. File "shader_cache.off" = off.
-            if (main_thread) {
-                auto* gs = runtime_->graphics_system();
-                FILE* off = std::fopen("shader_cache.off", "rb");
-                if (off) std::fclose(off);
-                if (gs && !off) {
-                    const auto cache_dir = rex::filesystem::GetExecutableFolder() / "cache";
-                    const auto t0 = std::chrono::steady_clock::now();
-                    gs->InitializeShaderStorage(cache_dir, 0x545107D1u, true);
-                    REXLOG_INFO("Shader cache: {} (loaded in {:.0f} ms)", cache_dir.string(),
-                                std::chrono::duration<double, std::milli>(
-                                    std::chrono::steady_clock::now() - t0).count());
-                }
-                main_thread->Resume();
-            }
-            if (!main_thread) {
-                REXLOG_ERROR("Failed to launch module");
-                app_context().QuitFromUIThread();
-                return;
-            }
-
-            module_thread_ = std::thread([this, main_thread = std::move(main_thread)]() mutable {
-                main_thread->Wait(0, 0, 0, nullptr);
-                REXLOG_INFO("Execution complete");
-                if (!shutting_down_.load(std::memory_order_acquire)) {
-                    app_context().CallInUIThread([this]() {
-                        app_context().QuitFromUIThread();
-                    });
-                }
-            });
-        });
-
-        return true;
+        sr::StartDiscordPresence(sr::AppRoot(), membase);
+        return rex::Ok();
     }
 
-    void OnClosing(rex::ui::UIEvent& e) override {
-        (void)e;
-        REXLOG_INFO("Window closing, shutting down...");
+    // The game ended on its own: close, as the console would go back to the
+    // dashboard (no restart prompt).
+    void OnTitleExit(rex::kernel::TitleExitReason reason) override {
+        REXLOG_INFO("Execution complete ({})", rex::kernel::GetTitleExitReasonName(reason));
+        RequestShutdown();
+    }
+
+    void OnStop() override {
+        REXLOG_INFO("Shutting down...");
 #ifdef SR_PGO_GEN
         __llvm_profile_write_file();
         REXLOG_INFO("PGO: profile written");
 #endif
-        shutting_down_.store(true, std::memory_order_release);
-        // Shutdown watchdog: closing waits for the game's main thread to end;
+        // Shutdown watchdog: closing waits for the game's threads to end;
         // when a game or mod thread is stuck in a wait it never does, and the
         // process lived on in the background without a window. After 5 s the
         // process is ended for good.
@@ -998,39 +848,71 @@ public:
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
             TerminateProcess(GetCurrentProcess(), 0);
         }).detach();
-        if (runtime_ && runtime_->kernel_state()) {
-            runtime_->kernel_state()->TerminateTitle();
-        }
-        app_context().QuitFromUIThread();
-    }
-
-    void OnDestroy() override {
-        sr::StopPerfMonitor();
-        sr::StopProfiler();
         wml::SetOverlayTextListener(nullptr);
         wml::SetOverlayBeamsListener(nullptr);
+        sr::photo::SetPanelListener(nullptr);
+        TitleApp::OnStop();
+#ifdef _WIN32
+        if (null_page_handler_) {
+            RemoveVectoredExceptionHandler(null_page_handler_);
+            null_page_handler_ = nullptr;
+        }
+#endif
+    }
+
+    void OnShutdown() override {
+        sr::StopPerfMonitor();
+        sr::StopProfiler();
         fps_overlay_.Shutdown();
-        if (window_) {
-            window_->SetPresenter(nullptr);
+        ui_listener_.Reset();
+    }
+
+    // UI events (the window) and input events (keys, mouse) on the UI thread.
+    void OnUIEvent(const rex::ui::UIEvent& event) override {
+        // The arrow is hidden while the game has focus (the mouse moves the
+        // camera) and shows again when the window loses it.
+        if (event.GetType() == rex::ui::UIEvent::Type::kFocus && !sr::world_studio::EditorHostEnabled()) {
+            GetInput().SetPointerMode(GetUI().IsFocused() ? rex::PointerMode::kHidden : rex::PointerMode::kFree);
         }
-        if (module_thread_.joinable()) {
-            module_thread_.join();
+    }
+
+    // F11 toggles between fullscreen and windowed, F1 shows the frame rate,
+    // F10 cycles the frame rate cap (30/60/90/120/off).
+    void OnInputEvent(rex::InputEvent& event) override {
+        if (event.type == rex::InputEvent::Type::kWheel) {
+            sr::AddMouseWheel(event.scroll_y > 0 ? 1 : event.scroll_y < 0 ? -1 : 0);
+            sr::world_studio::AddMouseWheel(event.scroll_y);
+            return;
         }
-        if (window_) {
-            window_->RemoveListener(this);
+        if (event.type != rex::InputEvent::Type::kKeyDown || event.repeat) return;
+        if (event.key == rex::VirtualKey::kF11) {
+            const bool fullscreen = sr::GetSetting("ui.fullscreen") == "true";
+            sr::SetSetting("ui.fullscreen", fullscreen ? "false" : "true");
+            event.handled = true;
+        } else if (event.key == rex::VirtualKey::kF1) {
+            fps_overlay_.Toggle();
+            fps_shown_ = fps_overlay_.IsVisible();
+            event.handled = true;
+        } else if (event.key == rex::VirtualKey::kF10) {
+            fps_overlay_.ShowNotice(sr::CycleFpsCap());
+            event.handled = true;
         }
-        window_.reset();
-        runtime_.reset();
     }
 
 private:
-    std::unique_ptr<rex::Runtime> runtime_;
-    std::unique_ptr<rex::ui::Window> window_;
+    rex::ScopeGuard ui_listener_;
     sr::FpsOverlay fps_overlay_;
-    std::atomic<bool> fullscreen_{false};
     std::atomic<bool> fps_shown_{false};
-    std::thread module_thread_;
-    std::atomic<bool> shutting_down_{false};
+    // Startup values logged once the log file is open (OnInit).
+    int gpu_adapter_ = -1;
+    const char* live_reason_ = nullptr;
+    int res_scale_ = 1;
+    uint64_t texture_soft_mb_ = 0, texture_hard_mb_ = 0;
+    int ram_cache_mb_ = 0;
+    bool high_base_taken_ = false;
+#ifdef _WIN32
+    void* null_page_handler_ = nullptr;
+#endif
 };
 
-XE_DEFINE_WINDOWED_APP(saintsrow, SaintsRowApp::Create)
+REX_TITLE_APP(SaintsRowApp)

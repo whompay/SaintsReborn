@@ -14,11 +14,8 @@ what was changed and why.
 
 ## Recompiler configuration
 
-`config/saintsrow_manifest.toml`:
+`project/saintsrow_manifest.toml` (the build runs the recompiler with it):
 
-- **ABI helpers.** Addresses of the compiler's register save/restore routines,
-  which the recompiler needs in order to translate function prologues and
-  epilogues.
 - **Extra functions.** Nineteen small functions (mostly C++ adjustor thunks and
   virtual-call forwarders) are only reached through vtables, so static analysis
   does not find them. They are listed explicitly; without them, those virtual

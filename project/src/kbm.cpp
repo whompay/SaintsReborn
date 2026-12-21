@@ -60,20 +60,21 @@
 #include <cstring>
 #include <mutex>
 
-#include <rex/input/input.h>
-#include <rex/logging.h>
-#include <rex/ppc/function.h>
+#include <rex/logging/log_category.h>
+#include <rex/xam/input.h>
+
+#include "exports.h"
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #endif
 
-namespace rex::kernel::xam {
-extern uint32_t XamInputGetState_entry(uint32_t user_index, uint32_t flags,
-                                       ppc_ptr_t<rex::input::X_INPUT_STATE> input_state);
-}
 
 namespace sr {
 // Character creator or pause menu open (read by the World Studio bridge,
@@ -83,7 +84,22 @@ std::atomic<bool> g_studio_menu_active{false};
 
 namespace {
 
-using namespace rex::input;
+using rex::xam::X_INPUT_STATE;
+// Controller buttons (X_INPUT_GAMEPAD_BUTTON).
+constexpr uint16_t X_INPUT_GAMEPAD_DPAD_UP = rex::xam::kXInputGamepadDPadUp;
+constexpr uint16_t X_INPUT_GAMEPAD_DPAD_DOWN = rex::xam::kXInputGamepadDPadDown;
+constexpr uint16_t X_INPUT_GAMEPAD_DPAD_LEFT = rex::xam::kXInputGamepadDPadLeft;
+constexpr uint16_t X_INPUT_GAMEPAD_DPAD_RIGHT = rex::xam::kXInputGamepadDPadRight;
+constexpr uint16_t X_INPUT_GAMEPAD_START = rex::xam::kXInputGamepadStart;
+constexpr uint16_t X_INPUT_GAMEPAD_BACK = rex::xam::kXInputGamepadBack;
+constexpr uint16_t X_INPUT_GAMEPAD_LEFT_THUMB = rex::xam::kXInputGamepadLeftThumb;
+constexpr uint16_t X_INPUT_GAMEPAD_RIGHT_THUMB = rex::xam::kXInputGamepadRightThumb;
+constexpr uint16_t X_INPUT_GAMEPAD_LEFT_SHOULDER = rex::xam::kXInputGamepadLeftShoulder;
+constexpr uint16_t X_INPUT_GAMEPAD_RIGHT_SHOULDER = rex::xam::kXInputGamepadRightShoulder;
+constexpr uint16_t X_INPUT_GAMEPAD_A = rex::xam::kXInputGamepadA;
+constexpr uint16_t X_INPUT_GAMEPAD_B = rex::xam::kXInputGamepadB;
+constexpr uint16_t X_INPUT_GAMEPAD_X = rex::xam::kXInputGamepadX;
+constexpr uint16_t X_INPUT_GAMEPAD_Y = rex::xam::kXInputGamepadY;
 
 #ifdef _WIN32
 bool GameHasFocus() {
@@ -473,10 +489,14 @@ void sr::AddMouseWheel(int delta) {
 // Unattended benchmark (file "autobench", see AutoBench below): button presses it needs.
 static uint16_t AutoBenchButtons(uint8_t* base);
 
-PPC_FUNC_IMPL(__imp__XamInputGetState) {
+// XamInputGetState: the SDK's own (the real controllers), then the keyboard
+// and mouse on top.
+SR_EXPORT_RAW(__imp__XamInputGetState) {
   const uint32_t user_index = ctx.r3.u32;
   const uint32_t state_addr = ctx.r5.u32;
-  HostToGuestFunction<rex::kernel::xam::XamInputGetState_entry>(ctx, base);
+  static PPCFunc* const sdk_get_state = sr::SdkExport(rex::kernel::ExportModule::kXAM, "XamInputGetState");
+  if (!sdk_get_state) return;
+  sdk_get_state(ctx, base);
 #ifdef _WIN32
   static bool base_logged = false;
   if (!base_logged) {
