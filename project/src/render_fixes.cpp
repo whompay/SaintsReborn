@@ -264,8 +264,28 @@ constexpr uint32_t kRenderConfigCount = 9;
 
 }  // namespace
 
+// At its end 82183008 picks the config table the renderer uses (pointer
+// 0x8370D674, read by ~25 functions) from the frame size: up to 640 x 480 the
+// SD table (0x827D72B8), up to 1280 x 720 the HD table (kRenderConfigs), and
+// for a wider frame (21:9 = 1680) none: the pointer stays 0, every pass reads
+// its config from address 0 and its resolves come out empty ("Resolve region
+// 0 <= x < 1680 is outside the surface pitch 0"): black 3D world, issues #24,
+// #44. The HD table is set before the call; the game still overwrites it for
+// the frames it knows.
+constexpr uint32_t kRenderConfigTable = 0x8370D674;
 extern "C" void __imp__sub_82183008(PPCContext& ctx, uint8_t* base);
 PPC_FUNC(sub_82183008) {
+    const uint32_t table_before = Rd32(base, kRenderConfigTable);
+    Wr32(base, kRenderConfigTable, kRenderConfigs);
+    struct TableLog {
+        uint8_t* base;
+        uint32_t before;
+        ~TableLog() {
+            REXLOG_INFO("Render configs: table {:08X} (was {:08X}, HD {:08X}) for the {}x{} frame",
+                        Rd32(base, kRenderConfigTable), before, kRenderConfigs,
+                        sr::AspectFrameWidth() > 0 ? sr::AspectFrameWidth() : 1280, sr::FrameHeight());
+        }
+    } table_log{base, table_before};
     static const bool keep_tiling = FileExists("msaa_tiling");
     if (!keep_tiling) {
         // Config 0 is the normal 1x single-tile one; copy its full-screen rect.
@@ -1784,8 +1804,11 @@ PPC_FUNC(sub_82128848) {
             }
             std::string pool;
             for (uint32_t off = 0; off < 0x40; off += 4) pool += std::format(" {:08X}", Rd32(base, 0x838B4D90 + off));
-            REXLOG_INFO("MEMORY guest physical: used {} MB of 512, reserved {} MB | city page pool:{}",
-                        uint64_t(used) * 4096 >> 20, uint64_t(reserved_bytes) >> 20, pool);
+            // direct3d pool (section 8b): +40 used, +56 size (full = frame textures at address 0).
+            REXLOG_INFO("MEMORY guest physical: used {} MB of 512, reserved {} MB | city page pool:{} | direct3d pool "
+                        "used {} of {} KB",
+                        uint64_t(used) * 4096 >> 20, uint64_t(reserved_bytes) >> 20, pool,
+                        Rd32(base, 0x827DD558 + 40) >> 10, Rd32(base, 0x827DD558 + 56) >> 10);
             // The detailed-chunk mempools picked by 8211D940 (max 2 detailed
             // chunks): 0x827DD37C, 0x827DD3C0, 0x827DD438, and 0x827DD48C.
             if (mem_lines <= 3) {
@@ -2224,10 +2247,64 @@ uint32_t extra = 0;  // the third pool object, 0 = none
 constexpr uint32_t kChunk0 = 0x827DD37C, kChunk1 = 0x827DD3C0;
 }  // namespace chunk_pool
 
+// 8b. Room for a wider frame (21:9, section 9). The game's frame-sized
+//     textures (three scene copies and the depth copy that shares its memory
+//     with the 960 x 960 shadow map) come from the fixed "direct3d" pool
+//     (0x827DD558, 82184260 allocates it at 821848F4: 0x1EAD410 = 30.68 MB),
+//     which a 1280 x 720 frame fills to within 46 KB. At 1680 x 720 the last
+//     one no longer fits: the pool hands out address 0, the depth and shadow
+//     resolves go to address 0 ("Resolve region 0 <= x < 1680 is outside the
+//     surface pitch 0") and the 3D world is black (issues #24, #44). A frame
+//     bigger than 1280 x 720 makes the block bigger by four times the growth
+//     of one 32-bit frame texture (rows and lines aligned to 32), plus 512 KB.
+namespace d3d_pool {
+constexpr uint32_t kPool = 0x827DD558;
+constexpr uint32_t kSize = 0x01EAD410;        // the game's literal (lis 490 / ori 54288)
+constexpr uint32_t kCallReturn = 0x821848F8;  // after the bl 82716618 at 821848F4
+uint32_t size = 0;                            // enlarged block size, 0 = the game's
+uint32_t Extra() {
+    const int w = sr::AspectFrameWidth(), h = sr::FrameHeight();
+    if (w <= 0 || h <= 0) return 0;
+    auto bytes = [](uint64_t x, uint64_t y) { return ((x + 31) & ~31ull) * ((y + 31) & ~31ull) * 4; };
+    const uint64_t normal = bytes(1280, 720), want = bytes(uint64_t(w), uint64_t(h));
+    if (want <= normal) return 0;
+    return uint32_t(((want - normal) * 4 + 0x80000 + 0xFFFF) & ~0xFFFFull);
+}
+}  // namespace d3d_pool
+
 extern "C" void __imp__sub_82716618(PPCContext& ctx, uint8_t* base);
+PPC_FUNC(sub_82716618) {
+    const bool d3d_call = uint32_t(ctx.lr) == d3d_pool::kCallReturn;
+    const uint32_t extra = (d3d_call && ctx.r3.u32 == d3d_pool::kSize && !d3d_pool::size) ? d3d_pool::Extra() : 0;
+    if (d3d_call && !extra)
+        REXLOG_INFO("Direct3d pool: {} KB as the game asks (frame {}x{}, size {:08X}, {})", ctx.r3.u32 >> 10,
+                    sr::AspectFrameWidth(), sr::FrameHeight(), ctx.r3.u32,
+                    ctx.r3.u32 != d3d_pool::kSize ? "not the expected size" : "no extra needed");
+    if (extra) {
+        const uint64_t r[3] = {ctx.r4.u64, ctx.r5.u64, ctx.r6.u64};
+        ctx.r3.u64 = uint64_t(d3d_pool::kSize) + extra;
+        __imp__sub_82716618(ctx, base);
+        REXLOG_INFO("Direct3d pool: {} KB for the {}x{} frame ({} KB more) {}", (d3d_pool::kSize + extra) >> 10,
+                    sr::AspectFrameWidth(), sr::FrameHeight(), extra >> 10,
+                    ctx.r3.u32 ? std::format("at {:08X}", ctx.r3.u32) : std::string("NOT available, the game's size"));
+        if (ctx.r3.u32) {
+            d3d_pool::size = d3d_pool::kSize + extra;
+            return;
+        }
+        ctx.r3.u64 = d3d_pool::kSize;
+        ctx.r4.u64 = r[0]; ctx.r5.u64 = r[1]; ctx.r6.u64 = r[2];
+    }
+    __imp__sub_82716618(ctx, base);
+}
+
 extern "C" void __imp__sub_82184260(PPCContext& ctx, uint8_t* base);
 PPC_FUNC(sub_82184260) {
     __imp__sub_82184260(ctx, base);
+    // 8b: the pool object got the game's size; it owns the bigger block.
+    if (d3d_pool::size && Rd32(base, d3d_pool::kPool + 56) == d3d_pool::kSize) {
+        Wr32(base, d3d_pool::kPool + 56, d3d_pool::size);
+        if (Rd32(base, d3d_pool::kPool + 64) == d3d_pool::kSize) Wr32(base, d3d_pool::kPool + 64, d3d_pool::size);
+    }
     if (FileExists("chunk_pool_off") || chunk_pool::extra) return;
     const uint64_t saved[7] = {ctx.r3.u64, ctx.r4.u64, ctx.r5.u64, ctx.r6.u64, ctx.r7.u64, ctx.r8.u64, ctx.r9.u64};
     const uint32_t size = Rd32(base, chunk_pool::kChunk1 + 56);
