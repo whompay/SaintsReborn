@@ -378,7 +378,7 @@ if ! done_stamp sdk "$SDK_KEY"; then
   run cmake -S "$SDK_SRC" -B "$SDK_BDIR" -G "Ninja Multi-Config" "${CMAKE_COMMON[@]}" \
     -DCMAKE_C_FLAGS=-march=x86-64-v2 -DCMAKE_CXX_FLAGS=-march=x86-64-v2 -DCMAKE_CXX_STANDARD=23 \
     "-DCMAKE_CONFIGURATION_TYPES=Debug;Release;RelWithDebInfo" -DCMAKE_DEFAULT_BUILD_TYPE=Release \
-    -DCMAKE_INSTALL_PREFIX="$SDK_INSTALL" ${PGO_ARGS[@]+"${PGO_ARGS[@]}"}
+    -DCMAKE_INSTALL_PREFIX="$SDK_INSTALL" -DREX_PHYSICAL_OFFSET_IN_CODE=ON ${PGO_ARGS[@]+"${PGO_ARGS[@]}"}
   run cmake --build "$SDK_BDIR" --target install --config Release -j "$JOBS"
   mark_stamp sdk "$SDK_KEY"
 else
