@@ -230,7 +230,7 @@ PPC_FUNC(sub_824A1318) {
     using native_geom::u32; using native_geom::u8;
     const int mode = nn::Mode();
     if (mode == 0) { __imp__sub_824A1318(ctx, base); return; }
-    ctx.fpscr.disableFlushMode();
+    ctx.fpscr.DisableFlushMode();
     const u32 out = ctx.r3.u32, start = ctx.r4.u32, p = ctx.r5.u32;
     if (mode == 2) {
         static thread_local uint32_t tick = 0;
@@ -267,7 +267,7 @@ PPC_FUNC(sub_824A1220) {
     using native_geom::u32; using native_geom::u8;
     const int mode = nn::Mode();
     if (mode == 0) { __imp__sub_824A1220(ctx, base); return; }
-    ctx.fpscr.disableFlushMode();
+    ctx.fpscr.DisableFlushMode();
     const double d = nn::Dist(base, ctx.r3.u32, ctx.r4.u32);
     if (mode == 2) {
         static thread_local uint32_t tick = 0;
@@ -286,7 +286,7 @@ PPC_FUNC(sub_824AC0E0) {
     using native_geom::u32; using native_geom::u8;
     const int mode = nn::Mode();
     if (mode == 0) { __imp__sub_824AC0E0(ctx, base); return; }
-    ctx.fpscr.disableFlushMode();
+    ctx.fpscr.DisableFlushMode();
     const u32 r = nn::Inside(base, ctx.r3.u32, ctx.r4.u32);
     if (mode == 2) {
         static thread_local uint32_t tick = 0;

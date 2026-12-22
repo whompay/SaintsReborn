@@ -1,0 +1,164 @@
+From b11bf472893a7f0b9b2be20928cb95edfe64002f Mon Sep 17 00:00:00 2001
+From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 20:27:44 -0700
+Subject: [PATCH 3/6] Saints Reborn: XamCreateEnumeratorHandle returns an empty
+ list
+
+Port of the v0.10 patch's src/kernel/xam/xam_enum.cpp change, with its
+heap overflow fixed. Upstream still returns X_ERROR_INVALID_PARAMETER.
+
+The arguments are (user, app id, open message, close message, private
+size, item count, flags, out handle). The guest block is the 24-byte
+X_KENUMERATOR followed by private_size bytes that belong to the title:
+XamGetPrivateEnumStructureFromHandle hands it the block, and it writes
+its request at block + 24. The v0.10 patch took the private size for the
+item size and allocated no private block, so the title wrote past its
+enumerator into neighbouring objects. Here it goes to CreateEnumerator as
+extra_size (at most 1 MiB); the item size is not part of the call and is
+set to 1 (nothing in v0.15 reads it).
+
+Saints Row's two callers (generated code):
+- Marketplace offer check, sub_8265CBB8: app 0xFC, messages
+  0x58039/0x5803A, 212 private bytes (string, +200, +204, and at +208 a
+  XamAlloc buffer of 50 * 215 + 8 bytes), 50 items of 208 bytes; then
+  XamEnumerate (10400-byte buffer) and NtClose. Before, it waited for
+  this check forever before joining an invite.
+- XMP list, sub_826594B8 (reached from sub_822B1680): app 0xFA, messages
+  0x70026/0x70027, 5544 private bytes that it zeroes, 32 items of 820
+  bytes, then XMsgInProcessCall 0x70025. Stock v0.15 refused the handle,
+  so the title never got there.
+
+Nothing is served, so every list is empty: XamEnumerate reports no more
+items, like a console that finds no offers. The Marketplace app frees
+its scratch buffer when the enumerator closes; no app runs here, so the
+buffer is freed at the first enumerate (app 0xFC, open message 0x58039
+only). A candidate for upstream.
+---
+ src/xam/xam_enum.cpp | 94 +++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 89 insertions(+), 5 deletions(-)
+
+diff --git a/src/xam/xam_enum.cpp b/src/xam/xam_enum.cpp
+index 8a7d9983..f161a494 100644
+--- a/src/xam/xam_enum.cpp
++++ b/src/xam/xam_enum.cpp
+@@ -17,8 +17,10 @@
+ #include <rex/ppc/call.h>
+ #include "xam/xam_ui.h"
+ #include <rex/logging/log_category.h>
++#include "xam/categories.h"
+ #include <rex/ppc/hook.h>
+ #include <rex/memory/mapped_ptr.h>
++#include <rex/kernel/guest_allocator.h>
+ #include <rex/kernel/thread_registry.h>
+ #include <rex/types.h>
+ #include <rex/kernel/title_runtime.h>
+@@ -29,7 +31,10 @@
+ #include <rex/platform.h>
+ #endif
+ 
++#include <algorithm>
+ #include <format>
++#include <memory>
++#include <utility>
+ #include "xam/xam_bodies.h"
+ 
+ namespace rex {
+@@ -104,11 +109,90 @@ u32 XamEnumerate_entry(u32 handle, u32 flags, MappedVoid buffer, [[maybe_unused]
+   return result;
+ }
+ 
+-u32 XamCreateEnumeratorHandle_entry([[maybe_unused]] u32 unk1, [[maybe_unused]] u32 unk2,
+-                                    [[maybe_unused]] u32 unk3, [[maybe_unused]] u32 unk4,
+-                                    [[maybe_unused]] u32 unk5, [[maybe_unused]] u32 unk6,
+-                                    [[maybe_unused]] u32 unk7, [[maybe_unused]] u32 unk8) {
+-  return kernel::X_ERROR_INVALID_PARAMETER;
++namespace {
++
++// The XDK's Marketplace offer enumerator (app 0xFC, open message 0x58039)
++// keeps a XamAlloc scratch buffer for the app at offset 208 of its private
++// block, and the app frees it when the enumerator closes. No app runs here.
++constexpr u32 kMarketplaceApp = 0xFC;
++constexpr u32 kMarketplaceOffersOpenMessage = 0x58039;
++constexpr u32 kMarketplaceScratchOffset = 208;
++// Larger private blocks are refused: the size is added to the guest block size.
++constexpr u32 kMaxPrivateSize = 1024 * 1024;
++
++void FreeMarketplaceScratch(u8* private_block) {
++  auto* slot = reinterpret_cast<be_u32*>(private_block + kMarketplaceScratchOffset);
++  const u32 address = *slot;
++  if (!address) {
++    return;
++  }
++  *slot = 0;
++  if (!CurrentXAM().FreeHeap(address)) {
++    CurrentTitle().workspace.Free(address);
++  }
++}
++
++}  // namespace
++
++// XamCreateEnumeratorHandle(user, app id, open message, close message, private
++// size, item count, flags, out handle). Titles' own XOnline and XMP wrappers
++// use it for lists served by a system app. The guest block is the
++// X_KENUMERATOR followed by private_size bytes that belong to the title: it
++// finds them with XamGetPrivateEnumStructureFromHandle (block + 24) and writes
++// its request there. Saints Row: the Marketplace offer check (app 0xFC,
++// messages 0x58039/0x5803A, 212 private bytes, 50 items of 208 bytes,
++// sub_8265CBB8) and the XMP list (app 0xFA, messages 0x70026/0x70027, 5544
++// private bytes that it zeroes, 32 items of 820 bytes, sub_826594B8).
++// Nothing is served here, so the list is empty: XamEnumerate then reports no
++// more items, like a console that finds no offers. (It failed before, and
++// Saints Row waited for the offer check forever before joining an invite.)
++// The Marketplace scratch buffer is freed at the first enumerate, since no
++// app uses it (Saints Row: 50 * 215 + 8 bytes per check).
++// Saints Reborn: ported from the v0.10 patch (src/kernel/xam/xam_enum.cpp),
++// which took the private size for the item size and gave the title no
++// private block, so the title wrote past its enumerator.
++u32 XamCreateEnumeratorHandle_entry(u32 user_index, u32 app_id, u32 open_message, u32 close_message,
++                                    u32 private_size, u32 item_count, u32 flags,
++                                    MappedU32 out_handle) {
++  if (!out_handle || private_size > kMaxPrivateSize) {
++    return kernel::X_ERROR_INVALID_PARAMETER;
++  }
++  // Set once the block exists. The writer only runs while the object, and so its block, lives.
++  auto marketplace_block = std::make_shared<u8*>(nullptr);
++  kernel::X_HANDLE handle = kernel::kXInvalidHandleValue;
++  void* private_block = nullptr;
++  auto result = CreateEnumerator(
++      &handle, EnumeratorInit{user_index, app_id, open_message, close_message, flags},
++      EnumeratorObject(std::max<u32>(item_count, 1), 1,
++                       [marketplace_block](u32, u8*, u32* written_count) -> u32 {
++                         if (u8* block = std::exchange(*marketplace_block, nullptr)) {
++                           FreeMarketplaceScratch(block);
++                         }
++                         if (written_count) {
++                           *written_count = 0;
++                         }
++                         return kernel::X_ERROR_NO_MORE_FILES;
++                       }),
++      private_size, &private_block);
++  if (result == kernel::X_STATUS_NO_MEMORY) {
++    return kernel::X_ERROR_NOT_ENOUGH_MEMORY;
++  }
++  if (kernel::XFAILED(result)) {
++    return result;
++  }
++  if (app_id == kMarketplaceApp && open_message == kMarketplaceOffersOpenMessage &&
++      private_size >= kMarketplaceScratchOffset + sizeof(be_u32)) {
++    *marketplace_block = static_cast<u8*>(private_block);
++  }
++  *out_handle = handle;
++  static int logged = 0;
++  if (logged++ < 10) {
++    REXXAM_INFO(
++        "XamCreateEnumeratorHandle(user {}, app {:X}, messages {:X}/{:X}, {} per enumerate, "
++        "{}-byte private block): empty list",
++        user_index, app_id, open_message, close_message, item_count, private_size);
++  }
++  return kernel::X_ERROR_SUCCESS;
+ }
+ 
+ u32 XamGetPrivateEnumStructureFromHandle_entry(u32 handle, MappedU32 out_object_ptr) {
+-- 
+2.55.0.windows.5
+

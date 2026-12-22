@@ -1,5 +1,6 @@
 //! Install / update: get the source, the game files, build the ReXGlue SDK,
-//! recompile default.xex and build the game, then put everything in dist.
+//! build the game (the game build recompiles default.xex first), then put
+//! everything in dist.
 //! Every step is skipped when its inputs have not changed, so pressing
 //! Install again after a failure (or an update) only redoes what is needed.
 
@@ -9,6 +10,7 @@ use crate::online;
 use crate::platform::{self, EXE};
 use crate::report::{Reporter, capture, ninja_progress, run};
 use crate::tools::{self, Toolchain};
+use crate::update;
 use anyhow::{Context, Result, bail};
 use sha1::{Digest, Sha1};
 use std::fs;
@@ -36,6 +38,12 @@ pub struct Options {
     pub force: bool,
     /// Optional Epic Online Services folder (developers only).
     pub eos: Option<PathBuf>,
+    /// The repository branch to build (--branch); None keeps the install's
+    /// own choice (setup-branch.txt) or main.
+    pub branch: Option<String>,
+    /// Run from the command line: a newer Setup it fetches for itself runs in
+    /// its place and this one waits for it.
+    pub cli: bool,
 }
 
 pub fn is_install_folder(d: &Path) -> bool {
@@ -144,7 +152,10 @@ pub fn run_all(r: &Reporter, o: &Options) -> Result<String> {
     #[cfg(windows)]
     platform::ensure_vc_runtime(r, &downloads)?;
 
-    let updated = get_source(r, &tc, &dir)?;
+    let branch = update::branch(&dir, o.branch.as_deref())?;
+    let updated = get_source(r, &tc, &dir, &branch)?;
+    update::remember_branch(&dir, &branch);
+    update::ensure_current_setup(r, &dir, &downloads, o.cli)?;
     let dist = dir.join("dist");
     let build = dir.join("build");
     let ready = dist.join("saintsrow.exe").exists() && dist.join("WhompaysModLoader.exe").exists();
@@ -178,12 +189,12 @@ pub fn sdk_only(r: &Reporter, root: &Path, accept_license: bool) -> Result<Strin
     fs::create_dir_all(&stamps.0)?;
     let jobs = jobs().to_string();
     let (sdk_src, sdk_install) = (build.join("rexglue-sdk"), build.join("sdk"));
-    build_sdk(r, &tc, root, &stamps, &sdk_src, &sdk_install, &jobs, None)?;
+    build_sdk(r, &tc, root, &stamps, &sdk_src, &sdk_install, &jobs)?;
     let rexglue = host_rexglue(r, &tc, &sdk_src, &sdk_install, &build, &jobs)?;
     let mut c = tc.env.command(&rexglue);
     c.arg("--help");
     let _ = crate::report::run_code(r, &mut c, &mut |_: &str| {});
-    for dll in ["rexruntime.dll", "rexgpu-xenos.dll"] {
+    for dll in ["rexkernel.dll", "rexxam.dll", "rexgpu-xenos-d3d12.dll"] {
         fsx::require(&sdk_install.join("bin").join(dll), dll)?;
     }
     Ok(format!("SDK and recompiler built: {}", rexglue.display()))
@@ -213,7 +224,7 @@ fn finish(r: &Reporter, o: &Options, dir: &Path) {
 }
 
 /// Returns true when the source changed (new install or new patches).
-fn get_source(r: &Reporter, tc: &Toolchain, dir: &Path) -> Result<bool> {
+fn get_source(r: &Reporter, tc: &Toolchain, dir: &Path, branch: &str) -> Result<bool> {
     let git = |args: &[&str]| {
         let mut c = tc.env.command(&tc.git);
         c.arg("-C").arg(dir).args(args);
@@ -221,6 +232,11 @@ fn get_source(r: &Reporter, tc: &Toolchain, dir: &Path) -> Result<bool> {
     };
     if is_install_folder(dir) {
         r.status("Downloading the latest Saints Reborn patches");
+        if branch != config::BRANCH {
+            r.log(format!(
+                "Following the branch {branch} (--branch main goes back)."
+            ));
+        }
         let is_repo = dir.join(".git").is_dir();
         if is_repo {
             clear_git_locks(r, dir);
@@ -240,7 +256,7 @@ fn get_source(r: &Reporter, tc: &Toolchain, dir: &Path) -> Result<bool> {
         }
         run(
             r,
-            git(&["fetch", "--depth", "1", config::REPO_URL, config::BRANCH]),
+            git(&["fetch", "--depth", "1", config::REPO_URL, branch]),
             "Downloading the update",
             |_| {},
         )
@@ -256,7 +272,7 @@ fn get_source(r: &Reporter, tc: &Toolchain, dir: &Path) -> Result<bool> {
         }
         run(
             r,
-            git(&["checkout", "-f", "-B", config::BRANCH, "FETCH_HEAD"]),
+            git(&["checkout", "-f", "-B", branch, "FETCH_HEAD"]),
             "Applying the update",
             |_| {},
         )?;
@@ -284,7 +300,7 @@ fn get_source(r: &Reporter, tc: &Toolchain, dir: &Path) -> Result<bool> {
         "--depth",
         "1",
         "--branch",
-        config::BRANCH,
+        branch,
         config::REPO_URL,
     ])
     .arg(&tmp);
@@ -343,7 +359,6 @@ fn build_game(
     let sdk_src = build.join("rexglue-sdk");
     let sdk_install = build.join("sdk");
     let game_build = build.join("game");
-    let generated = build.join("generated");
     fs::create_dir_all(&build)?;
     fs::create_dir_all(&dist)?;
     let stamps = Stamps(build.join("stamps"));
@@ -362,8 +377,11 @@ fn build_game(
         fsx::remove_dir(&sdk_src.join("out"))?;
         fsx::remove_dir(&sdk_install)?;
         fsx::remove_dir(&build.join("host"))?;
+        // Recompiled code of SDK v0.10 (v0.15 writes it from the game build).
+        fsx::remove_dir(&build.join("generated"))?;
         stamps.clear("sdk");
         stamps.clear("codegen");
+        stamps.clear("game");
         stamps.mark("toolchain", config::TOOLCHAIN_ID)?;
     }
 
@@ -379,42 +397,23 @@ fn build_game(
 
     // ---- ReXGlue SDK
     let commit = sdk_commit(root);
-    let pgo = root.join("pgo");
-    let game_pgo = pgo.join("saintsrow.profdata");
+    let game_pgo = root.join("pgo").join("saintsrow.profdata");
     let eos = o
         .eos
         .clone()
         .filter(|e| e.join("SDK").join("Include").join("eos_sdk.h").is_file());
-    let sdk_key = build_sdk(
-        r,
-        tc,
-        root,
-        &stamps,
-        &sdk_src,
-        &sdk_install,
-        &jobs,
-        eos.as_deref(),
-    )?;
+    let sdk_key = build_sdk(r, tc, root, &stamps, &sdk_src, &sdk_install, &jobs)?;
 
-    // ---- recompile default.xex
-    let manifest = root.join("config").join("saintsrow_manifest.toml");
-    let codegen_key = format!("{sdk_key} {}", sha1_file(&manifest)?);
-    if !stamps.done("codegen", &codegen_key) {
-        let rexglue = host_rexglue(r, tc, &sdk_src, &sdk_install, &build, &jobs)?;
-        r.status("Recompiling default.xex (PowerPC -> C++)");
-        let mut c = tc.env.command(&rexglue);
-        c.arg("codegen")
-            .arg(&manifest)
-            .arg("--ignore-stamp")
-            .current_dir(root);
-        run(r, c, "Recompiling default.xex", |_| {})?;
-        stamps.mark("codegen", &codegen_key)?;
-    } else {
-        r.log("Recompiled code already generated - skipping.");
+    // ---- the game. Its build recompiles default.xex first (rexglue codegen)
+    // and redoes that by itself when the manifest or the game changes.
+    // A new SDK: start the game build over, so the code is generated again by
+    // the new recompiler and nothing built against the old SDK is kept.
+    // (Marked at once: a build that stops half way goes on from there.)
+    if !stamps.done("game", &sdk_key) {
+        fsx::remove_dir(&game_build)?;
+        stamps.mark("game", &sdk_key)?;
     }
-
-    // ---- the game
-    r.status("Building Saints Reborn (compiles ~34,000 functions; 10-60 minutes)");
+    r.status("Building Saints Reborn (recompiles default.xex first; 10-60 minutes)");
     let mut c = tc.env.command(&tc.cmake);
     c.arg("-S")
         .arg(root.join("project"))
@@ -422,15 +421,29 @@ fn build_game(
         .arg(&game_build)
         .args(["-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release"]);
     c.args(common_cmake_args(tc));
-    c.arg(format!("-DSR_GENERATED_DIR={}", cm(&generated)));
+    c.arg(format!(
+        "-Drexglue_DIR={}",
+        cm(&sdk_install.join("lib").join("cmake").join("rexglue"))
+    ));
+    // Only this folder's SDK: never one another install registered with CMake.
+    c.arg("-DCMAKE_FIND_PACKAGE_NO_PACKAGE_REGISTRY=ON");
+    if cfg!(not(windows)) {
+        // The SDK's rexglue is a Windows program here: codegen runs one built
+        // for this PC.
+        let rexglue = host_rexglue(r, tc, &sdk_src, &sdk_install, &build, &jobs)?;
+        c.arg(format!("-DSR_REXGLUE_TOOL={}", cm(&rexglue)));
+    }
     c.arg(format!("-DSR_CPU_LEVEL={cpu}"));
-    if game_pgo.exists() {
+    if game_pgo.exists() && pgo_matches(root) {
         c.arg("-DSR_PGO=use")
             .arg(format!("-DSR_PGO_PROFILE={}", cm(&game_pgo)));
     }
-    if let Some(e) = &eos {
-        c.arg(format!("-DSR_EOS={}", cm(e)));
-    }
+    // Always set: a build folder configured with an Epic SDK once would
+    // otherwise keep it.
+    c.arg(format!(
+        "-DSR_EOS={}",
+        eos.as_deref().map(cm).unwrap_or_default()
+    ));
     c.env("REXSDK", &sdk_install);
     run(r, c, "Configuring the game build", |_| {})?;
     let mut c = tc.env.command(&tc.cmake);
@@ -439,6 +452,7 @@ fn build_game(
     run(r, c, "Building the game", |l| progress_line(r, l))?;
 
     // ---- dist
+    keep_v010(r, root, &dist);
     r.status("Copying the game to dist");
     copy_to_dist(r, root, &game_build, &sdk_install, &dist, eos.as_deref())
         .context("Could not copy the game to dist. If Saints Reborn is running, close it and press Install again")?;
@@ -476,23 +490,28 @@ fn build_sdk(
     sdk_src: &Path,
     sdk_install: &Path,
     jobs: &str,
-    eos: Option<&Path>,
 ) -> Result<String> {
     let commit = sdk_commit(root);
-    let patch = root.join("patches").join("rexglue-sdk.patch");
+    let series = sdk_patch_series(root)?;
     let gpu_pgo = root.join("pgo").join("rexgpu.profdata");
-    let mut sdk_key = format!("{commit} {} {}", sha1_file(&patch)?, config::TOOLCHAIN_ID);
-    if gpu_pgo.exists() {
-        sdk_key += &format!(" {}", sha1_file(&gpu_pgo)?);
+    let gpu_pgo = (gpu_pgo.exists() && pgo_matches(root)).then_some(gpu_pgo);
+    let mut series_key = String::new();
+    for (topic, patches) in &series {
+        for p in patches {
+            let name = p.file_name().unwrap_or_default().to_string_lossy();
+            series_key += &format!("{topic}/{name} {}\n", sha1_file(p)?);
+        }
     }
-    if let Some(e) = eos {
-        sdk_key += &format!(" eos={}", e.display());
+    let series_key = crate::report::hex(&Sha1::digest(series_key.as_bytes()));
+    let mut sdk_key = format!("{commit} {series_key} {}", config::TOOLCHAIN_ID);
+    if let Some(g) = &gpu_pgo {
+        sdk_key += &format!(" {}", sha1_file(g)?);
     }
     if stamps.done("sdk", &sdk_key) {
         r.log("ReXGlue SDK already built - skipping.");
         return Ok(sdk_key);
     }
-    prepare_sdk_source(r, tc, sdk_src, &commit, &patch)?;
+    prepare_sdk_source(r, tc, sdk_src, &commit, &series)?;
     r.status("Building the ReXGlue SDK (about 5-20 minutes)");
     let bdir = sdk_src.join("out").join("build").join("saintsreborn");
     let mut c = tc.env.command(&tc.cmake);
@@ -510,15 +529,9 @@ fn build_sdk(
         "-DCMAKE_DEFAULT_BUILD_TYPE=Release",
     ]);
     c.arg(format!("-DCMAKE_INSTALL_PREFIX={}", cm(sdk_install)));
-    if gpu_pgo.exists() {
+    if let Some(g) = &gpu_pgo {
         c.arg("-DREX_GPU_PGO=use")
-            .arg(format!("-DREX_GPU_PGO_PROFILE={}", cm(&gpu_pgo)));
-    }
-    if let Some(e) = eos {
-        c.arg(format!(
-            "-DREX_EOS_SDK_INCLUDE={}",
-            cm(&e.join("SDK").join("Include"))
-        ));
+            .arg(format!("-DREX_GPU_PGO_PROFILE={}", cm(g)));
     }
     run(r, c, "Configuring the ReXGlue SDK", |_| {})?;
     let mut c = tc.env.command(&tc.cmake);
@@ -527,8 +540,45 @@ fn build_sdk(
         .args(["--target", "install", "--config", "Release", "-j", jobs]);
     run(r, c, "Building the ReXGlue SDK", |l| progress_line(r, l))?;
     stamps.mark("sdk", &sdk_key)?;
-    stamps.clear("codegen");
     Ok(sdk_key)
+}
+
+/// The SDK patch series of the source: (topic folder, its patches), both in
+/// name order, which is the order they are applied in.
+fn sdk_patch_series(root: &Path) -> Result<Vec<(String, Vec<PathBuf>)>> {
+    let dir = root.join("patches").join("rexglue-sdk");
+    let mut series = Vec::new();
+    for topic in sorted_entries(&dir)? {
+        if !topic.is_dir() {
+            continue;
+        }
+        let patches: Vec<PathBuf> = sorted_entries(&topic)?
+            .into_iter()
+            .filter(|p| {
+                p.extension()
+                    .is_some_and(|x| x.eq_ignore_ascii_case("patch"))
+            })
+            .collect();
+        let name = topic.file_name().unwrap_or_default().to_string_lossy();
+        series.push((name.into_owned(), patches));
+    }
+    Ok(series)
+}
+
+/// The entries of a folder in name order.
+fn sorted_entries(dir: &Path) -> Result<Vec<PathBuf>> {
+    let rd = fs::read_dir(dir).with_context(|| format!("could not read {}", dir.display()))?;
+    let mut v: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    v.sort();
+    Ok(v)
+}
+
+/// The profiles in pgo\ fit only the clang that recorded them, which
+/// pgo\llvm_version.txt names; with any other one the build goes without PGO.
+fn pgo_matches(root: &Path) -> bool {
+    let recorded = fsx::read_text(&root.join("pgo").join("llvm_version.txt")).unwrap_or_default();
+    // A file saved by Notepad starts with a byte order mark.
+    recorded.trim_start_matches('\u{feff}').trim() == config::LLVM_VERSION
 }
 
 fn progress_line(r: &Reporter, line: &str) {
@@ -576,61 +626,69 @@ fn prepare_sdk_source(
     tc: &Toolchain,
     sdk_src: &Path,
     commit: &str,
-    patch: &Path,
+    series: &[(String, Vec<PathBuf>)],
 ) -> Result<()> {
     let git = |args: &[&str]| {
         let mut c = tc.env.command(&tc.git);
         c.arg("-C").arg(sdk_src).args(args);
         c
     };
+    // A clone made for another SDK version is made again: checkout leaves the
+    // submodule folders the old version had (v0.15 dropped eight and renamed
+    // thirdparty/vulkan-headers to Vulkan-Headers), and the SDK's configure
+    // stops on any thirdparty folder it does not know.
+    if sdk_src.join(".git").is_dir() {
+        clear_git_locks(r, sdk_src);
+        if sdk_clone_is_stale(tc, sdk_src, commit) {
+            r.status("Removing the ReXGlue SDK download of another SDK version");
+            fsx::remove_dir(sdk_src)?;
+        }
+    }
     if !sdk_src.join(".git").is_dir() {
         r.status("Downloading the ReXGlue SDK");
+        let clone = || {
+            let mut c = tc.env.command(&tc.git);
+            c.args(["clone", "-c", "core.autocrlf=false", config::SDK_REPO])
+                .arg(sdk_src);
+            c
+        };
         fsx::remove_dir(sdk_src)?;
-        let mut c = tc.env.command(&tc.git);
-        c.args(["clone", "-c", "core.autocrlf=false", config::SDK_REPO])
-            .arg(sdk_src);
-        run(r, c, "Downloading the ReXGlue SDK", |_| {})
-            .context("Check your internet connection.")?;
+        // A second try when the connection drops during the long download.
+        if run(r, clone(), "Downloading the ReXGlue SDK", |_| {}).is_err() {
+            r.check()?;
+            fsx::remove_dir(sdk_src)?;
+            r.log("The download stopped; trying once more.");
+            run(r, clone(), "Downloading the ReXGlue SDK", |_| {})
+                .context("Check your internet connection.")?;
+        }
     }
     clear_git_locks(r, sdk_src);
+    // A patch series an earlier run stopped in the middle of.
+    stop_am(tc, sdk_src);
     r.status(format!(
         "Checking out ReXGlue SDK {} and its dependencies",
         short(commit)
     ));
-    if run(
-        r,
-        git(&[
-            "-c",
-            "advice.detachedHead=false",
-            "checkout",
-            "--force",
-            commit,
-        ]),
-        "git checkout",
-        |_| {},
-    )
-    .is_err()
-    {
+    let checkout = [
+        "-c",
+        "advice.detachedHead=false",
+        "checkout",
+        "--force",
+        "-B",
+        "saints-reborn/sdk",
+        commit,
+    ];
+    if run(r, git(&checkout), "git checkout", |_| {}).is_err() {
+        // A clone made for an older SDK version does not have the commit yet.
         run(
             r,
-            git(&["fetch", "origin"]),
+            git(&["fetch", "--tags", "origin"]),
             "Downloading the ReXGlue SDK update",
             |_| {},
         )?;
-        run(
-            r,
-            git(&[
-                "-c",
-                "advice.detachedHead=false",
-                "checkout",
-                "--force",
-                commit,
-            ]),
-            "git checkout",
-            |_| {},
-        )?;
+        run(r, git(&checkout), "git checkout", |_| {})?;
     }
-    // Files an older patch added (checkout --force leaves them).
+    // Files an older version of the patches added (checkout --force leaves them).
     let _ = capture(&mut git(&[
         "clean",
         "-fdq",
@@ -639,6 +697,9 @@ fn prepare_sdk_source(
         "src",
         "resources",
         "cmake",
+        "tools",
+        "tests",
+        "docs",
     ]));
     if run(
         r,
@@ -666,21 +727,86 @@ fn prepare_sdk_source(
     #[cfg(windows)]
     fix_mspack_links(sdk_src);
 
-    r.status("Applying the Saints Row patch to the SDK");
-    let patch_s = patch.to_string_lossy().into_owned();
-    if capture(&mut git(&["apply", "--check", &patch_s])).is_some() {
-        run(
-            r,
-            git(&["apply", "--whitespace=nowarn", &patch_s]),
-            "Applying the SDK patch",
-            |_| {},
-        )?;
-    } else if capture(&mut git(&["apply", "--reverse", "--check", &patch_s])).is_some() {
-        r.log("Patch already applied.");
-    } else {
-        bail!("The SDK patch does not apply. Delete the build folder and press Install again.");
+    // One commit per patch, made with the patch's own date, so the SDK commit
+    // is the same on every PC: no signing, no hooks, Setup's own committer
+    // whatever the PC's git settings are.
+    let no_hooks = sdk_src.with_file_name("git-no-hooks");
+    fs::create_dir_all(&no_hooks)?;
+    let hooks = format!("core.hooksPath={}", no_hooks.display());
+    for (topic, patches) in series {
+        if patches.is_empty() {
+            continue;
+        }
+        r.status(format!(
+            "Applying the Saints Row SDK patches: {topic} ({})",
+            patches.len()
+        ));
+        let mut c = git(&[
+            "-c",
+            "commit.gpgSign=false",
+            "-c",
+            &hooks,
+            "-c",
+            "user.name=Saints Reborn setup",
+            "-c",
+            "user.email=setup@saintsreborn.invalid",
+            "am",
+            "--keep-cr",
+            "--whitespace=nowarn",
+            "--committer-date-is-author-date",
+        ]);
+        c.args(patches)
+            .env("GIT_COMMITTER_NAME", "Saints Reborn setup")
+            .env("GIT_COMMITTER_EMAIL", "setup@saintsreborn.invalid")
+            .env_remove("GIT_COMMITTER_DATE");
+        if run(r, c, "Applying the SDK patches", |_| {}).is_err() {
+            stop_am(tc, sdk_src);
+            bail!(
+                "The SDK patches in {topic} do not apply. Delete the build folder and press Install again."
+            );
+        }
     }
     Ok(())
+}
+
+/// True when the SDK clone lacks `commit`, or has a thirdparty folder that
+/// `commit` does not have (a submodule of another SDK version).
+fn sdk_clone_is_stale(tc: &Toolchain, sdk_src: &Path, commit: &str) -> bool {
+    let mut c = tc.env.command(&tc.git);
+    c.arg("-C").arg(sdk_src);
+    c.args(["ls-tree", "--name-only", commit, "--", "thirdparty/"]);
+    let Some(known) = capture(&mut c) else {
+        return true;
+    };
+    let known: Vec<&str> = known.lines().collect();
+    let Ok(rd) = fs::read_dir(sdk_src.join("thirdparty")) else {
+        return false;
+    };
+    for e in rd.flatten() {
+        let name = format!("thirdparty/{}", e.file_name().to_string_lossy());
+        if e.path().is_dir() && !known.contains(&name.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Ends a `git am` that stopped half way (an earlier run, or one that just
+/// failed), so the next run starts clean.
+fn stop_am(tc: &Toolchain, sdk_src: &Path) {
+    let rebase = sdk_src.join(".git").join("rebase-apply");
+    if !rebase.exists() {
+        return;
+    }
+    let am = |arg: &str| {
+        let mut c = tc.env.command(&tc.git);
+        c.arg("-C").arg(sdk_src).args(["am", arg]);
+        c
+    };
+    if capture(&mut am("--abort")).is_none() {
+        let _ = capture(&mut am("--quit"));
+    }
+    let _ = fsx::remove_dir(&rebase);
 }
 
 /// Clears locks a killed or crashed git run left in `repo` (see
@@ -778,9 +904,9 @@ fn host_rexglue(
     find_file(&host, "rexglue").context("The recompiler was built but not found")
 }
 
-const LINUX_DEPS: &str = "Building programs for this PC needs the C++ standard library headers. Install them \
-    (Debian/Ubuntu: sudo apt install build-essential, Fedora: sudo dnf install gcc-c++, Arch: sudo pacman -S \
-    base-devel) and press Install again";
+const LINUX_DEPS: &str = "Building programs for this PC needs the C++ standard library headers of GCC 13 or \
+    newer. Install them (Debian/Ubuntu: sudo apt install build-essential, on Ubuntu 22.04 also g++-13; Fedora: \
+    sudo dnf install gcc-c++; Arch: sudo pacman -S base-devel) and press Install again";
 
 fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
     for e in fs::read_dir(dir).ok()?.flatten() {
@@ -1027,6 +1153,73 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// The first update from the ReXGlue SDK v0.10 build keeps that game in
+/// dist-v0.10, so a player whose PC has trouble with the new build can still
+/// play the old one. Its programs, core parts, mods and settings are copied;
+/// the game files and map packs are hard links to dist's (no second 6 GB, and
+/// deleting dist-v0.10 never touches dist). v0.10 keeps its saves in
+/// dist\game, and small files such as those are copies, so the two games'
+/// saves stay apart (the new build copies them into dist\user once).
+fn keep_v010(r: &Reporter, root: &Path, dist: &Path) {
+    let keep = root.join("dist-v0.10");
+    let v010 = dist.join("rexruntime.dll").exists() && !dist.join("rexkernel.dll").exists();
+    if !v010 || keep.exists() {
+        return;
+    }
+    r.status("Keeping the v0.10 game in dist-v0.10");
+    let linked =
+        |name: &str| name.eq_ignore_ascii_case("game") || name.eq_ignore_ascii_case("maps");
+    let skipped = |name: &str, dir: bool| {
+        let n = name.to_lowercase();
+        (dir && (n == "user" || n == "logs")) || (!dir && n.ends_with(".log"))
+    };
+    let result = (|| -> Result<u64> {
+        let mut copied = 0;
+        let mut files = 0;
+        fs::create_dir_all(&keep)?;
+        for e in fs::read_dir(dist)? {
+            let e = e?;
+            let name = e.file_name().to_string_lossy().into_owned();
+            let ty = e.file_type()?;
+            if ty.is_symlink() || skipped(&name, ty.is_dir()) {
+                continue;
+            }
+            let dest = keep.join(&name);
+            if ty.is_dir() && linked(&name) {
+                copied += fsx::link_tree(r, &e.path(), &dest, 4 << 20)?;
+            } else if ty.is_dir() {
+                fsx::copy_tree(r, &e.path(), &dest, &|n, d| skipped(n, d), &mut files)?;
+            } else {
+                copied += fs::copy(e.path(), &dest)?;
+            }
+        }
+        Ok(copied)
+    })();
+    match result {
+        Ok(_) => {
+            let _ = fsx::write_text(
+                &keep.join("README-v0.10.txt"),
+                "Saints Reborn as it was before the update to ReXGlue SDK v0.15, kept by Setup.\n\
+                 Play it with WhompaysModLoader.exe (or saintsrow.exe) in this folder if the new \
+                 build has trouble on your PC. It uses its own saves (game\\B13EBABEBABEBABE here).\n\
+                 Delete this folder when you no longer need it: the game files in it are links \
+                 to dist\\game, so deleting it frees about 1 GB and leaves dist as it is.\n",
+            );
+            r.log(format!(
+                "The v0.10 game is kept in {} (Start menu: Saints Reborn (v0.10)); \
+                 delete that folder when you no longer need it.",
+                keep.display()
+            ));
+        }
+        Err(e) => {
+            r.log(format!(
+                "Could not keep the v0.10 game ({e:#}); the update goes on without it."
+            ));
+            let _ = fsx::remove_dir(&keep);
+        }
+    }
+}
+
 fn copy_to_dist(
     r: &Reporter,
     root: &Path,
@@ -1035,7 +1228,24 @@ fn copy_to_dist(
     dist: &Path,
     eos: Option<&Path>,
 ) -> Result<()> {
+    // The online pack files describe the runtime in dist, which changes now:
+    // gone until the online step (the build's own runtime and co-op DLL are
+    // Epic-less).
+    for f in ["online_pack.txt", "online_pack_wanted.txt"] {
+        let _ = fs::remove_file(dist.join(f));
+    }
+    // The mod loader first: it is the program most often still open.
+    fs::copy(
+        game_build.join("WhompaysModLoader.exe"),
+        dist.join("WhompaysModLoader.exe"),
+    )?;
     fs::copy(game_build.join("saintsrow.exe"), dist.join("saintsrow.exe"))?;
+    // The SDK's modules (rexkernel.dll, rexgpu-xenos-d3d12.dll, SDL3.dll, ...),
+    // which the game build also put next to saintsrow.exe. rexruntime.dll and
+    // rexgpu-xenos.dll were the runtime of SDK v0.10 and are not used any more.
+    for old in ["rexruntime.dll", "rexgpu-xenos.dll"] {
+        let _ = fs::remove_file(dist.join(old));
+    }
     for e in fs::read_dir(sdk_install.join("bin"))? {
         let p = e?.path();
         if p.extension()
@@ -1045,10 +1255,6 @@ fn copy_to_dist(
             fs::copy(&p, dist.join(p.file_name().unwrap()))?;
         }
     }
-    fs::copy(
-        game_build.join("WhompaysModLoader.exe"),
-        dist.join("WhompaysModLoader.exe"),
-    )?;
 
     // Whompay's Mod Loader: the mods folder, bundled mods and examples (off by default).
     let mods = dist.join("mods");
@@ -1126,6 +1332,12 @@ fn copy_to_dist(
         if e.join("eos.ini").exists() {
             fs::copy(e.join("eos.ini"), coop.join("eos.ini"))?;
         }
+        // The Epic part of the online layer, which saintsrow.exe loads from
+        // its own folder (the online pack's copy for other builds).
+        fs::copy(
+            game_build.join("SaintsRebornOnline.dll"),
+            dist.join("SaintsRebornOnline.dll"),
+        )?;
     }
     Ok(())
 }

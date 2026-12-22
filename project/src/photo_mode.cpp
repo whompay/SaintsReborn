@@ -18,12 +18,9 @@
 #include <shlobj.h>
 #include <wincodec.h>
 
-#include <rex/audio/audio_system.h>
-#include <rex/chrono/clock.h>
-#include <rex/logging.h>
-#include <rex/ppc/function.h>
-#include <rex/runtime.h>
-#include <rex/system/kernel_state.h>
+#include <rex/chrono.h>
+#include <rex/kernel/title_runtime.h>
+#include <rex/logging/log_category.h>
 
 #include <algorithm>
 #include <atomic>
@@ -139,6 +136,12 @@ std::atomic<bool> g_active{false};
 std::atomic<bool> g_pending{false};
 std::atomic<bool> g_menu_gone{false};
 std::function<void(bool)> g_panel_listener;  // the pause menu's closing (co-op menu Start pulse) is over
+// Called and replaced under this lock, so clearing it at shutdown waits for a call in progress.
+std::mutex g_panel_listener_mutex;
+void CallPanelListener(bool on) {
+  std::lock_guard<std::mutex> lock(g_panel_listener_mutex);
+  if (g_panel_listener) g_panel_listener(on);
+}
 std::chrono::steady_clock::time_point g_pending_since{};
 
 struct Pad {
@@ -201,18 +204,16 @@ void SetAudioPaused(bool pause) {
   static bool paused = false;
   if (paused == pause) return;
   paused = pause;
-  auto* runtime = REX_KERNEL_STATE() ? REX_KERNEL_STATE()->emulator() : nullptr;
-  auto* audio = runtime ? static_cast<rex::audio::AudioSystem*>(runtime->audio_system()) : nullptr;
-  if (!audio) return;
+  if (!REX_RUNTIME()) return;
   // Pause waits for the audio thread: never block the game thread on it.
-  std::thread([audio, pause] {
-    if (pause) audio->Pause(); else audio->Resume();
+  std::thread([pause] {
+    if (auto* runtime = REX_RUNTIME()) runtime->SetAudioPaused(pause);
   }).detach();
 }
 
 template <class F>
 F GpuFunction(const char* name) {
-  HMODULE gpu = GetModuleHandleW(L"rexgpu-xenos.dll");
+  HMODULE gpu = GetModuleHandleW(L"rexgpu-xenos-d3d12.dll");
   return gpu ? reinterpret_cast<F>(reinterpret_cast<void*>(GetProcAddress(gpu, name))) : nullptr;
 }
 void SendLook(const float* v) {
@@ -366,7 +367,7 @@ void Start(uint8_t* base) {
   g_saved_fixed_flag = PPC_LOAD_U8(kFixedStepFlag);
   const float rate = ReadF32(base, kFixedStepRate);
   g_saved_fixed_rate = std::isfinite(rate) && rate > 0 && rate < 100000 ? rate : 30.0f;
-  g_saved_scalar = rex::chrono::Clock::guest_time_scalar();
+  g_saved_scalar = rex::Clock::GetGuestTimeScalar();
   if (!(g_saved_scalar > 0.0) || g_saved_scalar > 100.0) g_saved_scalar = 1.0;
   Trace("start: saved divisor %.3f fixed %d rate %.1f scalar %.4f, look from %s", g_saved_divisor, int(g_saved_fixed_flag),
         g_saved_fixed_rate, g_saved_scalar, g_base_from_mod ? "a mod" : "neutral");
@@ -384,7 +385,7 @@ void Start(uint8_t* base) {
   g_capture_wait = false;
   g_trace_frames = 0;
   g_active.store(true);
-  if (g_panel_listener) g_panel_listener(true);
+  CallPanelListener(true);
   Trace("start: active");
   Notice("Photo mode", 1.5);
   REXLOG_INFO("Photo mode: on (camera {:.1f} {:.1f} {:.1f}, fov {:.0f}, look from {})", g_pos.x, g_pos.y, g_pos.z,
@@ -396,14 +397,14 @@ void Stop(uint8_t* base, const char* why) {
   WriteF32(base, kTimeDivisor, g_saved_divisor);
   PPC_STORE_U8(kFixedStepFlag, g_saved_fixed_flag);
   WriteF32(base, kFixedStepRate, g_saved_fixed_rate);
-  rex::chrono::Clock::set_guest_time_scalar(g_saved_scalar);
+  rex::Clock::SetGuestTimeScalar(g_saved_scalar);
   PPC_STORE_U8(kHudVisible, g_saved_hud);
   WriteF32(base, kCamera + 188, g_fov_game);
   SetAudioPaused(false);
   // Back to the mods' look (or none).
   float last[kLookCount];
   if (wml::LastLook(last)) SendLook(last); else SendLook(nullptr);
-  if (g_panel_listener) g_panel_listener(false);
+  CallPanelListener(false);
   REXLOG_INFO("Photo mode: off ({})", why);
   Trace("stop: %s", why);
 }
@@ -515,7 +516,7 @@ void Update(uint8_t* base) {
       g_capture_since = now;
       g_flash_at = now;
     } else {
-      Notice("Photos need the updated rexgpu-xenos.dll", 3.0);
+      Notice("Photos need the updated rexgpu-xenos-d3d12.dll", 3.0);
     }
   }
   std::memcpy(g_prev_keys, keys, sizeof(keys));
@@ -580,7 +581,10 @@ void Update(uint8_t* base) {
 
 void BuildPanel();
 
-void SetPanelListener(std::function<void(bool)> listener) { g_panel_listener = std::move(listener); }
+void SetPanelListener(std::function<void(bool)> listener) {
+  std::lock_guard<std::mutex> lock(g_panel_listener_mutex);
+  g_panel_listener = std::move(listener);
+}
 
 void MenuGone() {
   Trace("pause menu: closed for good");
@@ -641,7 +645,7 @@ void Step(uint8_t* base) {
   WriteF32(base, kTimeDivisor, 100000.0f);  // game time stands still
   PPC_STORE_U8(kFixedStepFlag, 1);
   WriteF32(base, kFixedStepRate, 1000000.0f);
-  rex::chrono::Clock::set_guest_time_scalar(0.0001);
+  rex::Clock::SetGuestTimeScalar(0.0001);
   PPC_STORE_U8(kHudVisible, 0);
   WriteCamera(base);
 }

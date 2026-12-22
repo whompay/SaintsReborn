@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "mod_list.h"
+#include "saintsrow_config.h"
 
 struct PPCContext;
 struct lua_State;
@@ -19,9 +20,9 @@ using HostFunction = void (*)(PPCContext& ctx, uint8_t* base);
 // Guest memory base (address 0), set by Start.
 extern uint8_t* g_guest_base;
 
-// Host pointer of a guest address (the 0xE0000000+ range sits 4 KB further up).
+// Host pointer of a guest address (see SrHostOffset for the 0xE0000000+ range).
 inline uint8_t* GuestPointer(uint32_t address) {
-  return g_guest_base + address + (address >= 0xE0000000u ? 0x1000u : 0u);
+  return g_guest_base + address + SrHostOffset(address);
 }
 
 uint8_t ReadU8(uint32_t address);

@@ -156,7 +156,7 @@ PPC_FUNC(sub_8262A5D8) {
     using namespace native_geom;
     const int mode = Mode();
     if (mode == 0) { __imp__sub_8262A5D8(ctx, base); return; }
-    ctx.fpscr.disableFlushMode();
+    ctx.fpscr.DisableFlushMode();
     if (mode == 2) {
         static thread_local uint32_t tick = 0;
         if ((++tick & 15) == 0) {
@@ -179,7 +179,7 @@ PPC_FUNC(sub_824A00D0) {
     using namespace native_geom;
     const int mode = Mode();
     if (mode == 0) { __imp__sub_824A00D0(ctx, base); return; }
-    ctx.fpscr.disableFlushMode();
+    ctx.fpscr.DisableFlushMode();
     const u32 r = BoxPlanes<16>(base, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
     if (mode == 2) {
         static thread_local uint32_t tick = 0;
@@ -192,7 +192,7 @@ PPC_FUNC(sub_824A01E8) {
     using namespace native_geom;
     const int mode = Mode();
     if (mode == 0) { __imp__sub_824A01E8(ctx, base); return; }
-    ctx.fpscr.disableFlushMode();
+    ctx.fpscr.DisableFlushMode();
     const u32 r = BoxPlanes<20>(base, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
     if (mode == 2) {
         static thread_local uint32_t tick = 0;
@@ -268,7 +268,7 @@ PPC_FUNC(sub_824B64D0) {
     using namespace native_geom;
     const int mode = ExtraMode();
     if (mode == 0) { __imp__sub_824B64D0(ctx, base); return; }
-    ctx.fpscr.disableFlushMode();
+    ctx.fpscr.DisableFlushMode();
     HeapDownFn(ctx, base);  // verify: covered by the offline harness (writes guest memory, no cheap replay)
 }
 
@@ -276,7 +276,7 @@ PPC_FUNC(sub_824B66A0) {
     using namespace native_geom;
     const int mode = ExtraMode();
     if (mode == 0) { __imp__sub_824B66A0(ctx, base); return; }
-    ctx.fpscr.disableFlushMode();
+    ctx.fpscr.DisableFlushMode();
     const u32 S = kHeapS, heap = S + 0x18010u;
     const u32 r1 = ctx.r1.u32;
     const u64 e29 = ctx.r29.u64, e30 = ctx.r30.u64, e31 = ctx.r31.u64, elr = ctx.lr;
@@ -339,7 +339,7 @@ inline u32 SortLess(PPCContext& ctx, u8* b, u32 a, u32 c) {
     const int32_t ka = int32_t((wa >> 11) & 3u), kc = int32_t((wc >> 11) & 3u);
     if (ka < kc) return 1;
     if (ka > kc) return 0;
-    ctx.fpscr.disableFlushMode();  // only on this path, like the original
+    ctx.fpscr.DisableFlushMode();  // only on this path, like the original
     return F(b, U(b, a) + 96) < F(b, U(b, c) + 96) ? 1u : 0u;  // blt: NaN -> 0
 }
 }  // namespace native_geom

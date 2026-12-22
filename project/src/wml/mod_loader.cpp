@@ -16,21 +16,23 @@
 #include <unordered_map>
 #include <vector>
 
-#include <rex/filesystem/devices/host_path_device.h>
-#include <rex/filesystem/vfs.h>
-#include <rex/cvar.h>
-#include <rex/logging.h>
+#include <rex/logging/log_category.h>
 #include <rex/ppc/context.h>
-#include <rex/ppc/func.h>
+#include <rex/ppc/recompiled_code.h>
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #endif
 
 #include <MinHook.h>
 
+#include "sr_settings.h"
 #include "wml.h"
 #include "wml_internal.h"
 
@@ -45,6 +47,7 @@ namespace fs = std::filesystem;
 fs::path g_mods_dir;
 std::vector<ModInfo> g_mods;  // enabled mods, in load order
 std::vector<std::string> g_core_ids;  // built-in parts (core folder), also in g_mods
+std::vector<fs::path> g_mounted;  // folders mounted over the game folder, first one wins
 std::mutex g_log_mutex;
 std::ofstream g_log_file;
 
@@ -60,8 +63,8 @@ bool g_minhook_ready = false;
 std::unordered_map<uint32_t, void*> g_hook_heads;
 
 void BuildFunctionMap() {
-  for (const PPCFuncMapping* m = PPCFuncMappings; m->host; ++m) {
-    g_function_map.emplace(static_cast<uint32_t>(m->guest), m->host);
+  for (const PPCFuncMapping* m = kPPCFuncMappings; m->host; ++m) {
+    g_function_map.emplace(static_cast<uint32_t>(m->address), m->host);
   }
 }
 
@@ -154,7 +157,15 @@ int ApiKeyPressed(int vk) { return KeyPressed(vk) ? 1 : 0; }
 // they are shown one under the other, so mods don't overwrite each other.
 std::mutex g_overlay_mutex;
 std::vector<std::pair<void*, std::string>> g_overlay_texts;
+// The app's listeners (main.cpp). Called and replaced under their lock, so
+// clearing one at shutdown waits for a call in progress on a mod thread.
+std::mutex g_listener_mutex;
 std::function<void(bool)> g_overlay_listener;
+
+void CallOverlayListener(bool shown) {
+  std::lock_guard<std::mutex> lock(g_listener_mutex);
+  if (g_overlay_listener) g_overlay_listener(shown);
+}
 
 bool AnyOverlayTextLocked() {
   for (const auto& t : g_overlay_texts) {
@@ -196,7 +207,7 @@ void ApiOverlayText(const char* text) {
       shown = AnyOverlayTextLocked();
     }
     Log("WML", shown ? "Mod text shown" : "Mod text hidden");
-    if (g_overlay_listener) g_overlay_listener(shown);
+    CallOverlayListener(shown);
   }
 }
 
@@ -214,7 +225,7 @@ bool g_beams_shown = false;
 typedef void (*RexWorldBeamsFunction)(const float* data, int count);
 RexWorldBeamsFunction WorldBeamsFunction() {
   static RexWorldBeamsFunction fn = [] {
-    HMODULE gpu = GetModuleHandleW(L"rexgpu-xenos.dll");
+    HMODULE gpu = GetModuleHandleW(L"rexgpu-xenos-d3d12.dll");
     auto f = gpu ? reinterpret_cast<RexWorldBeamsFunction>(GetProcAddress(gpu, "RexWorldBeamsCamera")) : nullptr;
     Log("WML", f ? "Beams: drawn in the 3D scene" : "Beams: drawn as an overlay");
     return f;
@@ -254,7 +265,10 @@ void ApiOverlayBeams(const float* data, int count) {
     if (shown && !g_beams_shown) { g_beams_shown = true; changed = true; }
     else if (!shown && g_beams_shown && count == 0) { g_beams_shown = false; changed = true; }
   }
-  if (changed && g_beam_listener) g_beam_listener(shown);
+  if (changed) {
+    std::lock_guard<std::mutex> lock(g_listener_mutex);
+    if (g_beam_listener) g_beam_listener(shown);
+  }
 }
 
 // Picture look (set_look): the GPU backend applies it at swap time
@@ -272,11 +286,11 @@ void ApiSetLook(const float* data, int count) {
   }
   static RexLookSettingsFunction fn = nullptr;
   if (!fn) {
-    HMODULE gpu = GetModuleHandleW(L"rexgpu-xenos.dll");
+    HMODULE gpu = GetModuleHandleW(L"rexgpu-xenos-d3d12.dll");
     fn = gpu ? reinterpret_cast<RexLookSettingsFunction>(GetProcAddress(gpu, "RexLookSettings")) : nullptr;
     if (!fn) {
       static bool logged = false;
-      if (!logged) Log("WML", "Look: the GPU backend has no RexLookSettings (update rexgpu-xenos.dll)");
+      if (!logged) Log("WML", "Look: the GPU backend has no RexLookSettings (update rexgpu-xenos-d3d12.dll)");
       logged = true;
     }
   }
@@ -286,13 +300,13 @@ void ApiSetLook(const float* data, int count) {
   static std::string aniso_before;
   const float aniso = on && count >= 14 ? data[13] : 0.0f;
   if (aniso >= 1.0f) {
-    if (!aniso_set) aniso_before = rex::cvar::GetFlagByName("anisotropic_override");
+    if (!aniso_set) aniso_before = sr::GetSetting("gpu.anisotropic_override");
     aniso_set = true;
     // override values: 1 = 1x, 2 = 2x, 3 = 4x, 4 = 8x, 5 = 16x
     const int level = aniso >= 16 ? 5 : aniso >= 8 ? 4 : aniso >= 4 ? 3 : aniso >= 2 ? 2 : 1;
-    rex::cvar::SetFlagByName("anisotropic_override", std::to_string(level));
+    sr::SetSetting("gpu.anisotropic_override", std::to_string(level));
   } else if (aniso_set) {
-    rex::cvar::SetFlagByName("anisotropic_override", aniso_before);
+    sr::SetSetting("gpu.anisotropic_override", aniso_before);
     aniso_set = false;
   }
 }
@@ -337,7 +351,8 @@ void StartNativeMod(const ModInfo& mod) {
     int result = init(&kApi, &loaded->info);
     if (result != 0) {
       Log(mod.name, PathToUtf8(dll.filename()) + " failed to initialise (" +
-                        std::to_string(result) + "); unloaded");
+                        std::to_string(result) + "); unloaded (a mod built for another version of the game refuses to " +
+                        "start; this game has mod API " + std::to_string(WML_API_VERSION) + ")");
       FreeLibrary(module);
       continue;
     }
@@ -435,10 +450,12 @@ int InstallHook(uint32_t guest_address, HostFunction hook, HostFunction* origina
   auto head_it = g_hook_heads.find(guest_address);
   void* head = head_it != g_hook_heads.end() ? head_it->second : reinterpret_cast<void*>(target);
   void* trampoline = nullptr;
-  if (MH_CreateHook(head, reinterpret_cast<void*>(hook), &trampoline) != MH_OK ||
-      (g_hook_batch ? MH_QueueEnableHook(head) : MH_EnableHook(head)) != MH_OK) {
-    char text[96];
-    std::snprintf(text, sizeof(text), "Hook failed at %08X", guest_address);
+  MH_STATUS status = MH_CreateHook(head, reinterpret_cast<void*>(hook), &trampoline);
+  if (status == MH_OK) status = g_hook_batch ? MH_QueueEnableHook(head) : MH_EnableHook(head);
+  if (status != MH_OK) {
+    char text[128];
+    std::snprintf(text, sizeof(text), "Hook failed at %08X (%s)", guest_address,
+                  MH_StatusToString(status));
     Log("WML", text);
     return -4;
   }
@@ -463,6 +480,7 @@ void TurnCamera(double radians) {
   }
 }
 void SetOverlayTextListener(std::function<void(bool)> listener) {
+  std::lock_guard<std::mutex> lock(g_listener_mutex);
   g_overlay_listener = std::move(listener);
 }
 bool OverlayBeams(std::vector<float>& out) {
@@ -484,7 +502,10 @@ bool GameCamera(float eye[3], float right[3], float up[3], float forward[3], flo
   if (!(fov >= 10.0f && fov <= 170.0f)) fov = 60.0f;
   return true;
 }
-void SetOverlayBeamsListener(std::function<void(bool)> listener) { g_beam_listener = std::move(listener); }
+void SetOverlayBeamsListener(std::function<void(bool)> listener) {
+  std::lock_guard<std::mutex> lock(g_listener_mutex);
+  g_beam_listener = std::move(listener);
+}
 
 // The game's own text over the view (online notices); shown with the mods'.
 void SetHostOverlayText(const std::string& text) {
@@ -508,7 +529,7 @@ void SetHostOverlayText(const std::string& text) {
     shown = AnyOverlayTextLocked();
     changed_visibility = before != shown;
   }
-  if (changed_visibility && g_overlay_listener) g_overlay_listener(shown);
+  if (changed_visibility) CallOverlayListener(shown);
 }
 
 std::vector<std::string> EnabledModIds() {
@@ -539,7 +560,7 @@ void SetChatVisible(bool visible) {
     shown = AnyOverlayTextLocked();
     changed_visibility = before != shown;
   }
-  if (changed_visibility && g_overlay_listener) g_overlay_listener(shown);
+  if (changed_visibility) CallOverlayListener(shown);
 }
 void SetKeysSuppressed(bool suppressed) { g_keys_suppressed.store(suppressed, std::memory_order_relaxed); }
 
@@ -648,8 +669,7 @@ void SetF(PPCContext& ctx, int i, double v) {
 // Public entry points
 // ---------------------------------------------------------------------------
 
-void Initialize(const fs::path& exe_dir, const fs::path& game_dir,
-                rex::filesystem::VirtualFileSystem* vfs, const std::string& game_mount_path) {
+std::vector<fs::path> Initialize(const fs::path& exe_dir, const fs::path& game_dir) {
   g_mods_dir = exe_dir / "mods";
   std::error_code ec;
   fs::create_directories(g_mods_dir, ec);
@@ -680,14 +700,15 @@ void Initialize(const fs::path& exe_dir, const fs::path& game_dir,
     Log("WML", "No mods enabled (use WhompaysModLoader.exe to turn mods on)");
   }
 
+  // Folders laid over the game files; the first one wins a conflict.
+  std::vector<fs::path> overlays;
   auto mount = [&](const fs::path& folder, const std::string& owner, const std::string& what) {
-    if (!vfs) return;
-    auto device =
-        std::make_unique<rex::filesystem::HostPathDevice>(game_mount_path, folder, true);
-    if (!device->Initialize() || !vfs->RegisterOverlayDevice(std::move(device))) {
+    std::error_code exists_error;
+    if (!fs::is_directory(folder, exists_error)) {
       Log(owner, "Could not mount " + what);
       return;
     }
+    overlays.push_back(folder);
     Log(owner, "Replacing game files from " + PathToUtf8(folder));
   };
 
@@ -704,6 +725,20 @@ void Initialize(const fs::path& exe_dir, const fs::path& game_dir,
   for (const auto& mod : g_mods)
     if (std::find(core_ids.begin(), core_ids.end(), mod.id) == core_ids.end()) player_mods.push_back(mod);
   StartFairCheck(player_mods, game_dir, g_mods_dir / ".cache");
+  return overlays;
+}
+
+void SetGameFileOverlays(std::vector<fs::path> folders) {
+  g_mounted = std::move(folders);
+}
+
+fs::path ModdedGameFile(const std::string& relative) {
+  for (const auto& folder : g_mounted) {
+    std::error_code ec;
+    fs::path file = folder / fs::u8path(relative);
+    if (fs::is_regular_file(file, ec)) return file;
+  }
+  return {};
 }
 
 void Start(uint8_t* guest_base) {

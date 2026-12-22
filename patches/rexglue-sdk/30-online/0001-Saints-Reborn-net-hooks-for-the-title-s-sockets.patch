@@ -1,0 +1,429 @@
+From 63fcd0a062414efd49a38a0c4327e17db6074080 Mon Sep 17 00:00:00 2001
+From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:52:04 -0700
+Subject: [PATCH] Saints Reborn: net hooks for the title's sockets
+
+A program can install rex::xam::INetHooks (rex/xam/net_hooks.h) to adjust
+or carry the datagrams of the title's sockets. Every default leaves the
+socket as it was; Saints Reborn uses the hooks for System Link over its
+Epic virtual LAN and over real LANs and VPNs:
+
+- BroadcastByDefault: datagram sockets may broadcast without SO_BROADCAST,
+  as on the console.
+- HostPort / TitlePort: a fixed port map on bind, connect, send, receive and
+  getsockname, so copies on Windows, Linux and macOS use the same host ports
+  (a host refuses ports below 1024 to normal processes).
+- BindAddress: a bind to an address that is not a host adapter (a virtual
+  LAN address) binds another address.
+- SendDatagram / BroadcastAddresses: a datagram can be carried by the
+  program instead of the socket; a broadcast also goes to the listed
+  addresses (Windows sends 255.255.255.255 out of one adapter only).
+- ReceiveHeaderRoom / Receive: a received datagram can carry a header
+  ahead of the title data that names the real sender.
+- WakeSelectOnAnyDatagram: a select that waits for reads with no time
+  limit also ends when another bound datagram socket receives.
+---
+ include/rex/xam/net_hooks.h |  86 +++++++++++++++++++++++++
+ src/xam/socket_object.cpp   | 123 +++++++++++++++++++++++++++++++++---
+ src/xam/socket_object.h     |   4 ++
+ src/xam/xam_net.cpp         |  45 +++++++++++++
+ 4 files changed, 248 insertions(+), 10 deletions(-)
+ create mode 100644 include/rex/xam/net_hooks.h
+
+diff --git a/include/rex/xam/net_hooks.h b/include/rex/xam/net_hooks.h
+new file mode 100644
+index 00000000..a44254b7
+--- /dev/null
++++ b/include/rex/xam/net_hooks.h
+@@ -0,0 +1,86 @@
++/**
++ * @file        xam/net_hooks.h
++ * @brief       Hooks a program installs to adjust or carry the datagrams of the title's sockets
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++
++#pragma once
++
++#include <span>
++#include <vector>
++
++#include <rex/platform.h>
++#include <rex/types.h>
++
++namespace rex::xam {
++
++/**
++ * Lets a program adjust and carry the datagrams of the title's sockets, for example to run System
++ * Link over a virtual LAN, or between hosts that refuse ports below 1024. Every default leaves the
++ * socket as it is. Addresses and ports are in host byte order. The calls come from any title
++ * thread, and from the thread of an overlapped receive.
++ */
++class INetHooks {
++ public:
++  virtual ~INetHooks() = default;
++
++  /** Returns true when a datagram socket may broadcast without the title setting SO_BROADCAST. */
++  virtual bool BroadcastByDefault() { return false; }
++
++  /** Returns the host port of a title port. Every copy of the title must map ports the same way. */
++  virtual u16 HostPort(u16 title_port) { return title_port; }
++
++  /** Returns the title port of a host port, the reverse of HostPort. */
++  virtual u16 TitlePort(u16 host_port) { return host_port; }
++
++  /** Returns the host address to bind when the title binds an address. */
++  virtual u32 BindAddress(u32 address) { return address; }
++
++  /**
++   * Offers a datagram the title sends.
++   *
++   * @param from_port The title port of the sending socket.
++   * @return True when the hook carried it. The socket then reports it sent and does not send it.
++   */
++  virtual bool SendDatagram([[maybe_unused]] u32 to_address, [[maybe_unused]] u16 to_port,
++                            [[maybe_unused]] u16 from_port,
++                            [[maybe_unused]] std::span<const u8> data) {
++    return false;
++  }
++
++  /** Lists the addresses that a broadcast to 255.255.255.255 also goes to. */
++  virtual std::vector<u32> BroadcastAddresses() { return {}; }
++
++  /** Returns the bytes a received datagram may carry ahead of the title data. */
++  virtual u32 ReceiveHeaderRoom() { return 0; }
++
++  /**
++   * Looks at a received datagram before the title gets it, and can name another sender.
++   *
++   * @param data The datagram as received, with the header room.
++   * @param from_address The sender, which the hook may replace.
++   * @param from_port The title port of the sender, which the hook may replace.
++   * @return The offset in data where the title data starts.
++   */
++  virtual u32 Receive([[maybe_unused]] std::span<const u8> data, [[maybe_unused]] u32& from_address,
++                      [[maybe_unused]] u16& from_port) {
++    return 0;
++  }
++
++  /**
++   * Returns true when a select that waits for reads with no time limit also ends when another bound
++   * datagram socket of the title receives. The select then reports its own sockets readable.
++   */
++  virtual bool WakeSelectOnAnyDatagram() { return false; }
++};
++
++/**
++ * Installs the hooks of the program.
++ *
++ * @param hooks The hooks, which must outlive the title, or null for the defaults.
++ */
++REX_XAM_API void SetNetHooks(INetHooks* hooks);
++
++}  // namespace rex::xam
+diff --git a/src/xam/socket_object.cpp b/src/xam/socket_object.cpp
+index 8d653922..a70b0423 100644
+--- a/src/xam/socket_object.cpp
++++ b/src/xam/socket_object.cpp
+@@ -20,6 +20,7 @@
+ #include <stop_token>
+ #include <thread>
+ #include <utility>
++#include <vector>
+ 
+ #include <rex/logging/log_category.h>
+ #include <rex/memory/endian.h>
+@@ -250,8 +251,81 @@ void DisableNagle(SocketObject& object) {
+   }
+ }
+ 
++INetHooks g_default_hooks;
++std::atomic<INetHooks*> g_hooks{&g_default_hooks};
++
++bool HooksInstalled() {
++  return g_hooks.load(std::memory_order_acquire) != &g_default_hooks;
++}
++
++/**
++ * Returns the title port of the socket. A datagram socket that is not bound yet is bound to any
++ * port first, as its first send would bind it, so that replies to a datagram the hooks carried can
++ * reach it.
++ */
++u16 LocalTitlePort(const SocketObject& sock) {
++  sockaddr_in local{};
++  i32 local_len = sizeof(local);
++  if (sock.socket.GetLocalName(reinterpret_cast<sockaddr*>(&local), &local_len) != 0 ||
++      local.sin_port == 0) {
++    sockaddr_in any{};
++    any.sin_family = AF_INET;
++    sock.socket.Bind(reinterpret_cast<const sockaddr*>(&any), sizeof(any));
++    local_len = sizeof(local);
++    if (sock.socket.GetLocalName(reinterpret_cast<sockaddr*>(&local), &local_len) != 0) {
++      return 0;
++    }
++  }
++  return NetHooks().TitlePort(ntohs(local.sin_port));
++}
++
++/**
++ * Receives one datagram. The hooks may strip a header ahead of the title data and name another
++ * sender. The sender port is a title port.
++ *
++ * @return The byte count, or -1 with the socket error set.
++ */
++int ReceiveFrom(const SocketObject& sock, u8* buf, u32 buf_len, u32 flags, sockaddr_in& from,
++                i32& from_len) {
++  INetHooks& hooks = NetHooks();
++  const u32 room = sock.type == kXSockDgram ? hooks.ReceiveHeaderRoom() : 0;
++  from_len = sizeof(from);
++  if (room == 0) {
++    const int ret = sock.socket.RecvFrom(buf, static_cast<i32>(buf_len), static_cast<i32>(flags),
++                                         reinterpret_cast<sockaddr*>(&from), &from_len);
++    if (ret != -1) {
++      from.sin_port = htons(hooks.TitlePort(ntohs(from.sin_port)));
++    }
++    return ret;
++  }
++  thread_local std::vector<u8> data;
++  data.resize(static_cast<size_t>(buf_len) + room);
++  int ret = sock.socket.RecvFrom(data.data(), static_cast<i32>(data.size()), static_cast<i32>(flags),
++                                 reinterpret_cast<sockaddr*>(&from), &from_len);
++  if (ret == -1) {
++    return ret;
++  }
++  u32 address = ntohl(from.sin_addr.s_addr);
++  u16 port = hooks.TitlePort(ntohs(from.sin_port));
++  const u32 offset = std::min(
++      hooks.Receive({data.data(), static_cast<size_t>(ret)}, address, port), static_cast<u32>(ret));
++  ret = std::min(ret - static_cast<int>(offset), static_cast<int>(buf_len));
++  std::memcpy(buf, data.data() + offset, static_cast<size_t>(ret));
++  from.sin_addr.s_addr = htonl(address);
++  from.sin_port = htons(port);
++  return ret;
++}
++
+ }  // namespace
+ 
++void SetNetHooks(INetHooks* hooks) {
++  g_hooks.store(hooks ? hooks : &g_default_hooks, std::memory_order_release);
++}
++
++INetHooks& NetHooks() {
++  return *g_hooks.load(std::memory_order_acquire);
++}
++
+ SocketObject::SocketObject(SocketAddressFamily af_in, SocketType type_in, SocketProtocol proto_in)
+     : af(af_in), type(type_in), proto(proto_in) {}
+ 
+@@ -269,6 +343,10 @@ kernel::X_STATUS SocketObject::Initialize() {
+   }
+ 
+   DisableNagle(*this);
++  if (type == kXSockDgram && NetHooks().BroadcastByDefault()) {
++    const i32 on = 1;
++    socket.SetOption(SOL_SOCKET, SO_BROADCAST, &on, sizeof(on));
++  }
+ 
+   return Prepare(*this);
+ }
+@@ -532,7 +610,10 @@ kernel::X_STATUS SocketObject::Connect(N_XSOCKADDR* name, u32 name_len) const {
+   if (name_len < sizeof(XSOCKADDR_IN) || name_len > kMaxSocketLength) {
+     return kernel::X_STATUS_UNSUCCESSFUL;
+   }
+-  const sockaddr_in host = ToHost(*name);
++  sockaddr_in host = ToHost(*name);
++  if (host.sin_family == AF_INET) {
++    host.sin_port = htons(NetHooks().HostPort(ntohs(host.sin_port)));
++  }
+   int ret = socket.Connect(reinterpret_cast<const sockaddr*>(&host), sizeof(host));
+   if (ret < 0 && (nonblocking || !rex::platform::IsSocketWouldBlock() || !WaitConnected(*this))) {
+     return kernel::X_STATUS_UNSUCCESSFUL;
+@@ -545,7 +626,10 @@ kernel::X_STATUS SocketObject::Bind(N_XSOCKADDR_IN* name, u32 name_len) const {
+   if (name_len < sizeof(XSOCKADDR_IN) || name_len > kMaxSocketLength) {
+     return kernel::X_STATUS_UNSUCCESSFUL;
+   }
+-  const sockaddr_in host = ToHost(*name);
++  INetHooks& hooks = NetHooks();
++  sockaddr_in host = ToHost(*name);
++  host.sin_port = htons(hooks.HostPort(name->sin_port));
++  host.sin_addr.s_addr = htonl(hooks.BindAddress(name->sin_addr));
+   int ret = socket.Bind(reinterpret_cast<const sockaddr*>(&host), sizeof(host));
+   if (ret < 0) {
+     return kernel::X_STATUS_UNSUCCESSFUL;
+@@ -564,6 +648,7 @@ kernel::X_STATUS SocketObject::GetName(N_XSOCKADDR* name) const {
+     return kernel::X_STATUS_INVALID_PARAMETER_1;
+   }
+   host.sin_addr.s_addr = 0;
++  host.sin_port = htons(NetHooks().TitlePort(ntohs(host.sin_port)));
+   FromHost(host, *name);
+   return kernel::X_STATUS_SUCCESS;
+ }
+@@ -630,7 +715,13 @@ int SocketObject::Recv(u8* buf, u32 buf_len, u32 flags) const {
+   }
+   int ret;
+   do {
+-    ret = socket.Recv(buf, static_cast<i32>(buf_len), static_cast<i32>(flags));
++    if (type == kXSockDgram) {
++      sockaddr_in nfrom{};
++      i32 nfromlen = sizeof(nfrom);
++      ret = ReceiveFrom(*this, buf, buf_len, flags, nfrom, nfromlen);
++    } else {
++      ret = socket.Recv(buf, static_cast<i32>(buf_len), static_cast<i32>(flags));
++    }
+   } while (ret == -1 && WaitToRetry(*this, SocketReady::kRead));
+   return ret;
+ }
+@@ -647,9 +738,7 @@ int SocketObject::RecvFrom(u8* buf, u32 buf_len, u32 flags, N_XSOCKADDR_IN* from
+   i32 nfromlen = sizeof(sockaddr_in);
+   int ret;
+   do {
+-    nfromlen = sizeof(sockaddr_in);
+-    ret = socket.RecvFrom(buf, static_cast<i32>(buf_len), static_cast<i32>(flags),
+-                          reinterpret_cast<sockaddr*>(&nfrom), &nfromlen);
++    ret = ReceiveFrom(*this, buf, buf_len, flags, nfrom, nfromlen);
+   } while (ret == -1 && WaitToRetry(*this, SocketReady::kRead));
+   if (from) {
+     from->sin_family = nfrom.sin_family;
+@@ -675,9 +764,8 @@ ReceiveResult SocketObject::TryRecvFrom(u8* buf, u32 buf_len, u32 flags) const {
+   }
+   sockaddr_in nfrom{};
+   i32 nfromlen = sizeof(nfrom);
+-  result.received =
+-      socket.RecvFrom(buf, static_cast<i32>(std::min(buf_len, kMaxSocketLength)),
+-                      static_cast<i32>(flags), reinterpret_cast<sockaddr*>(&nfrom), &nfromlen);
++  result.received = ReceiveFrom(*this, buf, std::min(buf_len, kMaxSocketLength), flags, nfrom,
++                                nfromlen);
+   if (result.received == -1) {
+     result.would_block = rex::platform::IsSocketWouldBlock();
+     result.error = rex::platform::GetSocketError();
+@@ -751,7 +839,15 @@ int SocketObject::SendTo(u8* buf, u32 buf_len, u32 flags, N_XSOCKADDR_IN* to, u3
+   if ((to && to_len < sizeof(XSOCKADDR_IN)) || buf_len > kMaxSocketLength) {
+     return -1;
+   }
+-  const sockaddr_in nto = to ? ToHost(*to) : sockaddr_in{};
++  INetHooks& hooks = NetHooks();
++  if (to && type == kXSockDgram && HooksInstalled() &&
++      hooks.SendDatagram(to->sin_addr, to->sin_port, LocalTitlePort(*this), {buf, buf_len})) {
++    return static_cast<int>(buf_len);
++  }
++  sockaddr_in nto = to ? ToHost(*to) : sockaddr_in{};
++  if (to) {
++    nto.sin_port = htons(hooks.HostPort(to->sin_port));
++  }
+ 
+   int ret;
+   do {
+@@ -761,6 +857,13 @@ int SocketObject::SendTo(u8* buf, u32 buf_len, u32 flags, N_XSOCKADDR_IN* to, u3
+   } while (ret == -1 && WaitToRetry(*this, SocketReady::kWrite));
+   if (ret == -1) {
+     SetSendError(*this);
++  } else if (to && to->sin_addr == 0xFFFFFFFFu) {
++    for (const u32 address : hooks.BroadcastAddresses()) {
++      sockaddr_in directed = nto;
++      directed.sin_addr.s_addr = htonl(address);
++      socket.SendTo(buf, static_cast<i32>(buf_len), static_cast<i32>(flags),
++                    reinterpret_cast<const sockaddr*>(&directed), sizeof(directed));
++    }
+   }
+   return ret;
+ }
+diff --git a/src/xam/socket_object.h b/src/xam/socket_object.h
+index 1ab4980f..7b624273 100644
+--- a/src/xam/socket_object.h
++++ b/src/xam/socket_object.h
+@@ -31,6 +31,7 @@
+ #include <rex/kernel/object/object_table.h>
+ #include <rex/kernel/types/status.h>
+ #include <rex/types.h>
++#include <rex/xam/net_hooks.h>
+ 
+ namespace rex::xam {
+ 
+@@ -260,6 +261,9 @@ struct SocketObject final : kernel::IXAMObject {
+   int Send(const u8* buf, u32 buf_len, u32 flags) const;
+ };
+ 
++/** Returns the hooks SetNetHooks installed, or the defaults that change nothing. */
++INetHooks& NetHooks();
++
+ /**
+  * Cancels the pending receive of every socket in a table and shuts the sockets down, which wakes
+  * every call waiting on one.
+diff --git a/src/xam/xam_net.cpp b/src/xam/xam_net.cpp
+index 1fca8375..c6098587 100644
+--- a/src/xam/xam_net.cpp
++++ b/src/xam/xam_net.cpp
+@@ -10,10 +10,13 @@
+  */
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <bit>
++#include <chrono>
+ #include <cstring>
+ #include <limits>
+ #include <span>
++#include <thread>
+ #include <utility>
+ #include <vector>
+ 
+@@ -1053,6 +1056,29 @@ i32 NetDll_select_entry([[maybe_unused]] i32 caller, [[maybe_unused]] i32 nfds,
+     CurrentThread().SetLastError(kWSAEINVAL);
+     return -1;
+   }
++  // INetHooks::WakeSelectOnAnyDatagram: a wait for reads with no time limit also ends when another
++  // bound datagram socket of the title receives. Their waits follow the waits of the sets.
++  const size_t own_waits = waits.size();
++  std::vector<kernel::Pinned<SocketObject>> companions;
++  if (!timeout_ptr && readfds && !writefds && !exceptfds && NetHooks().WakeSelectOnAnyDatagram()) {
++    for (kernel::Pinned<SocketObject>& other : CurrentTitle().objects.All<SocketObject>()) {
++      if (other->type != kXSockDgram || other->closed ||
++          std::ranges::any_of(host_readfds.sockets, [&](const kernel::Pinned<SocketObject>& own) {
++            return &*own == &*other;
++          })) {
++        continue;
++      }
++      sockaddr_in local{};
++      i32 local_len = sizeof(local);
++      if (other->socket.GetLocalName(reinterpret_cast<sockaddr*>(&local), &local_len) != 0 ||
++          local.sin_port == 0) {
++        continue;
++      }
++      waits.push_back({other->socket.GetHandle(), other->event.get(),
++                       rex::platform::SocketReady::kRead});
++      companions.push_back(std::move(other));
++    }
++  }
+ 
+   auto wait_time = std::chrono::milliseconds::max();
+   if (timeout_ptr) {
+@@ -1092,6 +1118,25 @@ i32 NetDll_select_entry([[maybe_unused]] i32 caller, [[maybe_unused]] i32 nfds,
+       CurrentThread().SetLastError(rex::platform::GetSocketError());
+       return -1;
+     }
++    if (ret != 0 && !companions.empty()) {
++      const auto own = std::span(ready).first(own_waits);
++      ret = static_cast<int>(std::ranges::count_if(
++          own, [](rex::platform::SocketReady r) { return r != rex::platform::SocketReady::kNone; }));
++      if (ret == 0) {
++        // Only another socket has data: the title reads all its sockets once it wakes. At most
++        // every 10 ms, in case it leaves that data waiting.
++        static std::atomic<i64> last_wake{0};
++        const i64 now = std::chrono::duration_cast<std::chrono::milliseconds>(
++                            clock::now().time_since_epoch())
++                            .count();
++        if (now - last_wake.load() < 10) {
++          std::this_thread::sleep_for(std::chrono::milliseconds(10));
++        }
++        last_wake.store(now);
++        std::ranges::fill(own, rex::platform::SocketReady::kRead);
++        ret = static_cast<int>(own_waits);
++      }
++    }
+     if (ret != 0 || (!infinite && clock::now() >= deadline)) {
+       break;
+     }
+-- 
+2.55.0.windows.5
+

@@ -1,24 +1,26 @@
 # Saints Row (Xbox 360, 2006) - ReXGlue codegen manifest.
 # Paths are relative to this file. setup.ps1 extracts the ISO to dist/game.
+# The build runs codegen (rexglue_project in CMakeLists.txt) when this file or
+# the game executable changes.
 
 [project]
-sdk_version = "0.10.0"
+sdk_version = "0.15.0"
 name = "saintsrow"
 
 [entrypoint]
 file_path = "../dist/game/default.xex"
-out_directory_path = "../build/generated"
+out_directory_path = "generated/default"
 includes = []
 
-# ABI register save/restore helpers
-savegprlr_14_address = 0x82702850
-restgprlr_14_address = 0x827028A0
-savefpr_14_address = 0x82702F10
-restfpr_14_address = 0x82702F5C
-savevmx_14_address = 0x8275B150
-restvmx_14_address = 0x8275B3E8
-savevmx_64_address = 0x8275B1E4
-restvmx_64_address = 0x8275B47C
+# Second physical block (runtime.physical_ext): the Direct3D library linked into the game (this address range,
+# plus inlined copies codegen finds by their shape) converts addresses for 512 MB; codegen emits those conversions
+# for 1 GB. The counts are what codegen must find: it fails on any other result, because a game that uses the block
+# without its conversions hangs at the first world load.
+[entrypoint.physical_ext]
+d3d_start = 0x825C8000
+d3d_end = 0x825E6000
+rewrites = 224
+left = 21
 
 [entrypoint.functions]
 # Unresolved branch targets
@@ -45,8 +47,22 @@ restvmx_64_address = 0x8275B47C
 0x8221EC48 = { name = "sub_8221EC48", size = 8 }
 0x8221EC50 = { name = "sub_8221EC50", size = 32 }
 0x8221ECF8 = { name = "sub_8221ECF8", size = 24 }
+# this-adjust thunks (addi r3,r3,-N; b target) in the vtables at
+# 0x82087430-0x820875DC, and two entries inside other code. SDK v0.10's analysis
+# found the first eight by itself, v0.15's does not (an indirect call to
+# 0x82608CA0 aborts during a new game); neither finds 0x82608C88/C90/CD8.
+0x82608C98 = { name = "sub_82608C98", size = 8 }
+0x82608CA0 = { name = "sub_82608CA0", size = 8 }
+0x82608CA8 = { name = "sub_82608CA8", size = 8 }
+0x82608CB0 = { name = "sub_82608CB0", size = 8 }
+0x82608CB8 = { name = "sub_82608CB8", size = 8 }
+0x822A1BD4 = { name = "sub_822A1BD4", size = 8 }
+0x826983D0 = { name = "sub_826983D0", size = 80 }
+0x82608C88 = { name = "sub_82608C88", size = 8 }
+0x82608C90 = { name = "sub_82608C90", size = 8 }
+0x82608CD8 = { name = "sub_82608CD8", size = 16 }
 
-# Mid-function hooks, implemented in project/src/stubs.cpp.
+# Mid-function hooks, implemented in project/src/midasm_hooks.cpp.
 [[entrypoint.midasm_hook]]
 address = 0x821061BC
 name = "SrSkipNullVoiceDispatch"

@@ -51,7 +51,7 @@ inline int Build(uint8_t* base, uint32_t dev, uint32_t prim_in, uint32_t base_ve
     const bool i32 = (ib_flags & 0x80000000u) != 0;
     const uint32_t prim = prim_in & 0x3Fu;
     const uint32_t addr = ib_base + start * (i32 ? 4u : 2u);
-    const uint32_t gpu = (addr & 0x1FFFFFFFu) + ((((addr >> 20) & 0xFFFu) + 512u) & 0x1000u);
+    const uint32_t gpu = sr::PhysMask(addr) + ((((addr >> 20) & 0xFFFu) + 512u) & 0x1000u);
     uint32_t control = (count << 16) | prim;
     if (i32) control |= 0x800u;
     const uint32_t size = (i32 ? ((count << 1) & 0x00FFFFFEu) : (count & 0x00FFFFFFu)) | ((ib_flags << 1) & 0xC0000000u);

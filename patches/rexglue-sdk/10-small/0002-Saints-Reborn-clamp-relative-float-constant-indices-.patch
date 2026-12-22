@@ -1,0 +1,59 @@
+From 7022d11dbc6db96b540c526122c187f16b6988bb Mon Sep 17 00:00:00 2001
+From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 20:26:31 -0700
+Subject: [PATCH 2/6] Saints Reborn: clamp relative float-constant indices in
+ DXBC
+
+Port of whompay/SaintsReborn PR #84 part 2 (open, not merged; it adds a
+LoadOperand hunk in dxbc_translator.cpp to the v0.10 patch, which main
+does not have; upstream rexglue #632, closed unmerged). c[a0 + n] /
+c[aL + n] is clamped to the stage's float constants (0..255). Float
+constants are a root CBV with no size, so an out-of-range index read past
+the 4096-byte buffer in the upload page, or into unmapped memory on RADV.
+Side effect: MaxA/MaxAs reading c[a0 + n] now use a0 from before the
+instruction writes it, as the hardware does. Relative register indices
+(x0[a0 + n]) stay unbounded.
+
+Upstream bounds these indices since #790 (005f7031, in development after
+v0.15.0; out of range reads 0 there instead of the nearest constant, and
+it bounds register indices too). #790 does not apply to v0.15.0: it
+builds on the GPU phase-3 stack (#785-#789) and also brings MIN/MAX
+blending and console ALU precision. Drop this commit when the SDK moves
+to a release that has #790.
+---
+ .../xenos/pipeline/shader/dxbc_translator.cpp | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/src/gpu/xenos/pipeline/shader/dxbc_translator.cpp b/src/gpu/xenos/pipeline/shader/dxbc_translator.cpp
+index 8604d490..5cf1dbbf 100644
+--- a/src/gpu/xenos/pipeline/shader/dxbc_translator.cpp
++++ b/src/gpu/xenos/pipeline/shader/dxbc_translator.cpp
+@@ -1087,6 +1087,25 @@ dxbc::Src DXBCShaderTranslator::LoadOperand(const InstructionOperand& operand,
+         index.index = float_constant_index;
+       } else {
+         REX_ASSERT(constant_register_map.float_dynamic_addressing);
++        // Saints Reborn (whompay/SaintsReborn PR #84 part 2, not merged there;
++        // upstream rexglue #632, closed; done differently in #790, after
++        // v0.15.0): a0 / aL + offset
++        // may go outside the 256 constants of the stage (a0 is in
++        // [-256, 255], aL is not limited at all). The float constants are
++        // bound as a root CBV, which has no size, so an out-of-range index
++        // would read whatever is after (or before) the 4096-byte buffer in
++        // the upload page, or unmapped memory. Clamp the index to
++        // [0, float_count - 1].
++        u32 index_temp = PushSystemTemp();
++        temp_pushed_out = true;
++        a_.OpIAdd(dxbc::Dest::R(index_temp, 0b0001),
++                  dxbc::Src::R(index.relative_to_temp >> 2).Select(index.relative_to_temp & 3),
++                  dxbc::Src::LI(static_cast<i32>(index.index)));
++        a_.OpIMax(dxbc::Dest::R(index_temp, 0b0001), dxbc::Src::R(index_temp, dxbc::Src::kXXXX),
++                  dxbc::Src::LI(0));
++        a_.OpIMin(dxbc::Dest::R(index_temp, 0b0001), dxbc::Src::R(index_temp, dxbc::Src::kXXXX),
++                  dxbc::Src::LI(static_cast<i32>(constant_register_map.float_count) - 1));
++        index = dxbc::Index(index_temp, 0);
+       }
+       src = dxbc::Src::CB(cbuffer_index_float_constants_,
+                           std::to_underlying(CbufferRegister::kFloatConstants), index);
+-- 
+2.55.0.windows.5
+

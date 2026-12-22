@@ -447,7 +447,7 @@ PPC_FUNC(sub_8262A748) {
         return;
     }
 
-    ctx.fpscr.disableFlushMode();
+    ctx.fpscr.DisableFlushMode();
     const uint32_t out = ctx.r3.u32;
     const nl::SegmentResult result =
         nl::SegmentParameter(base, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
@@ -474,7 +474,7 @@ PPC_FUNC(sub_826FCC98) {
         return;
     }
 
-    ctx.fpscr.disableFlushMode();
+    ctx.fpscr.DisableFlushMode();
     const double result = nl::Trig826FCC98(base, ctx.f1.f64);
     if (mode == 2 && nl::Verify()) {
         __imp__sub_826FCC98(ctx, base);
@@ -525,7 +525,7 @@ PPC_FUNC(sub_8262B850) {
         return;
     }
 
-    ctx.fpscr.disableFlushMode();
+    ctx.fpscr.DisableFlushMode();
     const uint32_t result =
         nl::SphereAabb(base, ctx.r3.u32, ctx.f1.f64,
                        ctx.r5.u32, ctx.r6.u32);

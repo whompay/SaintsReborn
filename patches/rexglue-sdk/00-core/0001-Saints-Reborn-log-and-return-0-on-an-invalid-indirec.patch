@@ -1,0 +1,40 @@
+From fc363b9842af9d56ed83b5598c98711e4aab275a Mon Sep 17 00:00:00 2001
+From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:23:11 -0700
+Subject: [PATCH] Saints Reborn: log and return 0 on an invalid indirect call
+
+Port of the v0.10 patch's function_dispatcher.cpp change: the game makes
+spurious indirect calls (null XAudio voices, Bink playback) that must not
+abort.
+---
+ src/ppc/kernel_hook.cpp | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/src/ppc/kernel_hook.cpp b/src/ppc/kernel_hook.cpp
+index fc3d3e6d..c5f1a29b 100644
+--- a/src/ppc/kernel_hook.cpp
++++ b/src/ppc/kernel_hook.cpp
+@@ -19,9 +19,18 @@ const KernelHooks* GetHooks() {
+   return g_hooks.load(std::memory_order_acquire);
+ }
+ 
++// Saints Reborn: log and return 0 instead of aborting. Saints Row makes a few
++// spurious indirect calls (XAudio voices that failed to be created, Bink video
++// playback) that the console survives; aborting on them ends the game.
+ void InvalidFunctionTrap(PPCContext& ctx, u8* /*base*/) {
+-  REXCPU_FATAL("Call to invalid or unregistered function at guest address 0x{:08X}",
+-               ctx.last_indirect_target);
++  static std::atomic<int> s_invalid_call_count{0};
++  const int n = ++s_invalid_call_count;
++  if (n <= 50 || (n % 500) == 0) {
++    REXCPU_ERROR("Call to invalid or unregistered function at guest address 0x{:08X} "
++                 "(return address 0x{:08X}, #{}); returning 0",
++                 ctx.last_indirect_target, static_cast<u32>(ctx.lr), n);
++  }
++  ctx.r3.u64 = 0;
+ }
+ 
+ }  // namespace
+-- 
+2.55.0.windows.5
+

@@ -1,0 +1,680 @@
+From 4b9b4794ea4c2bc571a40a9376997b9bc4205d66 Mon Sep 17 00:00:00 2001
+From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:22:11 -0700
+Subject: [PATCH 03/14] Saints Reborn: queued command streams
+ (SubmitCommandStream)
+
+Step 3a of the renderer bridge port (stage 4). The game's D3D kick hook
+hands every command buffer to the command processor instead of the ring.
+
+- CommandProcessor::SubmitCommandStream(data, size, gpu_address): copies
+  the stream into pooled memory and queues it for the command processor
+  thread; with gpu.xenos.sr_async_depth > 0 the indirect buffers it refers
+  to are copied at submit time, the caller waits until everything up to
+  that many streams back has executed, and while the oldest queued stream
+  is older than gpu.xenos.sr_async_max_lag_us. Streams with changing
+  SET_BIN_SELECT (predicated tiling) run in step for 100 ms. (nullptr, 0)
+  waits for everything, (nullptr, 1) is the frame boundary. 2 s SUBMIT log.
+- The exe reaches it through IGraphicsSystem (version 5):
+  SubmitCommandStream, InitializeRingBuffer, EnableReadPointerWriteBack;
+  IXenosGraphicsDriver / XenosGraphicsDriverBase forward to the CP.
+- gpu_address replaces v0.10's pointer arithmetic for the bridge keys
+  (v0.15 maps physical memory at two host addresses).
+- Not ported from v0.10: the A/B queue override, frame_lag_2,
+  submit_prep_fast, IB TRACE, PM4 timing, and the virtual-view fallback
+  (the v0.15 command processor reads physical memory only).
+---
+ include/rex/gpu/graphics_system.h            |  13 +-
+ include/rex/gpu/xenos_graphics_driver.h      |   2 +
+ src/gpu/graphics_system.cpp                  |   7 +
+ src/gpu/graphics_system.h                    |   1 +
+ src/gpu/xenos/command_processor.cpp          | 446 ++++++++++++++++++-
+ src/gpu/xenos/command_processor.h            |  14 +
+ src/gpu/xenos/xenos_graphics_driver_base.cpp |   6 +
+ src/gpu/xenos/xenos_graphics_driver_base.h   |   1 +
+ src/gpu/xenos/xenos_settings.h               |   8 +
+ 9 files changed, 496 insertions(+), 2 deletions(-)
+
+diff --git a/include/rex/gpu/graphics_system.h b/include/rex/gpu/graphics_system.h
+index 47adebb0..a4732c7a 100644
+--- a/include/rex/gpu/graphics_system.h
++++ b/include/rex/gpu/graphics_system.h
+@@ -55,7 +55,7 @@ class REX_GPU_API GraphicsSettings final : public SettingOwner {
+  * Vd calls and GPU register accesses to a Xenos driver. With no driver a project that presents
+  * itself calls ReportFrame and UISystem::DrawOverlays from its own present.
+  */
+-REX_DECLARE_INTERFACE(IGraphicsSystem, 4)
++REX_DECLARE_INTERFACE(IGraphicsSystem, 5)
+   virtual GraphicsSettings& GetSettings() = 0;
+ 
+   virtual bool HasDriver() const = 0;
+@@ -70,6 +70,17 @@ REX_DECLARE_INTERFACE(IGraphicsSystem, 4)
+ 
+   /** Returns the frame counters. Any thread. The result is a snapshot. */
+   virtual FrameStats GetFrameStats() const = 0;
++
++  /**
++   * Saints Reborn: the title's own command submission. Sets up the primary ring as
++   * VdInitializeRingBuffer / VdEnableRingBufferRPtrWriteBack do, and queues PM4 command streams
++   * for the Xenos command processor (see CommandProcessor::SubmitCommandStream; gpu_address is
++   * the stream's guest physical address when it is a guest command buffer, else 0). Without a
++   * Xenos driver they do nothing and SubmitCommandStream returns false.
++   */
++  virtual void InitializeRingBuffer(u32 address, u32 size_log2) = 0;
++  virtual void EnableReadPointerWriteBack(u32 address, u32 block_size_log2) = 0;
++  virtual bool SubmitCommandStream(const u8* data, u32 size_bytes, u32 gpu_address = 0) = 0;
+ };
+ 
+ }  // namespace rex::gpu
+diff --git a/include/rex/gpu/xenos_graphics_driver.h b/include/rex/gpu/xenos_graphics_driver.h
+index e38eab6f..5f3cae08 100644
+--- a/include/rex/gpu/xenos_graphics_driver.h
++++ b/include/rex/gpu/xenos_graphics_driver.h
+@@ -37,6 +37,8 @@ class IXenosGraphicsDriver : public IGraphicsDriver {
+    * @param block_size_log2 Log2 of the quadwords between writes.
+    */
+   virtual void EnableReadPointerWriteBack(u32 address, u32 block_size_log2) = 0;
++  /** Queues a PM4 command stream for the command processor (CommandProcessor::SubmitCommandStream). */
++  virtual bool SubmitCommandStream(const u8* data, u32 size_bytes, u32 gpu_address) = 0;
+ 
+   /** Reads a GPU register for the guest. Any guest thread. */
+   virtual u32 ReadRegister(u32 index) = 0;
+diff --git a/src/gpu/graphics_system.cpp b/src/gpu/graphics_system.cpp
+index 5e9ea22a..99073b9e 100644
+--- a/src/gpu/graphics_system.cpp
++++ b/src/gpu/graphics_system.cpp
+@@ -206,6 +206,13 @@ void GraphicsSystem::EnableReadPointerWriteBack(u32 address, u32 block_size_log2
+   state_->xenos->EnableReadPointerWriteBack(address, block_size_log2);
+ }
+ 
++bool GraphicsSystem::SubmitCommandStream(const u8* data, u32 size_bytes, u32 gpu_address) {
++  if (state_->xenos == nullptr) {
++    return false;
++  }
++  return state_->xenos->SubmitCommandStream(data, size_bytes, gpu_address);
++}
++
+ u32 GraphicsSystem::ReadRegister(u32 index) {
+   if (state_->xenos != nullptr) {
+     return state_->xenos->ReadRegister(index);
+diff --git a/src/gpu/graphics_system.h b/src/gpu/graphics_system.h
+index e0c17a40..517bc804 100644
+--- a/src/gpu/graphics_system.h
++++ b/src/gpu/graphics_system.h
+@@ -45,6 +45,7 @@ class GraphicsSystem final : public rex::gpu::IGraphicsSystem, public IGraphicsC
+   void DetachTitle() override;
+   void InitializeRingBuffer(u32 address, u32 size_log2) override;
+   void EnableReadPointerWriteBack(u32 address, u32 block_size_log2) override;
++  bool SubmitCommandStream(const u8* data, u32 size_bytes, u32 gpu_address) override;
+   u32 ReadRegister(u32 index) override;
+   void WriteRegister(u32 index, u32 value) override;
+   void OnSurfaceResized(u32 width, u32 height) override;
+diff --git a/src/gpu/xenos/command_processor.cpp b/src/gpu/xenos/command_processor.cpp
+index 2533b482..0e0610f8 100644
+--- a/src/gpu/xenos/command_processor.cpp
++++ b/src/gpu/xenos/command_processor.cpp
+@@ -15,7 +15,14 @@
+ #include <chrono>
+ #include <cinttypes>
+ #include <cmath>
++#include <condition_variable>
+ #include <cstring>
++#include <filesystem>
++#include <functional>
++#include <memory>
++#include <mutex>
++#include <unordered_map>
++#include <vector>
+ #include <string_view>
+ #include <utility>
+ 
+@@ -28,6 +35,7 @@
+ #include "gpu/xenos/command_processor.h"
+ #include "gpu/xenos/native_frame_bridge.h"
+ #include "gpu/xenos/xenos_graphics_driver_base.h"
++#include "gpu/xenos/xenos_settings.h"
+ #include "gpu/xenos/physical_memory.h"
+ #include "gpu/xenos/xenos_counters.h"
+ #include <rex/xenos/texture.h>
+@@ -81,6 +89,192 @@ thread_local u32 ib_cur_ptr = 0;
+ // stream), 0 otherwise.
+ thread_local u32 ib_stream_base = 0;
+ 
++// Copies of the indirect buffers a queued command stream refers to, taken when it was submitted.
++// With a queue depth above 0 the game carries on while the stream waits, and it reuses its command
++// memory: executing the indirect buffers from guest memory then read whatever the game had written
++// there since (packet overflows, broken resolves, crashes).
++using IbSnapshots = std::unordered_map<u64, std::shared_ptr<u32>>;
++// Verification only (g_native_alu_src_check): LOAD_ALU_CONSTANT source hash at submit, key
++// (address << 12 | size).
++using AluSourceHashes = std::unordered_map<u64, u32>;
++u32 AluSourceHash(const u32* words, u32 n) {
++  u32 h = 2166136261u;
++  for (u32 i = 0; i < n; ++i) {
++    h = (h ^ words[i]) * 16777619u;
++  }
++  return h;
++}
++
++// Reused host memory for queued command streams and their indirect buffer snapshots. Fresh
++// buffers per stream (several MB per frame in busy scenes) came straight from the OS, zero-filled
++// and page-faulted in on the submitting game thread. Buffers are kept by power-of-two size class
++// instead; their contents are always fully written before use, so nothing is zeroed.
++class StreamBufferPool {
++ public:
++  static std::shared_ptr<u32> Acquire(size_t dwords) {
++    u32 size_class = 10;  // 4 KB minimum
++    while ((size_t(1) << size_class) < dwords) {
++      ++size_class;
++    }
++    u32* data = nullptr;
++    {
++      State& state = GetState();
++      std::lock_guard lock(state.mutex);
++      auto& list = state.free[size_class];
++      if (!list.empty()) {
++        data = list.back();
++        list.pop_back();
++        state.cached_bytes -= size_t(4) << size_class;
++      }
++    }
++    if (!data) {
++      data = new u32[size_t(1) << size_class];
++    }
++    return std::shared_ptr<u32>(data, [size_class](u32* d) { Release(d, size_class); });
++  }
++
++ private:
++  static constexpr u32 kClasses = 40;
++  static constexpr size_t kMaxCachedBytes = size_t(256) << 20;
++  struct State {
++    std::mutex mutex;
++    std::vector<u32*> free[kClasses];
++    size_t cached_bytes = 0;
++  };
++  // Never destroyed: queued streams can release buffers during shutdown.
++  static State& GetState() {
++    static State* state = new State;
++    return *state;
++  }
++  static void Release(u32* data, u32 size_class) {
++    {
++      State& state = GetState();
++      std::lock_guard lock(state.mutex);
++      const size_t bytes = size_t(4) << size_class;
++      if (state.cached_bytes + bytes <= kMaxCachedBytes) {
++        state.free[size_class].push_back(data);
++        state.cached_bytes += bytes;
++        return;
++      }
++    }
++    delete[] data;
++  }
++};
++thread_local const IbSnapshots* ib_snapshots = nullptr;
++thread_local const AluSourceHashes* ib_alu_hashes = nullptr;
++inline u64 IbKey(u32 cpu_ptr, u32 count) {
++  return (static_cast<u64>(cpu_ptr) << 32) | count;
++}
++
++// A dist switch file next to the executable, checked once.
++bool SwitchFile(const char* name) {
++  std::error_code error;
++  return std::filesystem::exists(name, error);
++}
++
++// Submission bookkeeping for SubmitCommandStream (there is one command processor).
++std::atomic<u64> submit_seq{0};
++std::atomic<u64> done_seq{0};
++std::mutex done_mutex;
++std::condition_variable done_cv;
++u64 frame_mark_seq = 0;
++// The lowest sequence number a WaitDone caller is waiting for (guarded by done_mutex). MarkDone
++// runs for every stream (thousands a second) and notifies only once a waiter's target is reached.
++u64 done_lowest_waiter = UINT64_MAX;
++
++// Statistics (logged every 2 s): submissions, time spent executing them on the command processor
++// thread, time submitters spent waiting and preparing.
++std::atomic<u64> stat_count{0};
++std::atomic<u64> stat_bytes{0};
++std::atomic<u64> stat_exec_us{0};
++std::atomic<u64> stat_wait_us{0};
++std::atomic<u64> stat_prep_us{0};
++std::atomic<u64> stat_snap_bytes{0};
++std::atomic<u64> stat_snap_count{0};
++std::atomic<u64> stat_sync_count{0};
++std::atomic<u64> stat_sync_us{0};
++std::atomic<i64> stat_last_log{0};
++std::atomic<u64> stat_lag_drains{0};
++std::atomic<u64> stat_tiling_syncs{0};
++
++// When each queued stream was submitted (by sequence number), to bound how far the command
++// processor may run behind the game. On machines where its thread can't keep up, a count-only
++// bound let it fall a frame or more behind, and the game went on to reuse memory the queued work
++// still used (garbled packets, broken resolves, then a crash).
++constexpr u32 kEnqueueSlots = 1024;
++std::atomic<u64> enqueue_us[kEnqueueSlots];
++
++u64 NowUs() {
++  return static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
++                              std::chrono::steady_clock::now().time_since_epoch())
++                              .count());
++}
++
++void MaybeLogStats() {
++  const i64 now = static_cast<i64>(NowUs());
++  i64 last = stat_last_log.load();
++  if (now - last < 2000000 || !stat_last_log.compare_exchange_strong(last, now)) {
++    return;
++  }
++  const double seconds = last ? (now - last) / 1e6 : 2.0;
++  const u64 n = stat_count.exchange(0);
++  const u64 bytes = stat_bytes.exchange(0);
++  const u64 exec = stat_exec_us.exchange(0);
++  const u64 wait = stat_wait_us.exchange(0);
++  const u64 prep = stat_prep_us.exchange(0);
++  const u64 snap_bytes = stat_snap_bytes.exchange(0);
++  const u64 snap_count = stat_snap_count.exchange(0);
++  const u64 sync_n = stat_sync_count.exchange(0);
++  const u64 sync_us = stat_sync_us.exchange(0);
++  const u64 drains = stat_lag_drains.exchange(0);
++  const u64 tiling_syncs = stat_tiling_syncs.exchange(0);
++  REXGPU_INFO(
++      "SUBMIT {:.0f}/s, {:.0f} KB/s | exec {:.1f} ms/s ({:.0f} us each) | waited {:.1f} ms/s "
++      "({:.0f} us each) | queue drains (lag) {:.0f}/s | tiling streams run in step {:.0f}/s | "
++      "submitter prep {:.1f} ms/s ({:.1f} us each), IB snapshots {:.0f} KB/s ({:.0f}/s) | "
++      "frame syncs {:.0f}/s, waited {:.2f} ms/s",
++      n / seconds, bytes / 1024.0 / seconds, exec / 1000.0 / seconds, n ? double(exec) / n : 0.0,
++      wait / 1000.0 / seconds, n ? double(wait) / n : 0.0, drains / seconds,
++      tiling_syncs / seconds, prep / 1000.0 / seconds, n ? double(prep) / n : 0.0,
++      snap_bytes / 1024.0 / seconds, snap_count / seconds, sync_n / seconds,
++      sync_us / 1000.0 / seconds);
++}
++
++void MarkDone(u64 seq) {
++  bool notify = false;
++  {
++    std::lock_guard lock(done_mutex);
++    if (seq > done_seq.load(std::memory_order_relaxed)) {
++      done_seq.store(seq, std::memory_order_release);
++    }
++    if (done_seq.load(std::memory_order_relaxed) >= done_lowest_waiter) {
++      // Waiters register again (under the mutex) if they keep waiting.
++      done_lowest_waiter = UINT64_MAX;
++      notify = true;
++    }
++  }
++  if (notify) {
++    done_cv.notify_all();
++  }
++}
++
++// Waits until every submission up to `seq` has executed (bounded, so a lost device or shutdown
++// can't hang the caller forever).
++bool WaitDone(u64 seq, const std::atomic<bool>& running) {
++  std::unique_lock lock(done_mutex);
++  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
++  while (done_seq.load(std::memory_order_acquire) < seq) {
++    if (!running.load() || std::chrono::steady_clock::now() > deadline) {
++      return false;
++    }
++    if (seq < done_lowest_waiter) {
++      done_lowest_waiter = seq;
++    }
++    done_cv.wait_for(lock, std::chrono::milliseconds(50));
++  }
++  return true;
++}
++
+ ReadbackResolveMode ParseReadbackResolveMode(std::string_view value) {
+   if (value == "fast") {
+     return ReadbackResolveMode::kFast;
+@@ -319,6 +513,218 @@ void CommandProcessor::CallInThreadNoWait(rex::MoveOnlyFunction<void()> fn) {
+   CallInThread(std::move(fn));
+ }
+ 
++bool CommandProcessor::SubmitCommandStream(const u8* data, u32 size_bytes, u32 gpu_address) {
++  if (!worker_running_) {
++    return false;
++  }
++  if (!data) {
++    // Synchronization requests:
++    //   size 0: wait until everything submitted so far has executed.
++    //   size 1: frame boundary - wait until everything submitted before the previous boundary has
++    //           executed (keeps at most one frame of work queued ahead of the command processor).
++    if (IsWorkerThread()) {
++      return true;
++    }
++    const u64 sync_start = NowUs();
++    bool sync_ok;
++    if (size_bytes == 0) {
++      sync_ok = WaitDone(submit_seq.load(), worker_running_);
++    } else {
++      const u64 previous = frame_mark_seq;
++      frame_mark_seq = submit_seq.load();
++      sync_ok = previous == 0 || WaitDone(previous, worker_running_);
++    }
++    stat_sync_count.fetch_add(1, std::memory_order_relaxed);
++    stat_sync_us.fetch_add(NowUs() - sync_start, std::memory_order_relaxed);
++    return sync_ok;
++  }
++  if (!size_bytes || (size_bytes & 3)) {
++    return false;
++  }
++  const u64 prep_start = NowUs();
++  // A spare dword distinguishes the full linear stream from an empty ring.
++  const size_t stream_dwords = size_t(size_bytes / 4u) + 1u;
++  std::shared_ptr<u32> bytes = StreamBufferPool::Acquire(stream_dwords);
++  std::memcpy(bytes.get(), data, size_bytes);
++  bytes.get()[stream_dwords - 1] = 0;
++  // Guest physical address of the stream when it is a guest command buffer (bridge packet keys).
++  const u32 stream_phys = gpu_address & kPhysicalAddressMask;
++  // EXEC9: the draw metadata batch the game exported for exactly this stream (same thread, right
++  // before the call).
++  std::shared_ptr<NativeMetaBatch> meta;
++  if (g_native_meta_pending) {
++    meta = std::move(g_native_meta_pending);
++    g_native_meta_pending.reset();
++    g_native_meta_claim_stat[0].fetch_add(1, std::memory_order_relaxed);
++    if (!(meta->flags & REX_NATIVE_DRAW_META_BATCH_TILE_CONTROL) &&
++        (meta->stream_base != stream_phys || meta->stream_dwords != size_bytes / 4u)) {
++      meta->poisoned = true;
++      g_native_meta_claim_stat[1].fetch_add(1, std::memory_order_relaxed);
++    }
++  } else if (g_native_meta_seen.load(std::memory_order_relaxed)) {
++    g_native_meta_claim_stat[2].fetch_add(1, std::memory_order_relaxed);
++  }
++  const XenosSettings& settings = GetXenosSettings();
++  const i32 depth = std::max(settings.sr_async_depth.Get(), 0);
++  // Queued streams: copy the indirect buffers they refer to now (nested ones too, as deep as
++  // execution goes), while they still hold this stream's data.
++  std::shared_ptr<IbSnapshots> snapshots;
++  std::shared_ptr<AluSourceHashes> alu_hashes;
++  // Predicated tiling (SET_BIN_* packets): D3D replays its tiling command buffers per tile and
++  // recycles them right after the kick (CPU-written fences), so a queued replay can read a buffer
++  // that is already being rewritten (packet overflows, rainbow garbage, broken resolves writing
++  // into textures, freezes - seen in the Friendly Fire shop). Such streams run in step with the
++  // game, as with no queue. Dist file "tiling_sync.off" disables this.
++  bool tiling = false;
++  static const bool tiling_sync = !SwitchFile("tiling_sync.off");
++  if (depth > 0) {
++    snapshots = std::make_shared<IbSnapshots>();
++    if (g_native_alu_src_check.load(std::memory_order_relaxed)) {
++      alu_hashes = std::make_shared<AluSourceHashes>();
++    }
++    size_t total = 0;
++    u32 snap_n = 0;
++    std::function<void(const u32*, u32, int)> scan = [&](const u32* dwords, u32 n, int level) {
++      u32 i = 0;
++      while (i < n) {
++        const u32 header = rex::byte_swap(dwords[i]);
++        const u32 type = header >> 30;
++        if (type == 0) {
++          i += ((header >> 16) & 0x3FFFu) + 2u;
++        } else if (type == 1) {
++          i += 3u;
++        } else if (type == 2) {
++          i += 1u;
++        } else {
++          const u32 opcode = (header >> 8) & 0x7Fu;
++          const u32 count = ((header >> 16) & 0x3FFFu) + 1u;
++          // Real tiling selects a different bin per tile; a constant select (sent every frame in
++          // single-pass rendering too) is not tiling.
++          if ((opcode == PM4_SET_BIN_SELECT || opcode == PM4_SET_BIN_SELECT_LO) && i + 1 < n) {
++            static std::atomic<u32> last_select{0xFFFFFFFFu};
++            const u32 select = rex::byte_swap(dwords[i + 1]);
++            const u32 previous = last_select.exchange(select, std::memory_order_relaxed);
++            if (previous != 0xFFFFFFFFu && previous != select) {
++              tiling = true;
++            }
++          }
++          if (alu_hashes && opcode == PM4_LOAD_ALU_CONSTANT && count >= 3 && i + 3 < n) {
++            const u32 address = rex::byte_swap(dwords[i + 1]) & 0x3FFFFFFFu;
++            const u32 size = rex::byte_swap(dwords[i + 3]) & 0xFFFu;
++            if (size) {
++              if (const u32* source =
++                      GetPhysicalForRead<u32>(physical_memory_, address, size * sizeof(u32))) {
++                alu_hashes->emplace((static_cast<u64>(address) << 12) | size,
++                                    AluSourceHash(source, size));
++              }
++            }
++          }
++          if ((opcode == PM4_INDIRECT_BUFFER || opcode == PM4_INDIRECT_BUFFER_PFD) && count >= 2 &&
++              i + 2 < n && level < 5) {
++            const u32 ptr = GPUToCPU(CPUToGPU(rex::byte_swap(dwords[i + 1])));
++            const u32 length = rex::byte_swap(dwords[i + 2]) & 0xFFFFFu;
++            const u64 key = IbKey(ptr, length);
++            if (length && total + length * 4u < (64u << 20) && !snapshots->count(key)) {
++              if (const u32* source =
++                      GetPhysicalForRead<u32>(physical_memory_, ptr, length * sizeof(u32))) {
++                std::shared_ptr<u32> copy = StreamBufferPool::Acquire(length + 1u);
++                std::memcpy(copy.get(), source, length * sizeof(u32));
++                copy.get()[length] = 0;
++                total += length * 4u;
++                ++snap_n;
++                (*snapshots)[key] = copy;
++                scan(copy.get(), length, level + 1);
++              }
++            }
++          }
++          i += count + 1u;
++        }
++      }
++    };
++    scan(bytes.get(), size_bytes / 4u, 0);
++    stat_snap_bytes.fetch_add(total, std::memory_order_relaxed);
++    stat_snap_count.fetch_add(snap_n, std::memory_order_relaxed);
++  }
++  const u64 seq = submit_seq.fetch_add(1) + 1;
++  const u64 submit_start = NowUs();
++  stat_prep_us.fetch_add(submit_start - prep_start, std::memory_order_relaxed);
++  enqueue_us[seq % kEnqueueSlots].store(submit_start, std::memory_order_relaxed);
++  CallInThread([this, bytes, stream_dwords, size_bytes, seq, snapshots, alu_hashes, stream_phys,
++                meta]() {
++    const u64 exec_start = NowUs();
++    memory::RingBuffer reader(reinterpret_cast<u8*>(bytes.get()), stream_dwords * sizeof(u32));
++    reader.SetWriteOffset(size_bytes);
++    ib_snapshots = snapshots.get();
++    ib_alu_hashes = alu_hashes.get();
++    const u32 outer_stream_base = ib_stream_base;
++    ib_stream_base = stream_phys;
++    const NativeMetaBatch* outer_meta = g_native_meta_active;
++    g_native_meta_active = meta.get();
++    ExecutePacketsResync(&reader);
++    g_native_meta_active = outer_meta;
++    ib_stream_base = outer_stream_base;
++    ib_snapshots = nullptr;
++    ib_alu_hashes = nullptr;
++    OnPrimaryBufferEnd();
++    stat_exec_us.fetch_add(NowUs() - exec_start, std::memory_order_relaxed);
++    MarkDone(seq);
++  });
++  stat_count.fetch_add(1, std::memory_order_relaxed);
++  stat_bytes.fetch_add(size_bytes, std::memory_order_relaxed);
++  // With a queue depth of N, return once everything up to N streams back has executed, so the
++  // submitting thread prepares the next stream while the command processor executes this one.
++  u64 need = seq > static_cast<u64>(depth) ? seq - static_cast<u64>(depth) : 0;
++  // D3D sends the SET_BIN packets and the replayed tiling buffers as separate streams, so
++  // everything in the 100 ms after a SET_BIN stream runs in step.
++  static std::atomic<u64> tiling_until_us{0};
++  if (tiling) {
++    tiling_until_us.store(NowUs() + 100000, std::memory_order_relaxed);
++  }
++  if (tiling_sync && NowUs() < tiling_until_us.load(std::memory_order_relaxed)) {
++    need = seq;
++    stat_tiling_syncs.fetch_add(1, std::memory_order_relaxed);
++  }
++  bool ok = need == 0 || WaitDone(need, worker_running_);
++  // Bound the lag in time as well: while the oldest stream still queued has waited longer than
++  // max_lag, wait for that one stream only, so the lag goes back under the limit and the submitter
++  // keeps working ahead (on 4-core laptops a full drain stopped the game thread 30-50 times a
++  // second: uneven frame times). Dist file "gpu_lag_full_drain": let the command processor catch
++  // up completely instead.
++  static const bool full_drain = [] {
++    const bool on = SwitchFile("gpu_lag_full_drain");
++    REXGPU_INFO("GPU queue lag limit: {}",
++                on ? "full drain (gpu_lag_full_drain)" : "wait until back under the limit");
++    return on;
++  }();
++  const i32 max_lag = settings.sr_async_max_lag_us.Get();
++  if (ok && depth > 0 && max_lag > 0) {
++    bool counted = false;
++    while (ok) {
++      const u64 oldest = done_seq.load(std::memory_order_acquire) + 1;
++      if (oldest > seq || seq - oldest >= kEnqueueSlots ||
++          NowUs() - enqueue_us[oldest % kEnqueueSlots].load(std::memory_order_relaxed) <=
++              static_cast<u64>(max_lag)) {
++        break;
++      }
++      if (!counted) {
++        stat_lag_drains.fetch_add(1, std::memory_order_relaxed);
++        counted = true;
++      }
++      ok = WaitDone(full_drain ? seq : oldest, worker_running_);
++      if (full_drain) {
++        break;
++      }
++    }
++  }
++  stat_wait_us.fetch_add(NowUs() - submit_start, std::memory_order_relaxed);
++  MaybeLogStats();
++  if (!ok) {
++    REXGPU_ERROR("Command stream submission timed out");
++    return false;
++  }
++  return true;
++}
++
+ void CommandProcessor::ClearCaches() {}
+ 
+ void CommandProcessor::InvalidateGPUMemory() {}
+@@ -756,7 +1162,23 @@ u32 CommandProcessor::ExecutePrimaryBuffer(u32 read_index, u32 write_index) {
+ void CommandProcessor::ExecuteIndirectBuffer(u32 ptr, u32 count) {
+   REX_PROFILE_SCOPE("gpu");
+ 
+-  u8* indirect_buffer = GetPhysicalForWrite(physical_memory_, ptr, count * sizeof(u32));
++  u8* indirect_buffer = nullptr;
++  if (ib_snapshots) {
++    // A queued stream: the copy taken at submit time (the game may have reused the memory since).
++    auto it = ib_snapshots->find(IbKey(ptr, count));
++    if (it != ib_snapshots->end()) {
++      indirect_buffer = reinterpret_cast<u8*>(it->second.get());
++    } else {
++      static std::atomic<u32> misses{0};
++      if (misses.fetch_add(1, std::memory_order_relaxed) < 50) {
++        REXGPU_ERROR("IB snapshot miss: {:08X} len {:X} depth {}", ptr, count,
++                     indirect_buffer_depth);
++      }
++    }
++  }
++  if (!indirect_buffer) {
++    indirect_buffer = GetPhysicalForWrite(physical_memory_, ptr, count * sizeof(u32));
++  }
+   if (!indirect_buffer) {
+     REXGPU_ERROR("indirect buffer is outside physical memory");
+     return;
+@@ -1703,6 +2125,28 @@ bool CommandProcessor::ExecutePacketType3_LOAD_ALU_CONSTANT(memory::RingBuffer*
+   if (!xlat_address) {
+     return true;
+   }
++  if (g_native_alu_src_check.load(std::memory_order_relaxed) && size_dwords && type < 5) {
++    // Native-frame verification: did the source words change between the submit-time scan and
++    // now?
++    const AluSourceHashes* hashes = ib_alu_hashes;
++    const auto it = hashes ? hashes->find((static_cast<u64>(address) << 12) | size_dwords)
++                           : AluSourceHashes::const_iterator{};
++    if (!hashes || it == hashes->end()) {
++      g_native_alu_src_unknown.fetch_add(1, std::memory_order_relaxed);
++    } else {
++      g_native_alu_src_checked[type].fetch_add(1, std::memory_order_relaxed);
++      if (it->second != AluSourceHash(xlat_address, size_dwords)) {
++        g_native_alu_src_changed[type].fetch_add(1, std::memory_order_relaxed);
++        const u32 e = g_native_alu_src_example_n.fetch_add(1, std::memory_order_relaxed);
++        if (e < 4) {
++          g_native_alu_src_example[e][0].store(address, std::memory_order_relaxed);
++          g_native_alu_src_example[e][1].store(size_dwords | (index << 16),
++                                               std::memory_order_relaxed);
++          g_native_alu_src_example[e][2].store(type, std::memory_order_relaxed);
++        }
++      }
++    }
++  }
+   switch (type) {
+     case 0:
+       WriteALURangeFromMem(index, xlat_address, size_dwords);
+diff --git a/src/gpu/xenos/command_processor.h b/src/gpu/xenos/command_processor.h
+index e45dc4a8..3810a0d7 100644
+--- a/src/gpu/xenos/command_processor.h
++++ b/src/gpu/xenos/command_processor.h
+@@ -107,6 +107,20 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
+ 
+   void CallInThread(rex::MoveOnlyFunction<void()> fn);
+ 
++  /**
++   * Queues a linear big-endian PM4 stream for the command processor thread, as an alternative to
++   * the primary ring (Saints Reborn's D3D kick hook submits every command buffer this way). The
++   * data is copied, so the caller may reuse it at once. The call waits until everything up to
++   * gpu.xenos.sr_async_depth streams back has executed (0 = this stream), and while the oldest
++   * queued stream is older than gpu.xenos.sr_async_max_lag_us. With data == nullptr it waits
++   * instead: size 0 = until all submitted streams have executed, size 1 = frame boundary (until
++   * everything before the previous boundary has executed). gpu_address is the stream's guest
++   * physical address when it is a guest command buffer (0 otherwise), for the native-frame
++   * bridge's draw packet keys. Returns false when the command processor is not running or a wait
++   * timed out.
++   */
++  bool SubmitCommandStream(const u8* data, u32 size_bytes, u32 gpu_address = 0);
++
+   /**
+    * Runs a function on the worker and waits for it. It runs on the calling thread when that is the
+    * worker or the worker is not running.
+diff --git a/src/gpu/xenos/xenos_graphics_driver_base.cpp b/src/gpu/xenos/xenos_graphics_driver_base.cpp
+index 0a70a47c..83ab9687 100644
+--- a/src/gpu/xenos/xenos_graphics_driver_base.cpp
++++ b/src/gpu/xenos/xenos_graphics_driver_base.cpp
+@@ -274,6 +274,12 @@ void XenosGraphicsDriverBase::EnableReadPointerWriteBack(u32 ptr, u32 block_size
+   command_processor_->EnableReadPointerWriteBack(ptr, block_size_log2);
+ }
+ 
++bool XenosGraphicsDriverBase::SubmitCommandStream(const u8* data, u32 size_bytes,
++                                                  u32 gpu_address) {
++  return command_processor_ &&
++         command_processor_->SubmitCommandStream(data, size_bytes, gpu_address);
++}
++
+ FrameStatus XenosGraphicsDriverBase::WaitForFrame(u32 timeout_ms) {
+   std::unique_lock lock(frame_mutex_);
+   frame_signal_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+diff --git a/src/gpu/xenos/xenos_graphics_driver_base.h b/src/gpu/xenos/xenos_graphics_driver_base.h
+index 4892b3eb..b55cc45a 100644
+--- a/src/gpu/xenos/xenos_graphics_driver_base.h
++++ b/src/gpu/xenos/xenos_graphics_driver_base.h
+@@ -82,6 +82,7 @@ class REX_GPU_XENOS_API XenosGraphicsDriverBase : public IXenosGraphicsDriver,
+   void RenderOverlays(ImDrawData& draw_data) override;
+   void InitializeRingBuffer(u32 address, u32 size_log2) override;
+   void EnableReadPointerWriteBack(u32 address, u32 block_size_log2) override;
++  bool SubmitCommandStream(const u8* data, u32 size_bytes, u32 gpu_address) override;
+   u32 ReadRegister(u32 index) override;
+   void WriteRegister(u32 index, u32 value) override;
+ 
+diff --git a/src/gpu/xenos/xenos_settings.h b/src/gpu/xenos/xenos_settings.h
+index 6296a1ac..283aea85 100644
+--- a/src/gpu/xenos/xenos_settings.h
++++ b/src/gpu/xenos/xenos_settings.h
+@@ -42,6 +42,14 @@ class XenosSettings : public SettingOwner {
+   REX_SETTING(std::string, dump_shaders, "", "Path to dump shaders to");
+   REX_SETTING(std::string, swap_post_effect, "none", "Swap post effect",
+               Allowed("none", "fxaa", "fxaa_extreme"), kRequiresRestart);
++  REX_SETTING(i32, sr_async_depth, 0,
++              "Command streams SubmitCommandStream may leave queued ahead of the command "
++              "processor, 0 to wait for each stream to execute",
++              Range{0, 64});
++  REX_SETTING(i32, sr_async_max_lag_us, 4000,
++              "With sr_async_depth above 0, when the oldest queued command stream has waited "
++              "longer than this, the submitter waits for it, 0 for no limit",
++              Range{0, 1000000});
+   REX_SETTING(bool, store_shaders, true,
+               "Keep compiled shaders on disk and load them on later runs to avoid stutter");
+   REX_SETTING(bool, mrt_edram_used_range_clamp_to_min, true,
+-- 
+2.55.0.windows.5
+

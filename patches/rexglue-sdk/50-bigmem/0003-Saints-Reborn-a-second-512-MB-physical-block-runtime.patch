@@ -1,0 +1,2351 @@
+From 75c6fc3b554086426a2746a827c5619fa97536f7 Mon Sep 17 00:00:00 2001
+From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:41:59 -0700
+Subject: [PATCH 3/3] Saints Reborn: a second 512 MB physical block
+ (runtime.physical_ext)
+
+Port of the v0.10 patch's 1 GB guest memory. With runtime.physical_ext the
+0xC0000000 view, a third alias of the console's 512 MB that titles do not
+allocate from, maps a second 512 MB block: guest 0xC0000000-0xDFFFFFFF =
+physical 0x20000000-0x3FFFFFFF, guest = 0xA0000000 + physical over 1 GB.
+Default 0: the layout and every size stay exactly as before.
+
+Modes: 1 only an MmAllocatePhysicalMemoryEx that asks for physical
+0x20000000 or above gets it, 2 also 64 KB page allocations that do not fit
+below, 3 64 KB page allocations first (when their range reaches the block).
+An allocation there keeps the caller's physical range; a 16 MB page one
+keeps its size and alignment, a 4 KB page one never goes there (no view
+shows the block in 4 KB pages). The block's first 64 KB stay reserved: the
+XDK's Direct3D ends a list at a link of 0xC0000000. Not counted in the
+title budget. MmQueryStatistics reports the block (highest_physical_page,
+system.available_pages).
+
+The graphics driver decides: the block stays pending until the driver's
+shared memory reports what it covers (IPhysicalMemory::
+SetCoveredPhysicalSize), then turns on or off once, so no allocation can
+land in it before that; an allocation that wants it waits for the report.
+Without a graphics system, or one without a driver, the runtime reports
+512 MB at attach. A driver that sets up again (a resolution scale
+change) covers exactly the size it reported first (IPhysicalMemory::
+GetCoveredPhysicalSize): with the block on the Direct3D 12 shared memory
+fails rather than fall back to 512 MB, and a block that is off stays off.
+The runtime refuses runtime.physical_ext on code generated without the
+[physical_ext] table (the PPCImage codegen flag).
+
+GPU: SharedMemory::kBufferSize stays 512 MB for everything sized to the
+console; kMaxBufferSize (1 GB) sizes the page tables, and BufferSize() is
+what the driver covers. Texture keys take 18 bit page numbers. Direct3D 12
+covers 1 GB only on AMD unless gpu.d3d12.physical_ext_any_vendor, and with
+4 GB of video memory when the buffer is committed in full; otherwise, and
+always on Vulkan and the null driver, it covers 512 MB and the block stays
+off. One log line says which. LOAD_ALU_CONSTANT no longer masks addresses
+to 30 bits.
+
+On top of 20-gpu: its content-check tables (page hashes, volatile
+regions, upload segments) are sized from kMaxBufferSize and the per-frame
+revalidation walks what the buffer covers; the command processor's stream
+address, write-back invalidations, indirect-buffer snapshot keys and
+ALU-constant source keys go through GPUPhysicalAddress, as execution looks
+them up; the native bridge's address helpers keep second-block addresses;
+the draw-resolution clamp gets the physical size.
+
+Unit tests: tests/unit/kernel/physical_ext_test.cpp (range, page sizes,
+the reservation, no graphics system) and a graphics system case without a
+driver. Tested on the bare title (no project code) with the codegen table:
+0, 1 and 3 load the world and play; 3 puts its 64 KB page allocations in
+the block.
+---
+ docs/site/pages/reference/cvars.md            |   2 +
+ docs/site/pages/runtime/memory.md             |  18 ++
+ include/rex/guest.h                           |  29 ++-
+ include/rex/kernel/heap.h                     |  99 ++++++++-
+ include/rex/kernel/runtime_settings.h         |   4 +
+ include/rex/xenos/texture.h                   |   4 +-
+ src/gpu/graphics_system.cpp                   |   1 +
+ src/gpu/xenos/command_processor.cpp           |  37 ++--
+ src/gpu/xenos/d3d12/command_processor.cpp     |  10 +-
+ .../d3d12/native_frame_bridge_verify.inc      |   7 +-
+ src/gpu/xenos/d3d12/shared_memory.cpp         | 117 +++++++----
+ src/gpu/xenos/d3d12/texture_cache.cpp         |  20 +-
+ src/gpu/xenos/d3d12/texture_cache.h           |  11 +-
+ src/gpu/xenos/host/d3d12/d3d12_provider.cpp   |   1 +
+ src/gpu/xenos/host/d3d12/d3d12_provider.h     |   3 +
+ src/gpu/xenos/host/d3d12/d3d12_settings.h     |   3 +
+ src/gpu/xenos/null/null_command_processor.cpp |   4 +
+ src/gpu/xenos/physical_memory.h               |  38 +++-
+ src/gpu/xenos/pipeline/texture/cache.cpp      |  16 +-
+ src/gpu/xenos/pipeline/texture/cache.h        |  17 +-
+ src/gpu/xenos/primitive_processor.cpp         |  12 +-
+ src/gpu/xenos/primitive_processor.h           |   2 +-
+ src/gpu/xenos/shared_memory.cpp               |  51 ++---
+ src/gpu/xenos/shared_memory.h                 |  11 +-
+ src/gpu/xenos/vulkan/command_processor.cpp    |   8 +-
+ src/gpu/xenos/vulkan/shared_memory.cpp        |  19 +-
+ src/gpu/xenos/vulkan/texture_cache.cpp        |  18 +-
+ src/kernel/memory.cpp                         | 188 +++++++++++++++---
+ src/kernel/title_context.cpp                  |  48 +++--
+ src/kernel/title_context.h                    |   3 +
+ src/kernel/title_state.cpp                    |  10 +
+ src/kernel/xboxkrnl/xboxkrnl_memory.cpp       |  29 ++-
+ src/xenos/texture_layout.cpp                  |  23 ++-
+ tests/unit/CMakeLists.txt                     |   1 +
+ tests/unit/gpu/graphics_system_test.cpp       |  18 ++
+ tests/unit/kernel/physical_ext_test.cpp       |  95 +++++++++
+ 36 files changed, 767 insertions(+), 210 deletions(-)
+ create mode 100644 tests/unit/kernel/physical_ext_test.cpp
+
+diff --git a/docs/site/pages/reference/cvars.md b/docs/site/pages/reference/cvars.md
+index ef421fc3..115c939b 100644
+--- a/docs/site/pages/reference/cvars.md
++++ b/docs/site/pages/reference/cvars.md
+@@ -344,6 +344,7 @@ Compatibility and debugging switches. Leave these at the default. Change one onl
+ | `gpu.d3d12.native_stencil_value_output_intel` | `bool` | `false` |  | Use native stencil value output on Intel graphics. |
+ | `gpu.d3d12.render_target_path` | `string` | `""` | init only | How render targets are emulated, not a folder. `rtv` uses render target views and `rov` uses rasterizer ordered views. When empty, the driver uses rasterizer ordered views on an Intel adapter that supports them, and render target views on any other adapter. Any other value is refused. |
+ | `gpu.d3d12.tiled_shared_memory` | `bool` | `true` | requires restart | Use tiled shared memory. |
++| `gpu.d3d12.physical_ext_any_vendor` | `bool` | `false` | requires restart | Let a GPU that is not AMD read the second physical block of `runtime.physical_ext`. See [Second Physical Block](../runtime/memory.md#second-physical-block). |
+ | `gpu.d3d12.debug` | `bool` | `false` | init only | Enable the Direct3D 12 and DXGI debug layer. |
+ | `gpu.d3d12.break_on_error` | `bool` | `false` |  | Break into the debugger on a Direct3D 12 validation error. |
+ | `gpu.d3d12.break_on_warning` | `bool` | `false` |  | Break into the debugger on a Direct3D 12 validation warning. |
+@@ -371,6 +372,7 @@ These settings exist while the `rexkernel` SDK module is connected. Declared by
+ | `runtime.protect_zero` | `bool` | `true` | locked in game | Any access to the first 64 KiB of guest memory faults, which catches null pointers. |
+ | `runtime.protect_on_release` | `bool` | `false` | locked in game | Released memory faults on access. |
+ | `runtime.scribble_heap` | `bool` | `false` | locked in game | Fill new heap memory with a pattern. |
++| `runtime.physical_ext` | `u32` | `0` | locked in game | A second 512 MiB physical block at `0xC0000000`. 0 off, 1 for allocations that ask for it, 2 also for 64 KiB page allocations that do not fit below, 3 for 64 KiB page allocations first. See [Second Physical Block](../runtime/memory.md#second-physical-block). |
+ | `runtime.host_commit_cache` | `bool` | `true` | locked in game | Skip the host commit of a virtual page whose host memory is still committed read write from an earlier commit. |
+ | `runtime.ignore_thread_priorities` | `bool` | `true` |  | Ignore the priorities that guest threads set. |
+ | `runtime.ignore_thread_affinities` | `bool` | `true` |  | Ignore the affinities that guest threads set. |
+diff --git a/docs/site/pages/runtime/memory.md b/docs/site/pages/runtime/memory.md
+index 6993329d..4f5f4415 100644
+--- a/docs/site/pages/runtime/memory.md
++++ b/docs/site/pages/runtime/memory.md
+@@ -207,6 +207,24 @@ Physical memory is the 512 MiB of RAM of the console. The runtime maps it at hos
+ 
+ Systems and drivers read and write physical memory through `IPhysicalMemory` from `rex/guest.h`, which takes physical addresses from `0` to `0x1FFFFFFF`. Its calls ignore guest allocation and page protection, because they go through the host mapping at `base + 0x100000000`, which is committed read write for all 512 MiB. See [Writing a Driver](../devices/driver-context.md#physical-memory) for the calls.
+ 
++## Second Physical Block
++
++`runtime.physical_ext` gives the guest a second 512 MiB of physical memory. The `0xC0000000` view, a third view of the console's 512 MiB that titles do not allocate from, then maps the new block: guest `0xC0000000` to `0xDFFFFFFF` is physical `0x20000000` to `0x3FFFFFFF`, so guest address `A` is physical `A - 0xA0000000` across both blocks. The view has 64 KiB pages, and its first 16 MiB are reserved in `va0000000` instead. Its first 64 KiB stay reserved, because the XDK's Direct3D ends a list at a link of `0xC0000000`.
++
++| Value | Who gets the block |
++|---|---|
++| 0 | Nobody. The layout is the console's. |
++| 1 | An `MmAllocatePhysicalMemoryEx` whose lowest physical address is `0x20000000` or above, within its address range. Nothing a title does by itself changes. |
++| 2 | Also a 64 KiB page allocation that does not fit in the first 512 MiB. |
++| 3 | 64 KiB page allocations first, a test that moves every such pool of the title above 512 MiB. |
++
++- Allocations in the block do not count against the [title budget](#title-budget).
++- A 16 MiB page allocation in the block keeps its size and alignment. A 4 KiB page allocation never goes there, because no view shows the block in 4 KiB pages, so one that asks for the block gets nothing.
++- `MmQueryStatistics` reports the block in `highest_physical_page` and its free pages in `system.available_pages`. With 2 and 3 its pages also count in the title figures.
++- The graphics driver decides. Until its shared memory calls `IPhysicalMemory::SetCoveredPhysicalSize` with the size it reads, nothing goes into the block, and an allocation that wants it waits, at most 10 seconds. A size of 1 GiB turns the block on and a smaller one turns it off, once. `IPhysicalMemory::GetPhysicalSize` returns the size to cover: 1 GiB until the block is off. Without a graphics driver the runtime reports 512 MiB.
++- The Direct3D 12 driver reads the block only on AMD GPUs, unless `gpu.d3d12.physical_ext_any_vendor` is set, and with 4 GB of video memory when the GPU copy of physical memory is committed in full. The Vulkan and null drivers read 512 MiB. The log line `Physical memory: the second block is` says which.
++- The XDK's Direct3D converts addresses inline for 512 MiB. A title must be generated with a [`[physical_ext]`](../reference/manifest.md#physical_ext) table, or it hangs at the first access through the block.
++
+ ## Write Watches
+ 
+ A write watch makes the next write to a physical page call the write listeners. Graphics drivers use it to detect when the game changes memory that they copied to the GPU. `IPhysicalWriteWatch` from `rex/guest.h` sets watches. See [Writing a Driver](../devices/driver-context.md#write-watches) for its calls, the listener rules and the writes that call the listeners.
+diff --git a/include/rex/guest.h b/include/rex/guest.h
+index ce786b56..2039b77b 100644
+--- a/include/rex/guest.h
++++ b/include/rex/guest.h
+@@ -44,13 +44,38 @@ class IPhysicalWriteListener {
+ };
+ 
+ /**
+- * Guest physical memory. Each call fails only for a range outside the 512 MiB of physical memory.
+- * It does not check mapping or protection.
++ * Guest physical memory. Each call fails only for a range outside physical memory, 512 MiB, or
++ * 1 GiB with the second physical block of runtime.physical_ext. It does not check mapping or
++ * protection.
+  */
+ class IPhysicalMemory {
+  public:
+   virtual ~IPhysicalMemory() = default;
+ 
++  /**
++   * Returns the size of physical memory a graphics driver must cover: 512 MiB, or 1 GiB while the
++   * second physical block of runtime.physical_ext is mapped and not turned off.
++   */
++  [[nodiscard]] virtual u32 GetPhysicalSize() const { return 0x20000000; }
++
++  /**
++   * Tells the size of physical memory the graphics driver covers, once, before it reads guest
++   * memory. The second physical block is turned on when the driver covers it and off otherwise;
++   * until then nothing is allocated there.
++   *
++   * @param size The bytes the driver covers.
++   * @param reason Why, for the log.
++   */
++  virtual void SetCoveredPhysicalSize([[maybe_unused]] u32 size,
++                                      [[maybe_unused]] std::string_view reason) {}
++
++  /**
++   * Returns the size of physical memory a graphics driver reported with SetCoveredPhysicalSize, 0
++   * while the second physical block waits for the report, 512 MiB without the block. A driver
++   * that sets up again must cover at least this much.
++   */
++  [[nodiscard]] virtual u32 GetCoveredPhysicalSize() const { return 0x20000000; }
++
+   /**
+    * Copies guest physical memory into a buffer.
+    *
+diff --git a/include/rex/kernel/heap.h b/include/rex/kernel/heap.h
+index 7e017635..ff42d167 100644
+--- a/include/rex/kernel/heap.h
++++ b/include/rex/kernel/heap.h
+@@ -16,10 +16,12 @@
+ #include <atomic>
+ #include <cassert>
+ #include <cstddef>
++#include <condition_variable>
+ #include <cstdint>
+ #include <memory>
+ #include <mutex>
+ #include <string>
++#include <string_view>
+ #include <type_traits>
+ #include <utility>
+ #include <vector>
+@@ -480,9 +482,10 @@ class REX_KERNEL_API PhysicalHeap : public BaseHeap {
+    *
+    * @param heap_base The heap offset relative to membase.
+    * @param parent_heap The heap that performs allocation in the guest virtual address space.
++   * @param physical_base Physical address of heap_base, 0 for the views of the first 512 MiB.
+    */
+   void Initialize(kernel::GuestAddressSpace* memory, u8* membase, HeapType heap_type, u32 heap_base,
+-                  u32 heap_size, u32 page_size, VirtualHeap* parent_heap);
++                  u32 heap_size, u32 page_size, VirtualHeap* parent_heap, u32 physical_base = 0);
+ 
+   /**
+    * Allocates pages in the parent heap and maps them at the matching address of this heap.
+@@ -605,6 +608,7 @@ class REX_KERNEL_API PhysicalHeap : public BaseHeap {
+   std::unique_lock<rex::platform::RankedMutex> AcquireHostPageReconcileLock() const override;
+ 
+   VirtualHeap* parent_heap_; /**< Virtual heap whose pages back this physical heap. */
++  u32 physical_base_ = 0;    /**< Physical address of heap_base_, without the 0x1000 offset. */
+ 
+   u32 system_page_size_;
+   /** Number of host pages that cover the heap including host_address_offset_. */
+@@ -738,7 +742,82 @@ class REX_KERNEL_API GuestAddressSpace : public ISystemHeap {
+   /** Translates a guest physical address to a host pointer. The contents are big endian. */
+   template <typename T = u8*>
+   T TranslatePhysical(u32 guest_address) const {
+-    return reinterpret_cast<T>(physical_membase_ + (guest_address & 0x1FFFFFFF));
++    return reinterpret_cast<T>(physical_membase_ + (physical_ext_layout_
++                                                        ? ExtendedPhysicalAddress(guest_address)
++                                                        : guest_address & 0x1FFFFFFF));
++  }
++
++  /**
++   * Returns the physical address of an address in a physical view, or of a physical address, when
++   * the second 512 MiB block is mapped: guest 0xC0000000 to 0xDFFFFFFF is physical 0x20000000 to
++   * 0x3FFFFFFF, and every other address keeps its low 29 bits. Ignores the 0x1000 offset of the
++   * 0xE0000000 view, like TranslatePhysical.
++   */
++  static constexpr u32 ExtendedPhysicalAddress(u32 address) {
++    if (address - 0xC0000000u < 0x20000000u) {
++      return address - 0xA0000000u;
++    }
++    if (address - 0x20000000u < 0x20000000u) {
++      return address;
++    }
++    return address & 0x1FFFFFFF;
++  }
++
++  /** Returns the size of physical memory: 512 MiB, or 1 GiB with the second physical block. */
++  u32 GetPhysicalSize() const { return physical_ext_layout_ ? 0x40000000 : 0x20000000; }
++
++  /**
++   * Returns who may allocate from the second physical block, runtime.physical_ext: 0 nobody, 1 an
++   * allocation that asks for physical memory at 0x20000000 or above, 2 also 64 KiB page
++   * allocations that do not fit below, 3 64 KiB page allocations first. 0 until the graphics
++   * driver turned the block on with SetCoveredPhysicalSize, and after it turned it off.
++   */
++  u32 GetPhysicalExtMode() const {
++    return physical_ext_state_.load(std::memory_order_acquire) == PhysicalExtState::kOn
++               ? physical_ext_mode_
++               : 0;
++  }
++
++  /**
++   * Returns the size of physical memory the graphics driver must cover: 1 GiB while the second
++   * physical block is mapped and not turned off, 512 MiB otherwise.
++   */
++  u32 GetPhysicalSizeToCover() const {
++    return physical_ext_state_.load(std::memory_order_acquire) == PhysicalExtState::kOff
++               ? 0x20000000
++               : GetPhysicalSize();
++  }
++
++  /**
++   * Takes the size of physical memory the graphics driver covers, once, before the driver reads
++   * guest memory. The second physical block is turned on when the driver covers it and off
++   * otherwise. Nothing is allocated there before this, so turning it off is always safe, and an
++   * allocation that wants the block waits for it.
++   *
++   * @param size The bytes of physical memory the driver covers.
++   * @param reason The driver's reason, for the log.
++   */
++  void SetCoveredPhysicalSize(u32 size, std::string_view reason);
++
++  /**
++   * Returns the size of physical memory the graphics driver reported: 1 GiB once the second
++   * physical block is on, 512 MiB when it is off or not mapped, 0 while the report is pending.
++   */
++  u32 GetCoveredPhysicalSize() const {
++    switch (physical_ext_state_.load(std::memory_order_acquire)) {
++      case PhysicalExtState::kPending:
++        return 0;
++      case PhysicalExtState::kOn:
++        return GetPhysicalSize();
++      case PhysicalExtState::kOff:
++        break;
++    }
++    return 0x20000000;
++  }
++
++  /** Returns the heap of the second physical block, null when it is not mapped. */
++  PhysicalHeap* GetExtendedPhysicalHeap() {
++    return physical_ext_layout_ ? &heaps_.vc0000000 : nullptr;
+   }
+ 
+   /**
+@@ -925,6 +1004,22 @@ class REX_KERNEL_API GuestAddressSpace : public ISystemHeap {
+   u32 system_allocation_granularity_ = 0;
+   u8* virtual_membase_ = nullptr;
+   u8* physical_membase_ = nullptr;
++  /**
++   * Waits until the graphics driver turned the second physical block on or off, at most 10 s.
++   *
++   * @return True when the block is on.
++   */
++  bool WaitForPhysicalExt();
++
++  /** True when 0xC0000000 maps the second physical block instead of the first 512 MiB. */
++  bool physical_ext_layout_ = false;
++  /** runtime.physical_ext, read once in Initialize. */
++  u32 physical_ext_mode_ = 0;
++  enum class PhysicalExtState : u8 { kPending, kOn, kOff };
++  /** Set once from kPending, by SetCoveredPhysicalSize or a WaitForPhysicalExt timeout. */
++  std::atomic<PhysicalExtState> physical_ext_state_{PhysicalExtState::kOff};
++  std::mutex physical_ext_mutex_;
++  std::condition_variable physical_ext_changed_;
+ 
+   struct FunctionTableEntry {
+     u32 table_base;
+diff --git a/include/rex/kernel/runtime_settings.h b/include/rex/kernel/runtime_settings.h
+index 834d8d9b..06b818de 100644
+--- a/include/rex/kernel/runtime_settings.h
++++ b/include/rex/kernel/runtime_settings.h
+@@ -29,6 +29,10 @@ class REX_KERNEL_API RuntimeSettings final : public SettingOwner {
+   REX_SETTING(bool, scribble_heap, false, "Fill new heap memory with a pattern", kLockedInGame);
+   REX_SETTING(bool, host_commit_cache, true,
+               "Skip the host commit of virtual pages already committed read write", kLockedInGame);
++  REX_SETTING(u32, physical_ext, 0,
++              "Second 512 MiB physical block at 0xC0000000: 0 off, 1 allocations that ask, 2 also "
++              "spill, 3 first",
++              Range{0, 3}, kLockedInGame);
+   REX_SETTING(bool, ignore_thread_priorities, true, "Ignore guest thread priorities");
+   REX_SETTING(bool, ignore_thread_affinities, true, "Ignore guest thread affinities");
+   REX_SETTING(bool, ffmpeg_verbose, false, "Log FFmpeg messages for XMA decoding");
+diff --git a/include/rex/xenos/texture.h b/include/rex/xenos/texture.h
+index b6445807..6223cea2 100644
+--- a/include/rex/xenos/texture.h
++++ b/include/rex/xenos/texture.h
+@@ -40,11 +40,13 @@ namespace rex::xenos {
+  * @param mip_page_out Receives the mip page, 0 when no mips are present.
+  * @param mip_min_level_out Receives the first present level.
+  * @param mip_max_level_out Receives the last present level.
++ * @param second_physical_block True when the GPU reads the second physical block of
++ *     runtime.physical_ext: a page there keeps 18 bits, and the 0xC0000000 range is that block.
+  */
+ void GetSubresourcesFromFetchConstant(const xenos::TextureFetch& fetch, u32* width_minus_1_out,
+                                       u32* height_minus_1_out, u32* depth_or_array_size_minus_1_out,
+                                       u32* base_page_out, u32* mip_page_out, u32* mip_min_level_out,
+-                                      u32* mip_max_level_out);
++                                      u32* mip_max_level_out, bool second_physical_block = false);
+ 
+ /** Returns the first mip level stored in the packed mip tail. */
+ inline u32 GetPackedMipLevel(u32 width, u32 height) {
+diff --git a/src/gpu/graphics_system.cpp b/src/gpu/graphics_system.cpp
+index 99073b9e..d5d4332a 100644
+--- a/src/gpu/graphics_system.cpp
++++ b/src/gpu/graphics_system.cpp
+@@ -159,6 +159,7 @@ Result<void> GraphicsSystem::AttachTitle(const TitleInfo& info, IPhysicalMemory&
+   if (state_->driver == nullptr) {
+     state_->title_info = info;
+     state_->memory = &memory;
++    memory.SetCoveredPhysicalSize(0x20000000, "no graphics driver");
+     return {};
+   }
+   return state_->driver->AttachTitle(info, memory, watch, interrupts);
+diff --git a/src/gpu/xenos/command_processor.cpp b/src/gpu/xenos/command_processor.cpp
+index 5dbf3546..0b3862ca 100644
+--- a/src/gpu/xenos/command_processor.cpp
++++ b/src/gpu/xenos/command_processor.cpp
+@@ -367,7 +367,7 @@ ReadbackResolveMode ParseReadbackResolveMode(std::string_view value) {
+ log::OncePerKey<1> store_failed_once;
+ 
+ void StoreReleaseHost(IPhysicalMemory& memory, u32 address, u32 value) {
+-  const u32 physical = address & kPhysicalAddressMask;
++  const u32 physical = GPUPhysicalAddress(address);
+   if (auto stored = memory.StoreRelease32(physical, value); !stored) {
+     REXGPU_WARN_ONCE(store_failed_once, 0, "GPU: Store to physical {:08X} failed, {}", physical,
+                      stored.error().message);
+@@ -379,7 +379,7 @@ void StoreRelease(IPhysicalMemory& memory, u32 address, u32 value) {
+ }
+ 
+ u32 LoadAcquire(IPhysicalMemory& memory, u32 address) {
+-  auto value = memory.LoadAcquire32(address & kPhysicalAddressMask);
++  auto value = memory.LoadAcquire32(GPUPhysicalAddress(address));
+   return value ? rex::byte_swap(*value) : 0;
+ }
+ 
+@@ -645,7 +645,7 @@ bool CommandProcessor::SubmitCommandStream(const u8* data, u32 size_bytes, u32 g
+   std::memcpy(bytes.get(), data, size_bytes);
+   bytes.get()[stream_dwords - 1] = 0;
+   // Guest physical address of the stream when it is a guest command buffer (bridge packet keys).
+-  const u32 stream_phys = gpu_address & kPhysicalAddressMask;
++  const u32 stream_phys = GPUPhysicalAddress(gpu_address);
+   // EXEC9: the draw metadata batch the game exported for exactly this stream (same thread, right
+   // before the call).
+   std::shared_ptr<NativeMetaBatch> meta;
+@@ -706,7 +706,7 @@ bool CommandProcessor::SubmitCommandStream(const u8* data, u32 size_bytes, u32 g
+             }
+           }
+           if (alu_hashes && opcode == PM4_LOAD_ALU_CONSTANT && count >= 3 && i + 3 < n) {
+-            const u32 address = rex::byte_swap(dwords[i + 1]) & 0x3FFFFFFFu;
++            const u32 address = GPUPhysicalAddress(rex::byte_swap(dwords[i + 1]));
+             const u32 size = rex::byte_swap(dwords[i + 3]) & 0xFFFu;
+             if (size) {
+               if (const u32* source =
+@@ -718,7 +718,8 @@ bool CommandProcessor::SubmitCommandStream(const u8* data, u32 size_bytes, u32 g
+           }
+           if ((opcode == PM4_INDIRECT_BUFFER || opcode == PM4_INDIRECT_BUFFER_PFD) && count >= 2 &&
+               i + 2 < n && level < 5) {
+-            const u32 ptr = GPUToCPU(CPUToGPU(rex::byte_swap(dwords[i + 1])));
++            // Keyed as ExecutePacketType3_INDIRECT_BUFFER looks it up.
++            const u32 ptr = GPUPhysicalAddress(rex::byte_swap(dwords[i + 1]));
+             const u32 length = rex::byte_swap(dwords[i + 2]) & 0xFFFFFu;
+             const u64 key = IbKey(ptr, length);
+             if (length && total + length * 4u < (64u << 20) && !snapshots->count(key)) {
+@@ -973,7 +974,7 @@ void CommandProcessor::PublishReadPointer(u32 index) {
+     return;
+   }
+   StoreReleaseHost(physical_memory_, read_ptr_writeback_ptr_, index);
+-  OnHostWroteGuestMemory(read_ptr_writeback_ptr_ & kPhysicalAddressMask, sizeof(u32));
++  OnHostWroteGuestMemory(GPUPhysicalAddress(read_ptr_writeback_ptr_), sizeof(u32));
+   read_ptr_published_ = index;
+   REX_PERF_INC("pm4_read_ptr_writebacks");
+ }
+@@ -1025,7 +1026,7 @@ void CommandProcessor::WriteRegister(u32 index, u32 value) {
+       u32 scratch_addr = regs.values[std::to_underlying(xenos::Register::SCRATCH_ADDR)];
+       u32 mem_addr = scratch_addr + (scratch_reg * 4);
+       StoreReleaseHost(physical_memory_, mem_addr, value);
+-      OnHostWroteGuestMemory(mem_addr & kPhysicalAddressMask, sizeof(u32));
++      OnHostWroteGuestMemory(GPUPhysicalAddress(mem_addr), sizeof(u32));
+     }
+   } else {
+     switch (index) {
+@@ -1834,7 +1835,7 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader,
+ bool CommandProcessor::ExecutePacketType3_INDIRECT_BUFFER(memory::RingBuffer* reader,
+                                                           [[maybe_unused]] u32 packet,
+                                                           [[maybe_unused]] u32 count) {
+-  u32 list_ptr = CPUToGPU(reader->ReadAndSwap<u32>());
++  u32 list_ptr = GPUPhysicalAddress(reader->ReadAndSwap<u32>());
+   u32 list_length = reader->ReadAndSwap<u32>();
+   REX_ASSERT((list_length & ~0xFFFFF) == 0);
+   list_length &= 0xFFFFF;
+@@ -2000,7 +2001,7 @@ bool CommandProcessor::ExecutePacketType3_REG_TO_MEM(memory::RingBuffer* reader,
+   mem_addr &= ~0x3;
+   reg_val = GPUSwap(reg_val, endianness);
+   StoreRelease(physical_memory_, mem_addr, reg_val);
+-  OnHostWroteGuestMemory(mem_addr & kPhysicalAddressMask, sizeof(u32));
++  OnHostWroteGuestMemory(GPUPhysicalAddress(mem_addr), sizeof(u32));
+ 
+   return true;
+ }
+@@ -2015,7 +2016,7 @@ bool CommandProcessor::ExecutePacketType3_MEM_WRITE(memory::RingBuffer* reader,
+     auto addr = write_addr & ~0x3;
+     write_data = GPUSwap(write_data, endianness);
+     StoreRelease(physical_memory_, addr, write_data);
+-    OnHostWroteGuestMemory(addr & kPhysicalAddressMask, sizeof(u32));
++    OnHostWroteGuestMemory(GPUPhysicalAddress(addr), sizeof(u32));
+     write_addr += 4;
+   }
+ 
+@@ -2077,7 +2078,7 @@ bool CommandProcessor::ExecutePacketType3_COND_WRITE(memory::RingBuffer* reader,
+       write_reg_addr &= ~0x3;
+       write_data = GPUSwap(write_data, endianness);
+       StoreRelease(physical_memory_, write_reg_addr, write_data);
+-      OnHostWroteGuestMemory(write_reg_addr & kPhysicalAddressMask, sizeof(u32));
++      OnHostWroteGuestMemory(GPUPhysicalAddress(write_reg_addr), sizeof(u32));
+     } else {
+       WriteRegister(write_reg_addr, write_data);
+     }
+@@ -2115,7 +2116,7 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_SHD(memory::RingBuffer* re
+   address &= ~0x3;
+   data_value = GPUSwap(data_value, endianness);
+   StoreRelease(physical_memory_, address, data_value);
+-  OnHostWroteGuestMemory(address & kPhysicalAddressMask, sizeof(u32));
++  OnHostWroteGuestMemory(GPUPhysicalAddress(address), sizeof(u32));
+   return true;
+ }
+ 
+@@ -2181,8 +2182,8 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* re
+                                           ? static_cast<u32>(fake_sample_count)
+                                           : 0);
+     OnHostWroteGuestMemory(
+-        register_file_->values[std::to_underlying(xenos::Register::RB_SAMPLE_COUNT_ADDR)] &
+-            kPhysicalAddressMask,
++        GPUPhysicalAddress(
++            register_file_->values[std::to_underlying(xenos::Register::RB_SAMPLE_COUNT_ADDR)]),
+         sizeof(DepthSampleCounts));
+   }
+ 
+@@ -2350,8 +2351,9 @@ bool CommandProcessor::ExecutePacketType3_SET_CONSTANT2(memory::RingBuffer* read
+ bool CommandProcessor::ExecutePacketType3_LOAD_ALU_CONSTANT(memory::RingBuffer* reader,
+                                                             [[maybe_unused]] u32 packet,
+                                                             [[maybe_unused]] u32 count) {
++  // GetPhysicalForWrite converts the address. The 30-bit mask this had kept the 0xA0000000 view's
++  // prefix as 0x20000000, an address of the second physical block.
+   u32 address = reader->ReadAndSwap<u32>();
+-  address &= 0x3FFFFFFF;
+   u32 offset_type = reader->ReadAndSwap<u32>();
+   u32 index = offset_type & 0x7FF;
+   u32 size_dwords = reader->ReadAndSwap<u32>();
+@@ -2366,8 +2368,9 @@ bool CommandProcessor::ExecutePacketType3_LOAD_ALU_CONSTANT(memory::RingBuffer*
+     // Native-frame verification: did the source words change between the submit-time scan and
+     // now?
+     const AluSourceHashes* hashes = ib_alu_hashes;
+-    const auto it = hashes ? hashes->find((static_cast<u64>(address) << 12) | size_dwords)
+-                           : AluSourceHashes::const_iterator{};
++    const auto it =
++        hashes ? hashes->find((static_cast<u64>(GPUPhysicalAddress(address)) << 12) | size_dwords)
++               : AluSourceHashes::const_iterator{};
+     if (!hashes || it == hashes->end()) {
+       g_native_alu_src_unknown.fetch_add(1, std::memory_order_relaxed);
+     } else {
+diff --git a/src/gpu/xenos/d3d12/command_processor.cpp b/src/gpu/xenos/d3d12/command_processor.cpp
+index a3c58881..d4bd790f 100644
+--- a/src/gpu/xenos/d3d12/command_processor.cpp
++++ b/src/gpu/xenos/d3d12/command_processor.cpp
+@@ -1079,7 +1079,8 @@ bool D3D12CommandProcessor::SetupContext() {
+   bool draw_resolution_scale_not_clamped = TextureCache::GetConfigDrawResolutionScale(
+       requested_scale_x, requested_scale_y, draw_resolution_scale_x, draw_resolution_scale_y);
+   if (!D3D12TextureCache::ClampDrawResolutionScaleToMaxSupported(
+-          draw_resolution_scale_x, draw_resolution_scale_y, provider)) {
++          draw_resolution_scale_x, draw_resolution_scale_y, provider,
++          physical_memory_.GetPhysicalSize())) {
+     draw_resolution_scale_not_clamped = false;
+   }
+   if (!draw_resolution_scale_not_clamped) {
+@@ -2480,7 +2481,8 @@ void D3D12CommandProcessor::ApplyRequestedDrawResolutionScale() {
+   u32 scale_x, scale_y;
+   TextureCache::GetConfigDrawResolutionScale(requested & 0xFF, (requested >> 8) & 0xFF, scale_x,
+                                              scale_y);
+-  D3D12TextureCache::ClampDrawResolutionScaleToMaxSupported(scale_x, scale_y, GetD3D12Provider());
++  D3D12TextureCache::ClampDrawResolutionScaleToMaxSupported(scale_x, scale_y, GetD3D12Provider(),
++                                                            physical_memory_.GetPhysicalSize());
+   const u32 current_x = texture_cache_->GetDrawResolutionScaleX();
+   const u32 current_y = texture_cache_->GetDrawResolutionScaleY();
+   if (scale_x == current_x && scale_y == current_y) {
+@@ -2922,7 +2924,7 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+   vertex_buffers_in_sync_[0] |= vfetch_gathered[0];
+   vertex_buffers_in_sync_[1] |= vfetch_gathered[1];
+   if (memexport_used && memexport_ranges_.empty()) {
+-    if (!shared_memory_->RequestRange(0, SharedMemory::kBufferSize)) {
++    if (!shared_memory_->RequestRange(0, SharedMemory::BufferSize())) {
+       REXGPU_FAIL(false,
+                   "Failed to request full shared memory residency for unresolved "
+                   "memexport destinations");
+@@ -3108,7 +3110,7 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+       }
+     } else {
+       // Stream constants can be invalid or dynamic, so destinations may be unknown.
+-      shared_memory_->RangeWrittenByGPU(0, SharedMemory::kBufferSize);
++      shared_memory_->RangeWrittenByGPU(0, SharedMemory::BufferSize());
+     }
+     if (IsReadbackMemexportEnabled() && !memexport_ranges_.empty()) {
+       u32 memexport_total_size = 0;
+diff --git a/src/gpu/xenos/d3d12/native_frame_bridge_verify.inc b/src/gpu/xenos/d3d12/native_frame_bridge_verify.inc
+index 066669be..92dd03e6 100644
+--- a/src/gpu/xenos/d3d12/native_frame_bridge_verify.inc
++++ b/src/gpu/xenos/d3d12/native_frame_bridge_verify.inc
+@@ -139,11 +139,12 @@ struct NativeBridgeState {
+   NativeBridgeWindow w;
+ };
+ static NativeBridgeState g_native_bridge;
+-static inline uint32_t NativeBridgePhys(uint32_t address) { return address & 0x1FFFFFFFu; }
++// GPU physical address; with the second physical block (runtime.physical_ext) above 512 MiB too.
++static inline uint32_t NativeBridgePhys(uint32_t address) { return GPUPhysicalAddress(address); }
+ // Engine-side (CPU virtual) address -> GPU physical, the way the game converts its own command buffer,
+ // index buffer and DMA addresses (825D2478: 0xE0000000-range pages carry +0x1000).
+ static inline uint32_t NativeBridgeGpu(uint32_t address) {
+-  return (address & 0x1FFFFFFFu) + (address >= 0xE0000000u ? 0x1000u : 0u);
++  return address >= 0xE0000000u ? (address & 0x1FFFFFFFu) + 0x1000u : GPUPhysicalAddress(address);
+ }
+ static std::unordered_map<const Shader*, uint32_t> g_native_bridge_shader_guest;
+ static constexpr size_t kNativeBridgeMaxPending = 65536;
+@@ -231,7 +232,7 @@ static inline uint32_t NativeBridgeMaskHash(uint32_t vs, uint32_t ps, uint32_t d
+   h ^= h >> 32;
+   return uint32_t(h) & (kNbMaskSlots - 1);
+ }
+-// CP thread only. vs / ps already physical (& 0x1FFFFFFF), decl as in the record.
++// CP thread only. vs / ps already physical (NativeBridgePhys), decl as in the record.
+ static void NativeBridgePublishMasks(uint32_t vs, uint32_t ps, uint32_t decl, uint64_t vsm, uint64_t psm,
+                                      const uint32_t* fu = nullptr) {
+   uint32_t i = NativeBridgeMaskHash(vs, ps, decl);
+diff --git a/src/gpu/xenos/d3d12/shared_memory.cpp b/src/gpu/xenos/d3d12/shared_memory.cpp
+index 5abff98b..a47aeefc 100644
+--- a/src/gpu/xenos/d3d12/shared_memory.cpp
++++ b/src/gpu/xenos/d3d12/shared_memory.cpp
+@@ -43,41 +43,90 @@ bool D3D12SharedMemory::Initialize() {
+ 
+   const gpu::d3d12::D3D12Provider& provider = command_processor_.GetD3D12Provider();
+   ID3D12Device* device = provider.GetDevice();
+-
+-  D3D12_RESOURCE_DESC buffer_desc;
+-  gpu::d3d12::objects::FillBufferResourceDesc(buffer_desc, kBufferSize,
+-                                              D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+-  buffer_state_ = D3D12_RESOURCE_STATE_COPY_DEST;
+-  if (command_processor_.GetD3D12Settings().tiled_shared_memory.Get() &&
+-      provider.GetTiledResourcesTier() != D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED &&
+-      !provider.GetGraphicsAnalysis()) {
+-    if (FAILED(device->CreateReservedResource(&buffer_desc, buffer_state_, nullptr,
+-                                              IID_PPV_ARGS(&buffer_)))) {
+-      REXGPU_ERROR("Shared memory: Failed to create the {} MB tiled buffer", kBufferSize >> 20);
+-      Shutdown();
+-      return false;
++  const bool tiled = command_processor_.GetD3D12Settings().tiled_shared_memory.Get() &&
++                     provider.GetTiledResourcesTier() != D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED &&
++                     !provider.GetGraphicsAnalysis();
++
++  // The second physical block of runtime.physical_ext makes the buffer 1 GB. Its R32 typed and
++  // raw views then have 2^28 elements, past the documented D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT
++  // of 2^27, which a driver may refuse or clamp without telling, as view creation returns nothing.
++  // So 1 GB only on AMD, where it was tested, or with gpu.d3d12.physical_ext_any_vendor, and with
++  // 4 GB of video memory when the buffer is committed in full. Otherwise the buffer stays at 512 MB
++  // and the block is turned off for the title.
++  constexpr u64 kExtMinVideoMemory = u64{4} << 30;
++  const char* base_why = nullptr;
++  if (GetMemory().GetPhysicalSize() <= kBufferSize) {
++    base_why = "runtime.physical_ext is 0";
++  } else if (!tiled && provider.GetAdapterDedicatedVideoMemory() < kExtMinVideoMemory) {
++    base_why = "less than 4 GB of video memory for a 1 GB buffer committed in full";
++  } else if (provider.GetAdapterVendorID() != gpu::GraphicsProvider::GPUVendorID::kAMD &&
++             !command_processor_.GetD3D12Settings().physical_ext_any_vendor.Get()) {
++    base_why =
++        "its views pass the documented 2^27 elements and were only tested on AMD GPUs, "
++        "gpu.d3d12.physical_ext_any_vendor allows others";
++  }
++  u32 buffer_size = base_why ? kBufferSize : kMaxBufferSize;
++  // Set up again (a resolution scale change): exactly the size the first set-up reported. With the
++  // block on it holds guest data, so a smaller buffer is no fallback; once off it stays off.
++  const u32 covered = GetMemory().GetCoveredPhysicalSize();
++  if (covered) {
++    buffer_size = covered;
++    if (covered > kBufferSize) {
++      base_why = nullptr;
+     }
+-    static_assert(D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES == (1 << 16));
+-    InitializeSparseHostGPUMemory(
+-        std::max(kHostGPUMemoryOptimalSparseAllocationLog2, static_cast<u32>(16)));
+-  } else {
++  }
++  const bool block_on = covered > kBufferSize;
++  const auto create_buffer = [&](u32 size) {
++    D3D12_RESOURCE_DESC buffer_desc;
++    gpu::d3d12::objects::FillBufferResourceDesc(buffer_desc, size,
++                                                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
++    return tiled ? device->CreateReservedResource(&buffer_desc, buffer_state_, nullptr,
++                                                  IID_PPV_ARGS(&buffer_))
++                 : device->CreateCommittedResource(&gpu::d3d12::objects::kHeapPropertiesDefault,
++                                                   provider.GetHeapFlagCreateNotZeroed(),
++                                                   &buffer_desc, buffer_state_, nullptr,
++                                                   IID_PPV_ARGS(&buffer_));
++  };
++  buffer_state_ = D3D12_RESOURCE_STATE_COPY_DEST;
++  if (!tiled) {
+     REXGPU_INFO(
+         "Direct3D 12 tiled resources are not used for shared memory "
+         "emulation. Video memory usage may increase significantly "
+         "because a full {} MB buffer will be created",
+-        kBufferSize >> 20);
++        buffer_size >> 20);
+     if (provider.GetGraphicsAnalysis()) {
+       REXGPU_INFO(
+           "This is caused by PIX being attached, which doesn't support tiled "
+           "resources yet.");
+     }
+-    if (FAILED(device->CreateCommittedResource(&gpu::d3d12::objects::kHeapPropertiesDefault,
+-                                               provider.GetHeapFlagCreateNotZeroed(), &buffer_desc,
+-                                               buffer_state_, nullptr, IID_PPV_ARGS(&buffer_)))) {
+-      REXGPU_ERROR("Shared memory: Failed to create the {} MB buffer", kBufferSize >> 20);
+-      Shutdown();
+-      return false;
+-    }
++  }
++  HRESULT result = create_buffer(buffer_size);
++  if (FAILED(result) && buffer_size > kBufferSize && !block_on) {
++    REXGPU_ERROR("Shared memory: Failed to create the {} MB buffer (0x{:08X}), trying {} MB",
++                 buffer_size >> 20, static_cast<u32>(result), kBufferSize >> 20);
++    base_why = "the 1 GB buffer could not be created";
++    buffer_size = kBufferSize;
++    result = create_buffer(buffer_size);
++  }
++  if (FAILED(result)) {
++    REXGPU_ERROR("Shared memory: Failed to create the {} MB {}buffer{}", buffer_size >> 20,
++                 tiled ? "tiled " : "",
++                 block_on ? ", which the second physical block in use needs" : "");
++    Shutdown();
++    return false;
++  }
++  g_physical_size = buffer_size;
++  GetMemory().SetCoveredPhysicalSize(buffer_size,
++                                     base_why ? base_why : "the Direct3D 12 driver covers 1 GB");
++  REXGPU_INFO("Shared memory: GPU side {} MB, {} ({}; {} MB of video memory, vendor {:04X})",
++              buffer_size >> 20, tiled ? "tiled" : "committed in full",
++              base_why ? base_why : "the console's 512 MB and the second physical block",
++              provider.GetAdapterDedicatedVideoMemory() >> 20,
++              std::to_underlying(provider.GetAdapterVendorID()));
++  if (tiled) {
++    static_assert(D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES == (1 << 16));
++    InitializeSparseHostGPUMemory(
++        std::max(kHostGPUMemoryOptimalSparseAllocationLog2, static_cast<u32>(16)));
+   }
+   buffer_gpu_address_ = buffer_->GetGPUVirtualAddress();
+   buffer_uav_writes_commit_needed_ = false;
+@@ -98,44 +147,44 @@ bool D3D12SharedMemory::Initialize() {
+       device,
+       provider.OffsetViewDescriptor(buffer_descriptor_heap_start_,
+                                     std::to_underlying(BufferDescriptorIndex::kRawSRV)),
+-      buffer_, kBufferSize);
++      buffer_, buffer_size);
+   gpu::d3d12::objects::CreateBufferTypedSRV(
+       device,
+       provider.OffsetViewDescriptor(buffer_descriptor_heap_start_,
+                                     std::to_underlying(BufferDescriptorIndex::kR32UintSRV)),
+-      buffer_, DXGI_FORMAT_R32_UINT, kBufferSize >> 2);
++      buffer_, DXGI_FORMAT_R32_UINT, buffer_size >> 2);
+   gpu::d3d12::objects::CreateBufferTypedSRV(
+       device,
+       provider.OffsetViewDescriptor(buffer_descriptor_heap_start_,
+                                     std::to_underlying(BufferDescriptorIndex::kR32G32UintSRV)),
+-      buffer_, DXGI_FORMAT_R32G32_UINT, kBufferSize >> 3);
++      buffer_, DXGI_FORMAT_R32G32_UINT, buffer_size >> 3);
+   gpu::d3d12::objects::CreateBufferTypedSRV(
+       device,
+       provider.OffsetViewDescriptor(
+           buffer_descriptor_heap_start_,
+           std::to_underlying(BufferDescriptorIndex::kR32G32B32A32UintSRV)),
+-      buffer_, DXGI_FORMAT_R32G32B32A32_UINT, kBufferSize >> 4);
++      buffer_, DXGI_FORMAT_R32G32B32A32_UINT, buffer_size >> 4);
+   gpu::d3d12::objects::CreateBufferRawUAV(
+       device,
+       provider.OffsetViewDescriptor(buffer_descriptor_heap_start_,
+                                     std::to_underlying(BufferDescriptorIndex::kRawUAV)),
+-      buffer_, kBufferSize);
++      buffer_, buffer_size);
+   gpu::d3d12::objects::CreateBufferTypedUAV(
+       device,
+       provider.OffsetViewDescriptor(buffer_descriptor_heap_start_,
+                                     std::to_underlying(BufferDescriptorIndex::kR32UintUAV)),
+-      buffer_, DXGI_FORMAT_R32_UINT, kBufferSize >> 2);
++      buffer_, DXGI_FORMAT_R32_UINT, buffer_size >> 2);
+   gpu::d3d12::objects::CreateBufferTypedUAV(
+       device,
+       provider.OffsetViewDescriptor(buffer_descriptor_heap_start_,
+                                     std::to_underlying(BufferDescriptorIndex::kR32G32UintUAV)),
+-      buffer_, DXGI_FORMAT_R32G32_UINT, kBufferSize >> 3);
++      buffer_, DXGI_FORMAT_R32G32_UINT, buffer_size >> 3);
+   gpu::d3d12::objects::CreateBufferTypedUAV(
+       device,
+       provider.OffsetViewDescriptor(
+           buffer_descriptor_heap_start_,
+           std::to_underlying(BufferDescriptorIndex::kR32G32B32A32UintUAV)),
+-      buffer_, DXGI_FORMAT_R32G32B32A32_UINT, kBufferSize >> 4);
++      buffer_, DXGI_FORMAT_R32G32B32A32_UINT, buffer_size >> 4);
+ 
+   upload_buffer_pool_ = std::make_unique<gpu::d3d12::D3D12UploadBufferPool>(
+       provider, rex::RoundUpPow2(gpu::d3d12::D3D12UploadBufferPool::kDefaultPageSize,
+@@ -407,7 +456,7 @@ void D3D12SharedMemory::CountUploadAndLogStats() {
+ bool D3D12SharedMemory::UploadRangesBatched(
+     const std::vector<std::pair<u32, u32>>& upload_page_ranges) {
+   if (segment_used_pages_.empty()) {
+-    size_t blocks = static_cast<size_t>(((kBufferSize >> GetPageSizeLog2()) + 63) >> 6);
++    size_t blocks = static_cast<size_t>(((kMaxBufferSize >> GetPageSizeLog2()) + 63) >> 6);
+     segment_used_pages_.assign(blocks, 0);
+     segment_uploaded_pages_.assign(blocks, 0);
+     segment_block_touched_.assign(blocks, 0);
+diff --git a/src/gpu/xenos/d3d12/texture_cache.cpp b/src/gpu/xenos/d3d12/texture_cache.cpp
+index efe5509f..e7194c9a 100644
+--- a/src/gpu/xenos/d3d12/texture_cache.cpp
++++ b/src/gpu/xenos/d3d12/texture_cache.cpp
+@@ -381,7 +381,7 @@ bool D3D12TextureCache::Initialize() {
+                 sizeof(scaled_resolve_1gb_buffer_indices_));
+     REX_ASSERT(scaled_resolve_heaps_.empty());
+     u64 scaled_resolve_address_space_size =
+-        static_cast<u64>(SharedMemory::kBufferSize) *
++        static_cast<u64>(SharedMemory::BufferSize()) *
+         (u64{GetDrawResolutionScaleX()} * GetDrawResolutionScaleY());
+     scaled_resolve_heaps_.resize(
+         static_cast<size_t>(scaled_resolve_address_space_size >> kScaledResolveHeapSizeLog2));
+@@ -966,7 +966,8 @@ D3D12TextureCache::SamplerParameters D3D12TextureCache::GetSamplerParametersUnca
+ 
+   u32 mip_min_level, mip_max_level;
+   xenos::GetSubresourcesFromFetchConstant(fetch, nullptr, nullptr, nullptr, nullptr, nullptr,
+-                                          &mip_min_level, &mip_max_level);
++                                          &mip_min_level, &mip_max_level,
++                                          SharedMemory::BufferSize() > SharedMemory::kBufferSize);
+   parameters.mip_min_level = mip_min_level;
+   bool has_mips = mip_max_level > mip_min_level;
+ 
+@@ -1085,7 +1086,7 @@ void D3D12TextureCache::WriteSampler(SamplerParameters parameters,
+ }
+ 
+ bool D3D12TextureCache::ClampDrawResolutionScaleToMaxSupported(
+-    u32& scale_x, u32& scale_y, const gpu::d3d12::D3D12Provider& provider) {
++    u32& scale_x, u32& scale_y, const gpu::d3d12::D3D12Provider& provider, u32 physical_size) {
+   bool was_clamped;
+   if (provider.GetTiledResourcesTier() < D3D12_TILED_RESOURCES_TIER_1) {
+     was_clamped = scale_x > 1 || scale_y > 1;
+@@ -1096,8 +1097,7 @@ bool D3D12TextureCache::ClampDrawResolutionScaleToMaxSupported(
+   was_clamped = false;
+   u32 virtual_address_bits_per_resource = provider.GetVirtualAddressBitsPerResource();
+   while (scale_x > 1 || scale_y > 1) {
+-    u64 highest_scaled_address =
+-        static_cast<u64>(SharedMemory::kBufferSize) * (u64{scale_x} * scale_y) - 1;
++    u64 highest_scaled_address = static_cast<u64>(physical_size) * (u64{scale_x} * scale_y) - 1;
+     if (static_cast<u32>(64) - rex::lzcnt(highest_scaled_address) <=
+         virtual_address_bits_per_resource) {
+       break;
+@@ -1120,8 +1120,8 @@ bool D3D12TextureCache::CommitScaledResolveMemory(u32 start_unscaled, u32 length
+   if (length_unscaled == 0) {
+     return true;
+   }
+-  if (start_unscaled > SharedMemory::kBufferSize ||
+-      (SharedMemory::kBufferSize - start_unscaled) < length_unscaled) {
++  if (start_unscaled > SharedMemory::BufferSize() ||
++      (SharedMemory::BufferSize() - start_unscaled) < length_unscaled) {
+     return false;
+   }
+ 
+@@ -1150,7 +1150,7 @@ bool D3D12TextureCache::CommitScaledResolveMemory(u32 start_unscaled, u32 length
+     gpu::d3d12::objects::FillBufferResourceDesc(
+         scaled_resolve_buffer_desc,
+         std::min(static_cast<u64>(1) << 31,
+-                 static_cast<u64>(SharedMemory::kBufferSize) * draw_resolution_scale_area -
++                 static_cast<u64>(SharedMemory::BufferSize()) * draw_resolution_scale_area -
+                      (static_cast<u64>(i) << 30)),
+         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+     constexpr D3D12_RESOURCE_STATES kScaledResolveVirtualBufferInitialState =
+@@ -1221,8 +1221,8 @@ bool D3D12TextureCache::UpdateScaledResolveRange(u32 start_unscaled, u32 length_
+                                                  u32 length_scaled_alignment_log2) {
+   REX_ASSERT(IsDrawResolutionScaled());
+ 
+-  if (!length_unscaled || start_unscaled >= SharedMemory::kBufferSize ||
+-      (SharedMemory::kBufferSize - start_unscaled) < length_unscaled) {
++  if (!length_unscaled || start_unscaled >= SharedMemory::BufferSize() ||
++      (SharedMemory::BufferSize() - start_unscaled) < length_unscaled) {
+     return false;
+   }
+ 
+diff --git a/src/gpu/xenos/d3d12/texture_cache.h b/src/gpu/xenos/d3d12/texture_cache.h
+index 16aaa425..7f406661 100644
+--- a/src/gpu/xenos/d3d12/texture_cache.h
++++ b/src/gpu/xenos/d3d12/texture_cache.h
+@@ -141,10 +141,13 @@ class D3D12TextureCache final : public TextureCache {
+    *
+    * @param scale_x Horizontal scale, clamped in place.
+    * @param scale_y Vertical scale, clamped in place.
++   * @param physical_size The physical memory to cover, IPhysicalMemory::GetPhysicalSize, as the
++   *     shared memory is not set up yet.
+    * @return True when the scale was not reduced.
+    */
+   static bool ClampDrawResolutionScaleToMaxSupported(u32& scale_x, u32& scale_y,
+-                                                     const gpu::d3d12::D3D12Provider& provider);
++                                                     const gpu::d3d12::D3D12Provider& provider,
++                                                     u32 physical_size);
+   /**
+    * Allocates the tiles backing the range.
+    *
+@@ -477,7 +480,7 @@ class D3D12TextureCache final : public TextureCache {
+    */
+   size_t GetScaledResolveBufferCount() const {
+     REX_ASSERT(IsDrawResolutionScaled());
+-    u64 address_space_size = static_cast<u64>(SharedMemory::kBufferSize) *
++    u64 address_space_size = static_cast<u64>(SharedMemory::BufferSize()) *
+                              (u64{GetDrawResolutionScaleX()} * GetDrawResolutionScaleY());
+     return static_cast<size_t>((address_space_size - 1) >> 30);
+   }
+@@ -628,7 +631,7 @@ class D3D12TextureCache final : public TextureCache {
+    * maximum scale.
+    */
+   std::array<std::unique_ptr<ScaledResolveVirtualBuffer>,
+-             (static_cast<u64>(SharedMemory::kBufferSize) *
++             (static_cast<u64>(SharedMemory::kMaxBufferSize) *
+                   (u64{kMaxDrawResolutionScaleAlongAxis} * kMaxDrawResolutionScaleAlongAxis) -
+               1) /
+                  (UINT32_C(1) << 30)>
+@@ -648,7 +651,7 @@ class D3D12TextureCache final : public TextureCache {
+   std::vector<Microsoft::WRL::ComPtr<ID3D12Heap>> scaled_resolve_heaps_;
+   u32 scaled_resolve_heap_count_ = 0;
+   /** Last owning buffer index for each 1 GB. */
+-  size_t scaled_resolve_1gb_buffer_indices_[(static_cast<u64>(SharedMemory::kBufferSize) *
++  size_t scaled_resolve_1gb_buffer_indices_[(static_cast<u64>(SharedMemory::kMaxBufferSize) *
+                                                  kMaxDrawResolutionScaleAlongAxis *
+                                                  kMaxDrawResolutionScaleAlongAxis +
+                                              ((static_cast<u32>(1) << 30) - 1)) >>
+diff --git a/src/gpu/xenos/host/d3d12/d3d12_provider.cpp b/src/gpu/xenos/host/d3d12/d3d12_provider.cpp
+index ef89c7c8..1948cfc0 100644
+--- a/src/gpu/xenos/host/d3d12/d3d12_provider.cpp
++++ b/src/gpu/xenos/host/d3d12/d3d12_provider.cpp
+@@ -289,6 +289,7 @@ bool D3D12Provider::Initialize(i32 adapter_index_wanted) {
+     return false;
+   }
+   adapter_vendor_id_ = static_cast<GPUVendorID>(adapter_desc.VendorId);
++  adapter_dedicated_video_memory_ = adapter_desc.DedicatedVideoMemory;
+   int adapter_name_mb_size =
+       WideCharToMultiByte(CP_UTF8, 0, adapter_desc.Description, -1, nullptr, 0, nullptr, nullptr);
+   if (adapter_name_mb_size != 0) {
+diff --git a/src/gpu/xenos/host/d3d12/d3d12_provider.h b/src/gpu/xenos/host/d3d12/d3d12_provider.h
+index 5a4855d8..9451de61 100644
+--- a/src/gpu/xenos/host/d3d12/d3d12_provider.h
++++ b/src/gpu/xenos/host/d3d12/d3d12_provider.h
+@@ -83,6 +83,8 @@ class D3D12Provider : public GraphicsProvider {
+   }
+ 
+   GPUVendorID GetAdapterVendorID() const { return adapter_vendor_id_; }
++  /** Returns the adapter's own video memory in bytes (DXGI_ADAPTER_DESC). */
++  u64 GetAdapterDedicatedVideoMemory() const { return adapter_dedicated_video_memory_; }
+ 
+   D3D12_HEAP_FLAGS GetHeapFlagCreateNotZeroed() const { return heap_flag_create_not_zeroed_; }
+   D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER
+@@ -165,6 +167,7 @@ class D3D12Provider : public GraphicsProvider {
+   u32 descriptor_sizes_[D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES];
+ 
+   GPUVendorID adapter_vendor_id_;
++  u64 adapter_dedicated_video_memory_ = 0;
+ 
+   D3D12_HEAP_FLAGS heap_flag_create_not_zeroed_;
+   D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER programmable_sample_positions_tier_;
+diff --git a/src/gpu/xenos/host/d3d12/d3d12_settings.h b/src/gpu/xenos/host/d3d12/d3d12_settings.h
+index 2a5c4190..95c5abfb 100644
+--- a/src/gpu/xenos/host/d3d12/d3d12_settings.h
++++ b/src/gpu/xenos/host/d3d12/d3d12_settings.h
+@@ -53,6 +53,9 @@ class D3D12Settings : public SettingOwner {
+               "Render target implementation path. When empty, the driver chooses by the adapter",
+               Allowed("", "rtv", "rov"), kInitOnly);
+   REX_SETTING(bool, tiled_shared_memory, true, "Use tiled shared memory", kRequiresRestart);
++  REX_SETTING(bool, physical_ext_any_vendor, false,
++              "Let a GPU that is not AMD read the second physical block of runtime.physical_ext",
++              kRequiresRestart);
+   REX_SETTING(bool, allow_tearing, true, "Allow variable refresh rate and tearing");
+   REX_SETTING(bool, debug, false, "Enable Direct3D 12 and DXGI debug layer", kInitOnly);
+   REX_SETTING(bool, break_on_error, false, "Break on Direct3D 12 validation errors");
+diff --git a/src/gpu/xenos/null/null_command_processor.cpp b/src/gpu/xenos/null/null_command_processor.cpp
+index ab1e410c..061453a8 100644
+--- a/src/gpu/xenos/null/null_command_processor.cpp
++++ b/src/gpu/xenos/null/null_command_processor.cpp
+@@ -1,5 +1,7 @@
+ #include "gpu/xenos/null/null_command_processor.h"
+ 
++#include "gpu/xenos/physical_memory.h"
++
+ #ifndef XXH_INLINE_ALL
+ #define XXH_INLINE_ALL
+ #endif
+@@ -19,6 +21,8 @@ NullCommandProcessor::~NullCommandProcessor() = default;
+ void NullCommandProcessor::IssueSwap(u32, u32, u32) {}
+ 
+ bool NullCommandProcessor::SetupContext() {
++  physical_memory_.SetCoveredPhysicalSize(kPhysicalAddressMask + 1,
++                                          "the null driver reads the console's 512 MB only");
+   return true;
+ }
+ 
+diff --git a/src/gpu/xenos/physical_memory.h b/src/gpu/xenos/physical_memory.h
+index 95259f33..a222b464 100644
+--- a/src/gpu/xenos/physical_memory.h
++++ b/src/gpu/xenos/physical_memory.h
+@@ -19,15 +19,39 @@ namespace rex::gpu {
+ /** Guest physical addresses mirror every 512 MB. */
+ inline constexpr u32 kPhysicalAddressMask = 0x1FFFFFFF;
+ 
++/**
++ * Size of the physical memory the GPU reads: 512 MB, or 1 GB when the runtime has the second
++ * physical block (runtime.physical_ext) and the shared memory covers it. The shared memory sets it
++ * when it initializes.
++ */
++inline u32 g_physical_size = kPhysicalAddressMask + 1;
++
++/**
++ * Returns the physical address the GPU reads for a CPU address in any physical view or a physical
++ * address. With the second physical block, guest 0xC0000000 to 0xDFFFFFFF is physical 0x20000000
++ * up and a physical address of that block stays. Every other address keeps its low 29 bits.
++ */
++inline u32 GPUPhysicalAddress(u32 address) {
++  if (g_physical_size > kPhysicalAddressMask + 1) {
++    if (address - 0xC0000000u < 0x20000000u) {
++      return address - 0xA0000000u;
++    }
++    if (address - 0x20000000u < 0x20000000u) {
++      return address;
++    }
++  }
++  return address & kPhysicalAddressMask;
++}
++
+ /**
+  * Returns guest physical memory to read in place, or null when the range runs past physical memory.
+  *
+- * @param address The guest physical address, mirrored every 512 MB.
++ * @param address The guest physical address, as GPUPhysicalAddress reads it.
+  * @param length The bytes the caller reads.
+  */
+ template <typename T = u8>
+ const T* GetPhysicalForRead(IPhysicalMemory& memory, u32 address, u32 length) {
+-  auto span = memory.GetReadOnlyPhysicalSpan({address & kPhysicalAddressMask, length});
++  auto span = memory.GetReadOnlyPhysicalSpan({GPUPhysicalAddress(address), length});
+   return span ? reinterpret_cast<const T*>(span->data()) : nullptr;
+ }
+ 
+@@ -35,24 +59,24 @@ const T* GetPhysicalForRead(IPhysicalMemory& memory, u32 address, u32 length) {
+  * Returns guest physical memory to read in place up to its end, for readers that decode their own
+  * length, or null when the span is unavailable.
+  *
+- * @param address The guest physical address, mirrored every 512 MB.
++ * @param address The guest physical address, as GPUPhysicalAddress reads it.
+  */
+ template <typename T = u8>
+ const T* GetPhysicalToEndForRead(IPhysicalMemory& memory, u32 address) {
+-  const u32 masked = address & kPhysicalAddressMask;
+-  return GetPhysicalForRead<T>(memory, masked, kPhysicalAddressMask + 1 - masked);
++  const u32 physical = GPUPhysicalAddress(address);
++  return GetPhysicalForRead<T>(memory, physical, g_physical_size - physical);
+ }
+ 
+ /**
+  * Returns guest physical memory to write in place, or null when the range runs past physical
+  * memory.
+  *
+- * @param address The guest physical address, mirrored every 512 MB.
++ * @param address The guest physical address, as GPUPhysicalAddress reads it.
+  * @param length The bytes the caller writes.
+  */
+ template <typename T = u8>
+ T* GetPhysicalForWrite(IPhysicalMemory& memory, u32 address, u32 length) {
+-  auto span = memory.GetWritablePhysicalSpan({address & kPhysicalAddressMask, length});
++  auto span = memory.GetWritablePhysicalSpan({GPUPhysicalAddress(address), length});
+   return span ? reinterpret_cast<T*>(span->data()) : nullptr;
+ }
+ 
+diff --git a/src/gpu/xenos/pipeline/texture/cache.cpp b/src/gpu/xenos/pipeline/texture/cache.cpp
+index 25834360..4ae88acf 100644
+--- a/src/gpu/xenos/pipeline/texture/cache.cpp
++++ b/src/gpu/xenos/pipeline/texture/cache.cpp
+@@ -66,7 +66,7 @@ TextureCache::TextureCache(const xenos::RegisterFile& register_file, const Xenos
+   REX_ASSERT(draw_resolution_scale_y <= kMaxDrawResolutionScaleAlongAxis);
+ 
+   if (draw_resolution_scale_x > 1 || draw_resolution_scale_y > 1) {
+-    constexpr u32 kScaledResolvePageDwordCount = SharedMemory::kBufferSize / 4096 / 32;
++    constexpr u32 kScaledResolvePageDwordCount = SharedMemory::kMaxBufferSize / 4096 / 32;
+     scaled_resolve_pages_ = std::make_unique<u32[]>(kScaledResolvePageDwordCount);
+     std::memset(scaled_resolve_pages_l2_, 0, sizeof(scaled_resolve_pages_l2_));
+     scaled_resolve_global_watch_handle_ =
+@@ -166,8 +166,8 @@ void TextureCache::MarkRangeAsResolved(u32 start_unscaled, u32 length_unscaled)
+   if (length_unscaled == 0) {
+     return;
+   }
+-  start_unscaled &= 0x1FFFFFFF;
+-  length_unscaled = std::min(length_unscaled, 0x20000000 - start_unscaled);
++  start_unscaled = GPUPhysicalAddress(start_unscaled);
++  length_unscaled = std::min(length_unscaled, SharedMemory::BufferSize() - start_unscaled);
+ 
+   if (IsDrawResolutionScaled()) {
+     u32 page_first = start_unscaled >> 12;
+@@ -926,9 +926,9 @@ void TextureCache::GetTextureKeyFromFetchConstant(const xenos::TextureFetch& fet
+ 
+   u32 width_minus_1, height_minus_1, depth_or_array_size_minus_1;
+   u32 base_page, mip_page, mip_max_level;
+-  xenos::GetSubresourcesFromFetchConstant(fetch, &width_minus_1, &height_minus_1,
+-                                          &depth_or_array_size_minus_1, &base_page, &mip_page,
+-                                          nullptr, &mip_max_level);
++  xenos::GetSubresourcesFromFetchConstant(
++      fetch, &width_minus_1, &height_minus_1, &depth_or_array_size_minus_1, &base_page, &mip_page,
++      nullptr, &mip_max_level, SharedMemory::BufferSize() > SharedMemory::kBufferSize);
+   if (base_page == 0 && mip_page == 0) {
+     return;
+   }
+@@ -1052,8 +1052,8 @@ bool TextureCache::IsRangeScaledResolved(u32 start_unscaled, u32 length_unscaled
+     return false;
+   }
+ 
+-  start_unscaled = std::min(start_unscaled, SharedMemory::kBufferSize);
+-  length_unscaled = std::min(length_unscaled, SharedMemory::kBufferSize - start_unscaled);
++  start_unscaled = std::min(start_unscaled, SharedMemory::BufferSize());
++  length_unscaled = std::min(length_unscaled, SharedMemory::BufferSize() - start_unscaled);
+   if (!length_unscaled) {
+     return false;
+   }
+diff --git a/src/gpu/xenos/pipeline/texture/cache.h b/src/gpu/xenos/pipeline/texture/cache.h
+index 7a185c9a..9ec2a559 100644
+--- a/src/gpu/xenos/pipeline/texture/cache.h
++++ b/src/gpu/xenos/pipeline/texture/cache.h
+@@ -131,15 +131,17 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
+ 
+  protected:
+   struct TextureKey {
+-    /** Physical 4 KB page of the base mip, without the A/C/E address range prefix. */
+-    u32 base_page : 17;
+-    xenos::DataDimension dimension : 2;
++    /**
++     * Physical 4 KB page of the base mip, without the A/C/E address range prefix. 18 bits for the
++     * second physical block of runtime.physical_ext.
++     */
++    u32 base_page : 18;
+     u32 width_minus_1 : 13;
++    u32 tiled : 1;
+ 
++    u32 mip_page : 18; /**< Physical 4 KB page of mip 1 and smaller. */
+     u32 height_minus_1 : 13;
+-    u32 tiled : 1;
+     u32 packed_mips : 1;
+-    u32 mip_page : 17; /**< Physical 4 KB page of mip 1 and smaller. */
+ 
+     /** (Layers for stacked and 3D, 6 for cube, 1 for others) - 1. */
+     u32 depth_or_array_size_minus_1 : 10;
+@@ -150,9 +152,10 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
+     /** Signed with a host representation different from the unsigned view. */
+     u32 signed_separate : 1;
+ 
++    xenos::DataDimension dimension : 2;
+     u32 scaled_resolve : 1;
+     u32 is_valid : 1;
+-    u32 padding : 30;
++    u32 padding : 28;
+ 
+     TextureKey() { Invalidate(); }
+     void Invalidate() {
+@@ -574,7 +577,7 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
+    * Second level for rejecting non scaled textures, shifted by 12 for 4 KB pages, 5 for level 1
+    * words and 6 for level 2 words.
+    */
+-  u64 scaled_resolve_pages_l2_[SharedMemory::kBufferSize >> (12 + 5 + 6)];
++  u64 scaled_resolve_pages_l2_[SharedMemory::kMaxBufferSize >> (12 + 5 + 6)];
+ 
+   SharedMemory::GlobalWatchHandle scaled_resolve_global_watch_handle_ = nullptr;
+ 
+diff --git a/src/gpu/xenos/primitive_processor.cpp b/src/gpu/xenos/primitive_processor.cpp
+index 7c64a2de..4c3762eb 100644
+--- a/src/gpu/xenos/primitive_processor.cpp
++++ b/src/gpu/xenos/primitive_processor.cpp
+@@ -323,8 +323,8 @@ bool PrimitiveProcessor::Process(ProcessingResult& result_out) {
+       guest_index_base = regs[std::to_underlying(xenos::Register::VGT_DMA_BASE)] &
+                          ~static_cast<u32>((1 << index_size_log2) - 1);
+       guest_index_buffer_needed_bytes = guest_draw_vertex_count << index_size_log2;
+-      if (guest_index_base > SharedMemory::kBufferSize ||
+-          SharedMemory::kBufferSize - guest_index_base < guest_index_buffer_needed_bytes) {
++      if (guest_index_base > SharedMemory::BufferSize() ||
++          SharedMemory::BufferSize() - guest_index_base < guest_index_buffer_needed_bytes) {
+         REXGPU_ERROR(
+             "Primitive processor: Index buffer at 0x{:08X}, 0x{:X} bytes "
+             "required, is out of the physical memory bounds",
+@@ -486,8 +486,8 @@ bool PrimitiveProcessor::Process(ProcessingResult& result_out) {
+     guest_index_base = regs[std::to_underlying(xenos::Register::VGT_DMA_BASE)] &
+                        ~static_cast<u32>((1 << index_size_log2) - 1);
+     guest_index_buffer_needed_bytes = guest_draw_vertex_count << index_size_log2;
+-    if (guest_index_base > SharedMemory::kBufferSize ||
+-        SharedMemory::kBufferSize - guest_index_base < guest_index_buffer_needed_bytes) {
++    if (guest_index_base > SharedMemory::BufferSize() ||
++        SharedMemory::BufferSize() - guest_index_base < guest_index_buffer_needed_bytes) {
+       REXGPU_ERROR(
+           "Primitive processor: Index buffer at 0x{:08X}, 0x{:X} bytes "
+           "required, is out of the physical memory bounds",
+@@ -1004,10 +1004,10 @@ PrimitiveProcessor::CacheTransaction::~CacheTransaction() {
+ PhysicalRange PrimitiveProcessor::OnPhysicalWrite(PhysicalRange range, bool exact_range) {
+   u32 physical_address_start = range.address;
+   u32 length = range.length;
+-  if (length == 0 || physical_address_start >= SharedMemory::kBufferSize) {
++  if (length == 0 || physical_address_start >= SharedMemory::BufferSize()) {
+     return PhysicalRange{0, UINT32_MAX};
+   }
+-  length = std::min(length, SharedMemory::kBufferSize - physical_address_start);
++  length = std::min(length, SharedMemory::BufferSize() - physical_address_start);
+   u32 physical_address_end = physical_address_start + length;
+   if (!exact_range) {
+     // Invalidate whole buckets for access callbacks, which cuts access violation handling.
+diff --git a/src/gpu/xenos/primitive_processor.h b/src/gpu/xenos/primitive_processor.h
+index ba7c7bf5..6eba0a5f 100644
+--- a/src/gpu/xenos/primitive_processor.h
++++ b/src/gpu/xenos/primitive_processor.h
+@@ -450,7 +450,7 @@ class REX_GPU_XENOS_API PrimitiveProcessor : public rex::NonCopyable,
+   static constexpr u32 kCacheBucketSizeBytesLog2 = 18;
+   static constexpr u32 kCacheBucketSizeBytes = static_cast<u32>(1) << kCacheBucketSizeBytesLog2;
+   static constexpr u32 kCacheBucketCount =
+-      rex::RoundUpPow2(SharedMemory::kBufferSize, kCacheBucketSizeBytes) / kCacheBucketSizeBytes;
++      rex::RoundUpPow2(SharedMemory::kMaxBufferSize, kCacheBucketSizeBytes) / kCacheBucketSizeBytes;
+ 
+   union CacheKey {
+     u64 key;
+diff --git a/src/gpu/xenos/shared_memory.cpp b/src/gpu/xenos/shared_memory.cpp
+index bb530b8e..d9d087b8 100644
+--- a/src/gpu/xenos/shared_memory.cpp
++++ b/src/gpu/xenos/shared_memory.cpp
+@@ -94,16 +94,16 @@ SharedMemory::~SharedMemory() {
+ }
+ 
+ void SharedMemory::InitializeCommon() {
+-  num_system_page_flags_ = ((kBufferSize >> page_size_log2_) + 63) / 64;
++  num_system_page_flags_ = ((kMaxBufferSize >> page_size_log2_) + 63) / 64;
+   system_page_flags_valid_.assign(num_system_page_flags_, 0);
+   system_page_flags_valid_and_gpu_written_.assign(num_system_page_flags_, 0);
+ 
+   // Saints Reborn: content check, partial revalidation at frame end, background verification.
+-  page_hashes_.assign(static_cast<size_t>(kBufferSize >> page_size_log2_), 0);
++  page_hashes_.assign(static_cast<size_t>(kMaxBufferSize >> page_size_log2_), 0);
+   page_hash_known_.assign(num_system_page_flags_, 0);
+   content_check_ = !SwitchFile("upload_check.off");
+   verify_every_frame_ = SwitchFile("verify_every_frame");
+-  volatile_regions_.assign(static_cast<size_t>(((kBufferSize >> 16) + 63) >> 6), 0);
++  volatile_regions_.assign(static_cast<size_t>(((kMaxBufferSize >> 16) + 63) >> 6), 0);
+   for (u32 address : kKnownVolatileRegions) {
+     MarkVolatileRegion(address >> 16);
+   }
+@@ -247,18 +247,18 @@ void SharedMemory::StopVerifier() {
+ }
+ 
+ void SharedMemory::InitializeSparseHostGPUMemory(u32 granularity_log2) {
+-  REX_ASSERT(granularity_log2 <= kBufferSizeLog2);
++  REX_ASSERT(granularity_log2 <= kMaxBufferSizeLog2);
+   REX_ASSERT(host_gpu_memory_sparse_granularity_log2_ == UINT32_MAX);
+   host_gpu_memory_sparse_granularity_log2_ = granularity_log2;
+   host_gpu_memory_sparse_allocated_.resize(
+-      static_cast<size_t>(1) << (std::max(kBufferSizeLog2 - granularity_log2, static_cast<u32>(6)) -
++      static_cast<size_t>(1) << (std::max(kMaxBufferSizeLog2 - granularity_log2, static_cast<u32>(6)) -
+                                  6));
+ }
+ 
+ void SharedMemory::ShutdownCommon() {
+   // Saints Reborn: the verifier reads the page state below.
+   StopVerifier();
+-  FireWatches(0, (kBufferSize - 1) >> page_size_log2_, false);
++  FireWatches(0, (BufferSize() - 1) >> page_size_log2_, false);
+   REX_ASSERT(global_watches_.empty());
+   // No watches remain, so guest threads cannot reach the pools without the lock.
+   watch_node_first_free_ = nullptr;
+@@ -309,6 +309,9 @@ void SharedMemory::InvalidateAllPages() {
+ 
+ void SharedMemory::SetSystemPageFlagsValidWithGPUDataWritten() {
+   auto lock = AcquireLock();
++  // The page tables are sized for the second physical block; walk what the buffer covers.
++  const u32 num_flags =
++      std::min(num_system_page_flags_, ((BufferSize() >> page_size_log2_) + 63) / 64);
+ 
+   // Saints Reborn: with the content check, revalidating a page means hashing it, and a page whose
+   // contents are unchanged is not uploaded again. CPU writes fault anyway, so only the regions seen
+@@ -317,7 +320,7 @@ void SharedMemory::SetSystemPageFlagsValidWithGPUDataWritten() {
+   // free. verify_every_frame (or no content check) revalidates every page the CPU uploaded.
+   if (!content_check_ || verify_every_frame_ || volatile_regions_.empty() ||
+       page_size_log2_ != 12) {
+-    for (u32 i = 0; i < num_system_page_flags_; ++i) {
++    for (u32 i = 0; i < num_flags; ++i) {
+       StoreBits(system_page_flags_valid_[i], system_page_flags_valid_and_gpu_written_[i]);
+     }
+     return;
+@@ -345,7 +348,7 @@ void SharedMemory::SetSystemPageFlagsValidWithGPUDataWritten() {
+     }
+   }
+   const u32 phase = (defer ? verify_phase_ : verify_phase_++) % verify_period;
+-  for (u32 i = 0; i < num_system_page_flags_; ++i) {
++  for (u32 i = 0; i < num_flags; ++i) {
+     u64 invalidate = 0;
+     // 4 KB pages: a word of 64 pages holds four 64 KB regions.
+     for (u32 k = 0; k < 4; ++k) {
+@@ -387,7 +390,7 @@ void SharedMemory::SetExactWriteInvalidation(bool exact) {
+ 
+ void SharedMemory::ClearCache() {
+   // GPU written data is kept, so the watches fire as GPU invalidations.
+-  FireWatches(0, (kBufferSize - 1) >> page_size_log2_, true);
++  FireWatches(0, (BufferSize() - 1) >> page_size_log2_, true);
+   // No watches remain, so guest threads cannot reach the pools without the lock.
+   watch_node_first_free_ = nullptr;
+   watch_node_current_pool_allocated_ = 0;
+@@ -432,10 +435,10 @@ SharedMemory::WatchHandle SharedMemory::WatchMemoryRange(const ScopeGuard&, u32
+                                                          void* callback_context,
+                                                          void* callback_data,
+                                                          u64 callback_argument) {
+-  if (length == 0 || start >= kBufferSize) {
++  if (length == 0 || start >= BufferSize()) {
+     return nullptr;
+   }
+-  length = std::min(length, kBufferSize - start);
++  length = std::min(length, BufferSize() - start);
+   u32 watch_page_first = start >> page_size_log2_;
+   u32 watch_page_last = (start + length - 1) >> page_size_log2_;
+   u32 bucket_first = watch_page_first << page_size_log2_ >> kWatchBucketSizeLog2;
+@@ -527,10 +530,10 @@ void SharedMemory::FireWatchesLocked(u32 page_first, u32 page_last, bool invalid
+ }
+ 
+ void SharedMemory::RangeWrittenByGPU(u32 start, u32 length) {
+-  if (length == 0 || start >= kBufferSize) {
++  if (length == 0 || start >= BufferSize()) {
+     return;
+   }
+-  length = std::min(length, kBufferSize - start);
++  length = std::min(length, BufferSize() - start);
+   u32 end = start + length - 1;
+   u32 page_first = start >> page_size_log2_;
+   u32 page_last = end >> page_size_log2_;
+@@ -541,10 +544,10 @@ void SharedMemory::RangeWrittenByGPU(u32 start, u32 length) {
+ }
+ 
+ bool SharedMemory::IsRangeValid(const ScopeGuard&, u32 start, u32 length) const {
+-  if (length == 0 || start >= kBufferSize) {
++  if (length == 0 || start >= BufferSize()) {
+     return true;
+   }
+-  length = std::min(length, kBufferSize - start);
++  length = std::min(length, BufferSize() - start);
+   u32 page_first = start >> page_size_log2_;
+   u32 page_last = (start + length - 1) >> page_size_log2_;
+   u32 block_first = page_first >> 6;
+@@ -565,10 +568,10 @@ bool SharedMemory::IsRangeValid(const ScopeGuard&, u32 start, u32 length) const
+ }
+ 
+ bool SharedMemory::RangeHasNoValidPages(u32 start, u32 length) const {
+-  if (!length || start >= kBufferSize) {
++  if (!length || start >= BufferSize()) {
+     return true;
+   }
+-  length = std::min(length, kBufferSize - start);
++  length = std::min(length, BufferSize() - start);
+   u32 page_first = start >> page_size_log2_;
+   u32 page_last = (start + length - 1) >> page_size_log2_;
+   u32 block_first = page_first >> 6;
+@@ -627,10 +630,10 @@ bool SharedMemory::AllocateSparseHostGPUMemoryRange([[maybe_unused]] u32 offset_
+ }
+ 
+ void SharedMemory::MarkRangeValid(u32 start, u32 length, bool written_by_gpu) {
+-  if (length == 0 || start >= kBufferSize) {
++  if (length == 0 || start >= BufferSize()) {
+     return;
+   }
+-  length = std::min(length, kBufferSize - start);
++  length = std::min(length, BufferSize() - start);
+   u32 last = start + length - 1;
+   u32 valid_page_first = start >> page_size_log2_;
+   u32 valid_page_last = last >> page_size_log2_;
+@@ -698,7 +701,7 @@ bool SharedMemory::RequestRanges(const std::pair<u32, u32>* ranges, size_t count
+     if (!length) {
+       continue;
+     }
+-    if (start > kBufferSize || (kBufferSize - start) < length) {
++    if (start > BufferSize() || (BufferSize() - start) < length) {
+       return false;
+     }
+     ++non_empty_count;
+@@ -959,7 +962,7 @@ bool SharedMemory::RequestRange(u32 start, u32 length) {
+   if (!length) {
+     return true;
+   }
+-  if (start > kBufferSize || (kBufferSize - start) < length) {
++  if (start > BufferSize() || (BufferSize() - start) < length) {
+     return false;
+   }
+ 
+@@ -979,10 +982,10 @@ bool SharedMemory::RequestRange(u32 start, u32 length) {
+ PhysicalRange SharedMemory::OnPhysicalWrite(PhysicalRange range, bool exact_range) {
+   u32 physical_address_start = range.address;
+   u32 length = range.length;
+-  if (length == 0 || physical_address_start >= kBufferSize) {
++  if (length == 0 || physical_address_start >= BufferSize()) {
+     return PhysicalRange{0, UINT32_MAX};
+   }
+-  length = std::min(length, kBufferSize - physical_address_start);
++  length = std::min(length, BufferSize() - physical_address_start);
+   u32 physical_address_last = physical_address_start + (length - 1);
+ 
+   u32 page_first = physical_address_start >> page_size_log2_;
+@@ -1038,7 +1041,7 @@ bool SharedMemory::AllocateHostGPUMemory(u32 start, u32 length) {
+   if (!length) {
+     return true;
+   }
+-  if (start > kBufferSize || (kBufferSize - start) < length) {
++  if (start > BufferSize() || (BufferSize() - start) < length) {
+     return false;
+   }
+   u32 page_first = start >> page_size_log2_;
+diff --git a/src/gpu/xenos/shared_memory.h b/src/gpu/xenos/shared_memory.h
+index 45b2e752..b8828ca2 100644
+--- a/src/gpu/xenos/shared_memory.h
++++ b/src/gpu/xenos/shared_memory.h
+@@ -27,6 +27,7 @@
+ #include <rex/guest.h>
+ #include <rex/types.h>
+ #include <rex/utility.h>
++#include "gpu/xenos/physical_memory.h"
+ #include "gpu/xenos/xenos_export.h"
+ 
+ namespace rex::gpu {
+@@ -37,8 +38,14 @@ namespace rex::gpu {
+  */
+ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysicalWriteListener {
+  public:
++  /** The console's 512 MB, the size of the GPU copy of physical memory by default. */
+   static constexpr u32 kBufferSizeLog2 = 29;
+   static constexpr u32 kBufferSize = 1 << kBufferSizeLog2;
++  /** The largest it can be, 1 GB with the second physical block, for sizing tables. */
++  static constexpr u32 kMaxBufferSizeLog2 = 30;
++  static constexpr u32 kMaxBufferSize = 1 << kMaxBufferSizeLog2;
++  /** The size the implementation's Initialize set up, kBufferSize or kMaxBufferSize. */
++  static u32 BufferSize() { return g_physical_size; }
+ 
+   virtual ~SharedMemory();
+   /** Implementations call it from their ClearCache. */
+@@ -167,7 +174,7 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
+ 
+   /** Sparse allocations are 4 MB. */
+   static constexpr u32 kHostGPUMemoryOptimalSparseAllocationLog2 = 22;
+-  static_assert(kHostGPUMemoryOptimalSparseAllocationLog2 <= kBufferSizeLog2);
++  static_assert(kHostGPUMemoryOptimalSparseAllocationLog2 <= kMaxBufferSizeLog2);
+ 
+   IPhysicalMemory& GetMemory() const { return physical_memory_; }
+ 
+@@ -369,7 +376,7 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
+     };
+   };
+   static constexpr u32 kWatchBucketSizeLog2 = 22;
+-  static constexpr u32 kWatchBucketCount = 1 << (kBufferSizeLog2 - kWatchBucketSizeLog2);
++  static constexpr u32 kWatchBucketCount = 1 << (kMaxBufferSizeLog2 - kWatchBucketSizeLog2);
+   WatchNode* watch_buckets_[kWatchBucketCount] = {};
+   /** Pool sizes for WatchRanges and WatchNodes. */
+   static constexpr u32 kWatchRangePoolSize = 8192;
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+index 65ec4346..d79accf5 100644
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -968,7 +968,7 @@ bool VulkanCommandProcessor::SetupContext() {
+   VkDescriptorBufferInfo
+       shared_memory_descriptor_buffers_info[SharedMemory::kBufferSize / (128 << 20)];
+   VkDeviceSize shared_memory_binding_range =
+-      SharedMemory::kBufferSize >> shared_memory_binding_count_log2;
++      SharedMemory::BufferSize() >> shared_memory_binding_count_log2;
+   for (u32 i = 0; i < shared_memory_binding_count; ++i) {
+     VkDescriptorBufferInfo& shared_memory_descriptor_buffer_info =
+         shared_memory_descriptor_buffers_info[i];
+@@ -3799,7 +3799,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+   vertex_buffers_in_sync_[0] |= vfetch_gathered[0];
+   vertex_buffers_in_sync_[1] |= vfetch_gathered[1];
+   if (memexport_writes_possible && memexport_ranges_.empty()) {
+-    if (!shared_memory_->RequestRange(0, SharedMemory::kBufferSize)) {
++    if (!shared_memory_->RequestRange(0, SharedMemory::BufferSize())) {
+       REXGPU_FAIL(false,
+                   "Failed to request full shared memory residency for unresolved "
+                   "memexport destinations");
+@@ -3848,7 +3848,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+   } else if (memexport_writes_possible) {
+     // Stream constants may be invalid or dynamic, so the whole buffer is used.
+     shared_memory_->Use(VulkanSharedMemory::Usage::kGuestDrawReadWrite,
+-                        std::make_pair(0u, SharedMemory::kBufferSize));
++                        std::make_pair(0u, SharedMemory::BufferSize()));
+   } else {
+     shared_memory_->Use(VulkanSharedMemory::Usage::kRead);
+   }
+@@ -3907,7 +3907,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+     }
+   } else if (memexport_writes_possible) {
+     // Stream constants may be invalid or dynamic, so invalidation covers unknown destinations.
+-    shared_memory_->RangeWrittenByGPU(0, SharedMemory::kBufferSize);
++    shared_memory_->RangeWrittenByGPU(0, SharedMemory::BufferSize());
+   }
+ 
+   if (IsReadbackMemexportEnabled() && !memexport_ranges_.empty()) {
+diff --git a/src/gpu/xenos/vulkan/shared_memory.cpp b/src/gpu/xenos/vulkan/shared_memory.cpp
+index 070c6a42..ed68cf51 100644
+--- a/src/gpu/xenos/vulkan/shared_memory.cpp
++++ b/src/gpu/xenos/vulkan/shared_memory.cpp
+@@ -39,6 +39,11 @@ VulkanSharedMemory::~VulkanSharedMemory() {
+ }
+ 
+ bool VulkanSharedMemory::Initialize() {
++  // The second physical block of runtime.physical_ext is read only on Direct3D 12: here the
++  // console's 512 MB, and the block off.
++  g_physical_size = kBufferSize;
++  GetMemory().SetCoveredPhysicalSize(kBufferSize,
++                                     "the Vulkan driver reads the console's 512 MB only");
+   SetExactWriteInvalidation(command_processor_.GetXenosSettings().exact_write_invalidation.Get());
+   InitializeCommon();
+ 
+@@ -53,7 +58,7 @@ bool VulkanSharedMemory::Initialize() {
+   buffer_create_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+   buffer_create_info.pNext = nullptr;
+   buffer_create_info.flags = sparse_flags;
+-  buffer_create_info.size = kBufferSize;
++  buffer_create_info.size = BufferSize();
+   buffer_create_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+   buffer_create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+@@ -89,7 +94,7 @@ bool VulkanSharedMemory::Initialize() {
+       }
+     } else {
+       REXGPU_ERROR("Shared memory: Failed to create the {} MB Vulkan sparse buffer",
+-                   kBufferSize >> 20);
++                   BufferSize() >> 20);
+     }
+   }
+ 
+@@ -98,10 +103,10 @@ bool VulkanSharedMemory::Initialize() {
+         "Vulkan sparse binding is not used for shared memory emulation. Video "
+         "memory usage may increase significantly because a full {} MB buffer "
+         "will be created",
+-        kBufferSize >> 20);
++        BufferSize() >> 20);
+     buffer_create_info.flags &= ~sparse_flags;
+     if (dfn.vkCreateBuffer(device, &buffer_create_info, nullptr, &buffer_) != VK_SUCCESS) {
+-      REXGPU_ERROR("Shared memory: Failed to create the {} MB Vulkan buffer", kBufferSize >> 20);
++      REXGPU_ERROR("Shared memory: Failed to create the {} MB Vulkan buffer", BufferSize() >> 20);
+       Shutdown();
+       return false;
+     }
+@@ -139,7 +144,7 @@ bool VulkanSharedMemory::Initialize() {
+       REXGPU_ERROR(
+           "Shared memory: Failed to allocate {} MB of memory for the Vulkan "
+           "buffer",
+-          kBufferSize >> 20);
++          BufferSize() >> 20);
+       Shutdown();
+       return false;
+     }
+@@ -189,8 +194,8 @@ void VulkanSharedMemory::EndSubmission() {
+ }
+ 
+ void VulkanSharedMemory::Use(Usage usage, std::pair<u32, u32> written_range) {
+-  written_range.first = std::min(written_range.first, kBufferSize);
+-  written_range.second = std::min(written_range.second, kBufferSize - written_range.first);
++  written_range.first = std::min(written_range.first, BufferSize());
++  written_range.second = std::min(written_range.second, BufferSize() - written_range.first);
+   REX_ASSERT(usage != Usage::kRead || !written_range.second);
+   if (last_usage_ != usage || last_written_range_.second) {
+     VkPipelineStageFlags src_stage_mask, dst_stage_mask;
+diff --git a/src/gpu/xenos/vulkan/texture_cache.cpp b/src/gpu/xenos/vulkan/texture_cache.cpp
+index 11fe627e..50ae3e83 100644
+--- a/src/gpu/xenos/vulkan/texture_cache.cpp
++++ b/src/gpu/xenos/vulkan/texture_cache.cpp
+@@ -1325,7 +1325,7 @@ bool VulkanTextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
+     u64 source_base_range = rex::RoundUpPow2(static_cast<u64>(vulkan_texture.GetGuestBaseSize()),
+                                              static_cast<u64>(source_length_alignment));
+     if (source_base_range >
+-        static_cast<u64>(SharedMemory::kBufferSize) - (u64{texture_key.base_page} << 12)) {
++        static_cast<u64>(SharedMemory::BufferSize()) - (u64{texture_key.base_page} << 12)) {
+       return false;
+     }
+     descriptor_set_source_base = shared_memory_descriptor_set_;
+@@ -1349,7 +1349,7 @@ bool VulkanTextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
+       source_base_start = source_base_start_unscaled;
+       source_base_range = rex::RoundUpPow2(static_cast<u64>(vulkan_texture.GetGuestBaseSize()),
+                                            static_cast<u64>(source_length_alignment));
+-      if (source_base_range > static_cast<u64>(SharedMemory::kBufferSize) - source_base_start) {
++      if (source_base_range > static_cast<u64>(SharedMemory::BufferSize()) - source_base_start) {
+         return false;
+       }
+       write_descriptor_set_source_base_buffer_info.buffer = vulkan_shared_memory.GetBuffer();
+@@ -1373,7 +1373,7 @@ bool VulkanTextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
+     u64 source_mips_range = rex::RoundUpPow2(static_cast<u64>(vulkan_texture.GetGuestMipsSize()),
+                                              static_cast<u64>(source_length_alignment));
+     if (source_mips_range >
+-        static_cast<u64>(SharedMemory::kBufferSize) - (u64{texture_key.mip_page} << 12)) {
++        static_cast<u64>(SharedMemory::BufferSize()) - (u64{texture_key.mip_page} << 12)) {
+       return false;
+     }
+     descriptor_set_source_mips = shared_memory_descriptor_set_;
+@@ -1397,7 +1397,7 @@ bool VulkanTextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
+       source_mips_start = source_mips_start_unscaled;
+       source_mips_range = rex::RoundUpPow2(static_cast<u64>(vulkan_texture.GetGuestMipsSize()),
+                                            static_cast<u64>(source_length_alignment));
+-      if (source_mips_range > static_cast<u64>(SharedMemory::kBufferSize) - source_mips_start) {
++      if (source_mips_range > static_cast<u64>(SharedMemory::BufferSize()) - source_mips_start) {
+         return false;
+       }
+       write_descriptor_set_source_mips_buffer_info.buffer = vulkan_shared_memory.GetBuffer();
+@@ -1981,7 +1981,7 @@ bool VulkanTextureCache::InitializeScaledResolveBuffer() {
+ 
+   u64 scale_area =
+       static_cast<u64>(GetDrawResolutionScaleX()) * static_cast<u64>(GetDrawResolutionScaleY());
+-  scaled_resolve_buffer_size_ = static_cast<u64>(SharedMemory::kBufferSize) * scale_area;
++  scaled_resolve_buffer_size_ = static_cast<u64>(SharedMemory::BufferSize()) * scale_area;
+ 
+   const gpu::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
+   const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
+@@ -2080,8 +2080,8 @@ bool VulkanTextureCache::GetScaledResolveRange(u32 start_unscaled, u32 length_un
+     length_scaled_out = 0;
+     return true;
+   }
+-  if (start_unscaled > SharedMemory::kBufferSize ||
+-      (SharedMemory::kBufferSize - start_unscaled) < length_unscaled) {
++  if (start_unscaled > SharedMemory::BufferSize() ||
++      (SharedMemory::BufferSize() - start_unscaled) < length_unscaled) {
+     return false;
+   }
+ 
+@@ -2636,7 +2636,7 @@ bool VulkanTextureCache::Initialize() {
+   // Unscaled loads and resolves address shared memory through one set, or through transient sets
+   // without it.
+   if (CanBindWholeSharedMemory(device_properties.maxStorageBufferRange,
+-                               SharedMemory::kBufferSize)) {
++                               SharedMemory::BufferSize())) {
+     VkDescriptorPoolSize shared_memory_descriptor_pool_size;
+     shared_memory_descriptor_pool_size.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+     shared_memory_descriptor_pool_size.descriptorCount = 1;
+@@ -2664,7 +2664,7 @@ bool VulkanTextureCache::Initialize() {
+         shared_memory_descriptor_buffer_info.buffer =
+             static_cast<VulkanSharedMemory&>(GetSharedMemory()).GetBuffer();
+         shared_memory_descriptor_buffer_info.offset = 0;
+-        shared_memory_descriptor_buffer_info.range = SharedMemory::kBufferSize;
++        shared_memory_descriptor_buffer_info.range = SharedMemory::BufferSize();
+         VkWriteDescriptorSet shared_memory_descriptor_write;
+         shared_memory_descriptor_write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+         shared_memory_descriptor_write.pNext = nullptr;
+diff --git a/src/kernel/memory.cpp b/src/kernel/memory.cpp
+index 05745444..61e6dfe4 100644
+--- a/src/kernel/memory.cpp
++++ b/src/kernel/memory.cpp
+@@ -13,6 +13,7 @@
+ #include <array>
+ #include <atomic>
+ #include <bit>
++#include <chrono>
+ #include <cstring>
+ #include <optional>
+ #include <span>
+@@ -289,9 +290,12 @@ bool GuestAddressSpace::Initialize() {
+   rex::memory::RemoveStaleFileMappings(kFileMappingPrefix);
+   file_name_ = rex::memory::CreateFileMappingName(kFileMappingPrefix);
+ 
+-  const size_t mapping_size =
+-      rex::RoundUpNonZero(static_cast<size_t>(0x120000000ull) + system_allocation_granularity_,
+-                          static_cast<size_t>(system_allocation_granularity_));
++  // runtime.physical_ext maps a second 512 MiB physical block at 0xC0000000, which is otherwise a
++  // third view of the first 512 MiB that titles do not allocate from.
++  physical_ext_layout_ = GetRuntimeSettings().physical_ext.Get() != 0;
++  const size_t mapping_size = rex::RoundUpNonZero(
++      static_cast<size_t>(0x100000000ull + GetPhysicalSize()) + system_allocation_granularity_,
++      static_cast<size_t>(system_allocation_granularity_));
+   mapping_ = rex::memory::CreateFileMappingHandle(file_name_, mapping_size,
+                                                   rex::memory::PageAccess::kReadWrite, false);
+   if (mapping_ == rex::memory::kFileMappingHandleInvalid) {
+@@ -339,11 +343,17 @@ bool GuestAddressSpace::Initialize() {
+                               0x10000000, kPageSize4KiB);
+ 
+   heaps_.physical.Initialize(this, physical_membase_, kernel::HeapType::kGuestPhysical, 0x00000000,
+-                             0x20000000, kPageSize4KiB);
++                             GetPhysicalSize(), kPageSize4KiB);
+   heaps_.va0000000.Initialize(this, virtual_membase_, kernel::HeapType::kGuestPhysical, 0xA0000000,
+                               0x20000000, kPageSize64KiB, &heaps_.physical);
+-  heaps_.vc0000000.Initialize(this, virtual_membase_, kernel::HeapType::kGuestPhysical, 0xC0000000,
+-                              0x20000000, kPageSize16MiB, &heaps_.physical);
++  if (physical_ext_layout_) {
++    heaps_.vc0000000.Initialize(this, virtual_membase_, kernel::HeapType::kGuestPhysical,
++                                0xC0000000, 0x20000000, kPageSize64KiB, &heaps_.physical,
++                                0x20000000);
++  } else {
++    heaps_.vc0000000.Initialize(this, virtual_membase_, kernel::HeapType::kGuestPhysical,
++                                0xC0000000, 0x20000000, kPageSize16MiB, &heaps_.physical);
++  }
+   heaps_.ve0000000.Initialize(this, virtual_membase_, kernel::HeapType::kGuestPhysical, 0xE0000000,
+                               0x1FD00000, kPageSize4KiB, &heaps_.physical);
+ 
+@@ -354,10 +364,17 @@ bool GuestAddressSpace::Initialize() {
+                                   : kernel::kMemoryProtectNoAccess);
+   heaps_.physical.AllocFixed(0x1FFF0000, 0x10000, 0x10000, kernel::kMemoryAllocationReserve,
+                              kernel::kMemoryProtectNoAccess);
++  if (physical_ext_layout_) {
++    // The XDK's Direct3D ends a list at a link of 0xC0000000, so no allocation may start there.
++    heaps_.vc0000000.AllocFixed(0xC0000000, 0x10000, 0x10000, kernel::kMemoryAllocationReserve,
++                                kernel::kMemoryProtectNoAccess);
++  }
+ 
+-  heaps_.vc0000000.AllocFixed(0xC0000000, 0x01000000, 32,
+-                              kernel::kMemoryAllocationReserve | kernel::kMemoryAllocationCommit,
+-                              kernel::kMemoryProtectRead | kernel::kMemoryProtectWrite);
++  // The first 16 MiB of physical memory, which 0x7F000000 also shows.
++  (physical_ext_layout_ ? heaps_.va0000000 : heaps_.vc0000000)
++      .AllocFixed(physical_ext_layout_ ? 0xA0000000 : 0xC0000000, 0x01000000, 32,
++                  kernel::kMemoryAllocationReserve | kernel::kMemoryAllocationCommit,
++                  kernel::kMemoryProtectRead | kernel::kMemoryProtectWrite);
+ 
+   // Precommit the physical range so the GPU never page faults on it.
+   rex::memory::AllocFixed(heaps_.physical.TranslateRelative(0), heaps_.physical.GetHeapSize(),
+@@ -383,6 +400,14 @@ bool GuestAddressSpace::Initialize() {
+ 
+   *TranslateVirtual<be_u32*>(0x80000000 + 0x1C) = 0x2a6e3f38;
+ 
++  if (physical_ext_layout_) {
++    physical_ext_mode_ = GetRuntimeSettings().physical_ext.Get();
++    physical_ext_state_.store(PhysicalExtState::kPending, std::memory_order_release);
++    REXSYS_INFO(
++        "Physical memory: 512 MiB and a second 512 MiB block at 0xC0000000 "
++        "(runtime.physical_ext {}), on once the graphics driver covers it",
++        physical_ext_mode_);
++  }
+   return true;
+ }
+ 
+@@ -395,17 +420,19 @@ bool GuestAddressSpace::Initialize() {
+  * - 0x80000000..0x8FFFFFFF XEX 64KB pages, the top 64MB from 0x8C000000 is encrypted
+  * - 0x90000000..0x9FFFFFFF XEX 4KB pages
+  * - 0xA0000000..0xBFFFFFFF physical 64KB pages
+- * - 0xC0000000..0xDFFFFFFF physical 16MB pages
++ * - 0xC0000000..0xDFFFFFFF physical 16MB pages, or the second physical block (runtime.physical_ext)
+  * - 0xE0000000..0xFFFFFFFF physical 4KB pages
+  * - 0x100000000..0x11FFFFFFF physical raw
+  *
+- * The physical ranges map onto the lower 512MB, so 0xA0000000 is physical 0x00000000.
++ * The physical ranges map onto the lower 512MB, so 0xA0000000 is physical 0x00000000. With the
++ * second physical block, 0xC0000000 maps physical 0x20000000 up and the raw view covers 1GB.
+  */
+-static const struct {
++struct ViewRange {
+   u64 virtual_address_start;
+   u64 virtual_address_end;
+   u64 target_address;
+-} kViewRanges[] = {
++};
++static const ViewRange kViewRanges[] = {
+     {
+         0x00000000,
+         0x3FFFFFFF,
+@@ -452,14 +479,25 @@ static const struct {
+         0x0000000100000000ull,
+     },
+ };
++/** Returns view n of the layout, kViewRanges changed for the second physical block. */
++static ViewRange GetViewRange(size_t n, bool physical_ext) {
++  ViewRange range = kViewRanges[n];
++  if (physical_ext && range.virtual_address_start == 0xC0000000) {
++    range.target_address = 0x0000000120000000ull;
++  } else if (physical_ext && range.virtual_address_start == 0x100000000ull) {
++    range.virtual_address_end = 0x13FFFFFFFull;
++  }
++  return range;
++}
++
+ #if REX_PLATFORM_MAC
+ int GuestAddressSpace::MapViewsMac() {
+   REX_ASSERT(rex::CountOf(kViewRanges) == rex::CountOf(views_.all_views));
+ 
+   // mmap without MAP_FIXED can ignore the requested address, so reserve one range first.
+-  const size_t total_size =
+-      static_cast<size_t>(kViewRanges[rex::CountOf(kViewRanges) - 1].virtual_address_end -
+-                          kViewRanges[0].virtual_address_start + 1);
++  const size_t total_size = static_cast<size_t>(
++      GetViewRange(rex::CountOf(kViewRanges) - 1, physical_ext_layout_).virtual_address_end -
++      kViewRanges[0].virtual_address_start + 1);
+ 
+   void* reserved_base = mmap(nullptr, total_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+   if (reserved_base == MAP_FAILED) {
+@@ -470,10 +508,11 @@ int GuestAddressSpace::MapViewsMac() {
+   u64 page_mask = ~static_cast<u64>(system_page_size_ - 1);
+ 
+   for (size_t n = 0; n < rex::CountOf(kViewRanges); n++) {
+-    size_t view_size = static_cast<size_t>(kViewRanges[n].virtual_address_end -
+-                                           kViewRanges[n].virtual_address_start + 1);
+-    size_t file_offset = static_cast<size_t>(kViewRanges[n].target_address & page_mask);
+-    void* target_address = mapping_base + kViewRanges[n].virtual_address_start;
++    const ViewRange range = GetViewRange(n, physical_ext_layout_);
++    size_t view_size =
++        static_cast<size_t>(range.virtual_address_end - range.virtual_address_start + 1);
++    size_t file_offset = static_cast<size_t>(range.target_address & page_mask);
++    void* target_address = mapping_base + range.virtual_address_start;
+     void* result = mmap(target_address, view_size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED,
+                         mapping_, file_offset);
+     if (result == MAP_FAILED || result != target_address) {
+@@ -499,10 +538,11 @@ int GuestAddressSpace::MapViews(u8* mapping_base) {
+   REX_ASSERT(rex::CountOf(kViewRanges) == rex::CountOf(views_.all_views));
+   u64 page_mask = ~static_cast<u64>(system_page_size_ - 1);
+   for (size_t n = 0; n < rex::CountOf(kViewRanges); n++) {
++    const ViewRange range = GetViewRange(n, physical_ext_layout_);
+     views_.all_views[n] = reinterpret_cast<u8*>(rex::memory::MapFileView(
+-        mapping_, mapping_base + kViewRanges[n].virtual_address_start,
+-        kViewRanges[n].virtual_address_end - kViewRanges[n].virtual_address_start + 1,
+-        rex::memory::PageAccess::kReadWrite, kViewRanges[n].target_address & page_mask));
++        mapping_, mapping_base + range.virtual_address_start,
++        range.virtual_address_end - range.virtual_address_start + 1,
++        rex::memory::PageAccess::kReadWrite, range.target_address & page_mask));
+     if (!views_.all_views[n]) {
+       UnmapViews();
+       return 1;
+@@ -514,7 +554,8 @@ int GuestAddressSpace::MapViews(u8* mapping_base) {
+ void GuestAddressSpace::UnmapViews() {
+   for (size_t n = 0; n < rex::CountOf(views_.all_views); n++) {
+     if (views_.all_views[n]) {
+-      size_t length = kViewRanges[n].virtual_address_end - kViewRanges[n].virtual_address_start + 1;
++      const ViewRange range = GetViewRange(n, physical_ext_layout_);
++      size_t length = range.virtual_address_end - range.virtual_address_start + 1;
+       rex::memory::UnmapFileView(mapping_, views_.all_views[n], length);
+     }
+   }
+@@ -549,7 +590,7 @@ BaseHeap* GuestAddressSpace::LookupHeapByType(bool physical, u32 page_size) {
+   if (physical) {
+     if (page_size <= 4096) {
+       return &heaps_.ve0000000;
+-    } else if (page_size <= 64 * 1024) {
++    } else if (page_size <= 64 * 1024 || physical_ext_layout_) {
+       return &heaps_.va0000000;
+     } else {
+       return &heaps_.vc0000000;
+@@ -613,7 +654,7 @@ AccessViolationResult GuestAddressSpace::HandleAccessViolation(void* host_addres
+   const auto host = reinterpret_cast<uintptr_t>(host_address);
+   const auto virtual_base = reinterpret_cast<uintptr_t>(virtual_membase_);
+   const auto physical_base = reinterpret_cast<uintptr_t>(physical_membase_);
+-  if (host < virtual_base || host >= physical_base + 0x20000000) {
++  if (host < virtual_base || host >= physical_base + GetPhysicalSize()) {
+     return AccessViolationResult::kUnhandled;
+   }
+   if (host < physical_base && rex::ppc::IsMMIOBlockAddress(static_cast<u32>(host - virtual_base))) {
+@@ -731,6 +772,42 @@ u32 GuestAddressSpace::SystemHeapAlloc(u32 size, u32 alignment, u32 system_heap_
+ 
+ u32 GuestAddressSpace::AllocPhysical(u32 size, u32 page_size, u32 protect, u32 min_address,
+                                      u32 max_address, u32 alignment) {
++  // The second physical block, by runtime.physical_ext. It is not console memory, so it does not
++  // count against the title budget. Its pages are 64 KiB in the 0xC0000000 view: a 16 MiB page
++  // allocation keeps its size and alignment, and a 4 KiB page one never goes there (0xE0000000
++  // shows the first block only).
++  const auto alloc_extended = [&]() -> u32 {
++    PhysicalHeap& heap = heaps_.vc0000000;
++    const u32 granularity = std::max(page_size, heap.GetPageSize());
++    // The address range bounds physical memory, 0x20000000 up in the block.
++    const u32 heap_base = heap.GetHeapBase();
++    const u32 physical_offset = heap.GetPhysicalAddress(heap_base);
++    const u32 heap_last = heap.GetHeapSize() - 1;
++    const u32 heap_min = heap_base + std::min(rex::SatSub(min_address, physical_offset), heap_last);
++    const u32 heap_max = heap_base + std::min(rex::SatSub(max_address, physical_offset), heap_last);
++    u32 address = 0;
++    if (!heap.AllocRange(heap_min, heap_max, rex::RoundUpNonZero(size, granularity),
++                         rex::RoundUpNonZero(alignment, granularity),
++                         kernel::kMemoryAllocationReserve | kernel::kMemoryAllocationCommit,
++                         protect, true, &address)) {
++      return 0;
++    }
++    REXSYS_DEBUG("Physical memory: 0x{:X} bytes at 0x{:08X} in the second block, {} MiB left there",
++                 size, address, heap.GetUnreservedPageCount() * heap.GetPageSize() >> 20);
++    return address;
++  };
++  // Nothing goes to the block before the graphics driver has turned it on: a driver that cannot
++  // read it turns it off, which is only safe while it is empty.
++  const u32 ext_mode = physical_ext_layout_ ? physical_ext_mode_ : 0;
++  const bool ext_asked = min_address >= 0x20000000;
++  const bool ext_first = ext_mode == 3 && page_size == kPageSize64KiB && max_address >= 0x20000000;
++  if (ext_mode != 0 && (ext_asked || ext_first)) {
++    const u32 address = page_size != kPageSize4KiB && WaitForPhysicalExt() ? alloc_extended() : 0;
++    if (address || ext_asked) {
++      return address;
++    }
++  }
++
+   const u32 adjusted_size = rex::RoundUpNonZero(size, page_size);
+   const u32 adjusted_alignment = rex::RoundUpNonZero(alignment, page_size);
+   const u32 allocation_type = kernel::kMemoryAllocationReserve | kernel::kMemoryAllocationCommit |
+@@ -747,11 +824,63 @@ u32 GuestAddressSpace::AllocPhysical(u32 size, u32 page_size, u32 protect, u32 m
+   u32 base_address;
+   if (!heap->AllocRange(heap_min, heap_max, adjusted_size, adjusted_alignment, allocation_type,
+                         protect, true, &base_address)) {
++    if (ext_mode == 2 && page_size == kPageSize64KiB && max_address >= 0x20000000 &&
++        WaitForPhysicalExt()) {
++      return alloc_extended();
++    }
+     return 0;
+   }
+   return base_address;
+ }
+ 
++void GuestAddressSpace::SetCoveredPhysicalSize(u32 size, std::string_view reason) {
++  if (!physical_ext_layout_) {
++    return;
++  }
++  const PhysicalExtState state =
++      size >= GetPhysicalSize() ? PhysicalExtState::kOn : PhysicalExtState::kOff;
++  PhysicalExtState previous;
++  {
++    std::lock_guard lock(physical_ext_mutex_);
++    previous = physical_ext_state_.load(std::memory_order_relaxed);
++    if (previous == PhysicalExtState::kPending) {
++      physical_ext_state_.store(state, std::memory_order_release);
++    }
++  }
++  if (previous != PhysicalExtState::kPending) {
++    if (previous != state) {
++      REXSYS_ERROR(
++          "Physical memory: the graphics driver covers {} MiB ({}), but the second block "
++          "was already turned {}",
++          size >> 20, reason, previous == PhysicalExtState::kOn ? "on" : "off");
++    }
++    return;
++  }
++  physical_ext_changed_.notify_all();
++  if (state == PhysicalExtState::kOn) {
++    REXSYS_INFO("Physical memory: the second block is on ({})", reason);
++  } else {
++    REXSYS_WARN("Physical memory: the second block is off ({}), the console's 512 MiB only",
++                reason);
++  }
++}
++
++bool GuestAddressSpace::WaitForPhysicalExt() {
++  std::unique_lock lock(physical_ext_mutex_);
++  if (!physical_ext_changed_.wait_for(lock, std::chrono::seconds(10), [this] {
++        return physical_ext_state_.load(std::memory_order_relaxed) != PhysicalExtState::kPending;
++      })) {
++    physical_ext_state_.store(PhysicalExtState::kOff, std::memory_order_release);
++    lock.unlock();
++    physical_ext_changed_.notify_all();
++    REXSYS_WARN(
++        "Physical memory: the second block is off, no graphics driver said within 10 s that it "
++        "covers it");
++    return false;
++  }
++  return physical_ext_state_.load(std::memory_order_relaxed) == PhysicalExtState::kOn;
++}
++
+ void GuestAddressSpace::SystemHeapFree(u32 address, u32* out_region_size) {
+   if (!address) {
+     return;
+@@ -1939,9 +2068,10 @@ PhysicalHeap::PhysicalHeap() : parent_heap_(nullptr) {}
+ PhysicalHeap::~PhysicalHeap() = default;
+ 
+ void PhysicalHeap::Initialize(kernel::GuestAddressSpace* memory, u8* membase, HeapType heap_type,
+-                              u32 heap_base, u32 heap_size, u32 page_size,
+-                              VirtualHeap* parent_heap) {
++                              u32 heap_base, u32 heap_size, u32 page_size, VirtualHeap* parent_heap,
++                              u32 physical_base) {
+   const u32 host_address_offset = rex::memory::detail::PhysicalHostOffset(heap_base);
++  physical_base_ = physical_base;
+ 
+   BaseHeap::Initialize(memory, membase, heap_type, heap_base, heap_size, page_size,
+                        host_address_offset);
+@@ -2548,7 +2678,7 @@ u32 PhysicalHeap::GetPhysicalAddress(u32 address) const {
+   if (heap_base_ >= 0xE0000000) {
+     address += 0x1000;
+   }
+-  return address;
++  return address + physical_base_;
+ }
+ 
+ }  // namespace rex::kernel
+diff --git a/src/kernel/title_context.cpp b/src/kernel/title_context.cpp
+index b3a519c0..f7f98e09 100644
+--- a/src/kernel/title_context.cpp
++++ b/src/kernel/title_context.cpp
+@@ -22,16 +22,14 @@ namespace rex::kernel {
+ 
+ namespace {
+ 
+-constexpr u64 kPhysicalSize = 0x20000000;
+ constexpr std::array<u32, 3> kPhysicalViewBases = {0xA0000000, 0xC0000000, 0xE0000000};
+-constexpr u32 kLastViewBase = 0xE0000000;
+-constexpr u32 kLastViewOffset = 0x1000;
+ constexpr u32 kHostThreadStackSize = 128 * 1024;
+ 
+ thread_local bool t_host_thread = false;
+ 
+-bool InPhysical(u64 address, u64 length) {
+-  return address + length <= kPhysicalSize;
++/** True when a range is inside physical memory, 1 GiB with the second physical block. */
++bool InPhysical(const kernel::GuestAddressSpace& memory, u64 address, u64 length) {
++  return address + length <= memory.GetPhysicalSize();
+ }
+ 
+ Error OutOfRange() {
+@@ -82,8 +80,20 @@ void TitleContext::ReleaseHandle() {
+   handle_released_.notify_all();
+ }
+ 
++u32 TitleContext::GetPhysicalSize() const {
++  return StateOf(runtime_).GetAddressSpace()->GetPhysicalSizeToCover();
++}
++
++void TitleContext::SetCoveredPhysicalSize(u32 size, std::string_view reason) {
++  StateOf(runtime_).GetAddressSpace()->SetCoveredPhysicalSize(size, reason);
++}
++
++u32 TitleContext::GetCoveredPhysicalSize() const {
++  return StateOf(runtime_).GetAddressSpace()->GetCoveredPhysicalSize();
++}
++
+ Result<void> TitleContext::CopyFromPhysical(u32 address, std::span<std::byte> out) {
+-  if (!InPhysical(address, out.size())) {
++  if (!InPhysical(*StateOf(runtime_).GetAddressSpace(), address, out.size())) {
+     return std::unexpected(OutOfRange());
+   }
+   std::memcpy(out.data(),
+@@ -93,7 +103,7 @@ Result<void> TitleContext::CopyFromPhysical(u32 address, std::span<std::byte> ou
+ }
+ 
+ Result<void> TitleContext::CopyToPhysical(u32 address, std::span<const std::byte> data) {
+-  if (!InPhysical(address, data.size())) {
++  if (!InPhysical(*StateOf(runtime_).GetAddressSpace(), address, data.size())) {
+     return std::unexpected(OutOfRange());
+   }
+   kernel::GuestAddressSpace& memory = *StateOf(runtime_).GetAddressSpace();
+@@ -103,14 +113,16 @@ Result<void> TitleContext::CopyToPhysical(u32 address, std::span<const std::byte
+     const auto lock = memory.LockWatches();
+     bool notified = false;
+     for (const u32 view_base : kPhysicalViewBases) {
+-      const u32 offset = view_base == kLastViewBase ? kLastViewOffset : 0;
+-      if (address < offset) {
+-        continue;
+-      }
+-      const u32 view_address = view_base + address - offset;
+-      kernel::BaseHeap* heap = memory.LookupHeap(view_address);
++      kernel::BaseHeap* heap = memory.LookupHeap(view_base);
+       if (heap != nullptr && heap->GetHeapType() == kernel::HeapType::kGuestPhysical) {
+         auto* view = static_cast<kernel::PhysicalHeap*>(heap);
++        // The physical address the view starts at: 0, 0x1000 at 0xE0000000, or 0x20000000 for
++        // the second physical block.
++        const u32 offset = view->GetPhysicalAddress(view_base);
++        if (address < offset || address - offset >= view->GetHeapSize()) {
++          continue;
++        }
++        const u32 view_address = view_base + address - offset;
+         // A page watched while read only has no armed watch.
+         if (!view->IsWriteWatchRequestedLocked(view_address, length)) {
+           continue;
+@@ -129,7 +141,7 @@ Result<void> TitleContext::CopyToPhysical(u32 address, std::span<const std::byte
+ }
+ 
+ Result<std::span<const std::byte>> TitleContext::GetReadOnlyPhysicalSpan(PhysicalRange range) {
+-  if (!InPhysical(range.address, range.length)) {
++  if (!InPhysical(*StateOf(runtime_).GetAddressSpace(), range.address, range.length)) {
+     return std::unexpected(OutOfRange());
+   }
+   return std::span<const std::byte>(
+@@ -138,7 +150,7 @@ Result<std::span<const std::byte>> TitleContext::GetReadOnlyPhysicalSpan(Physica
+ }
+ 
+ Result<std::span<std::byte>> TitleContext::GetWritablePhysicalSpan(PhysicalRange range) {
+-  if (!InPhysical(range.address, range.length)) {
++  if (!InPhysical(*StateOf(runtime_).GetAddressSpace(), range.address, range.length)) {
+     return std::unexpected(OutOfRange());
+   }
+   return std::span<std::byte>(
+@@ -150,7 +162,7 @@ Result<void> TitleContext::StoreRelease32(u32 address, u32 value) {
+   if ((address & 3) != 0) {
+     return std::unexpected(Misaligned());
+   }
+-  if (!InPhysical(address, sizeof(u32))) {
++  if (!InPhysical(*StateOf(runtime_).GetAddressSpace(), address, sizeof(u32))) {
+     return std::unexpected(OutOfRange());
+   }
+   StateOf(runtime_).GetAddressSpace()->TranslatePhysical<be_u32*>(address)->Store(
+@@ -162,7 +174,7 @@ Result<u32> TitleContext::LoadAcquire32(u32 address) {
+   if ((address & 3) != 0) {
+     return std::unexpected(Misaligned());
+   }
+-  if (!InPhysical(address, sizeof(u32))) {
++  if (!InPhysical(*StateOf(runtime_).GetAddressSpace(), address, sizeof(u32))) {
+     return std::unexpected(OutOfRange());
+   }
+   return StateOf(runtime_).GetAddressSpace()->TranslatePhysical<const be_u32*>(address)->Load(
+@@ -180,7 +192,7 @@ ScopeGuard TitleContext::AddWriteListener(IPhysicalWriteListener& listener) {
+ }
+ 
+ void TitleContext::WatchPhysicalWrites(PhysicalRange range) {
+-  if (!InPhysical(range.address, range.length)) {
++  if (!InPhysical(*StateOf(runtime_).GetAddressSpace(), range.address, range.length)) {
+     return;
+   }
+   StateOf(runtime_).GetAddressSpace()->EnablePhysicalMemoryAccessCallbacks(
+diff --git a/src/kernel/title_context.h b/src/kernel/title_context.h
+index cf11c179..c9658fbe 100644
+--- a/src/kernel/title_context.h
++++ b/src/kernel/title_context.h
+@@ -38,6 +38,9 @@ class TitleContext final : public IPhysicalMemory,
+   /** Waits until every handle the context gave out is destroyed. */
+   void Detach();
+ 
++  [[nodiscard]] u32 GetPhysicalSize() const override;
++  void SetCoveredPhysicalSize(u32 size, std::string_view reason) override;
++  [[nodiscard]] u32 GetCoveredPhysicalSize() const override;
+   [[nodiscard]] Result<void> CopyFromPhysical(u32 address, std::span<std::byte> out) override;
+   [[nodiscard]] Result<void> CopyToPhysical(u32 address, std::span<const std::byte> data) override;
+   [[nodiscard]] Result<std::span<const std::byte>> GetReadOnlyPhysicalSpan(
+diff --git a/src/kernel/title_state.cpp b/src/kernel/title_state.cpp
+index 8067a8f8..0fe45f76 100644
+--- a/src/kernel/title_state.cpp
++++ b/src/kernel/title_state.cpp
+@@ -315,6 +315,8 @@ Result<void> TitleState::AttachSystems(gpu::IGraphicsControl* graphics, rex::ui:
+     }
+     graphics_attached_ = true;
+     rex::ppc::AttachMMIO(rex::ppc::MMIOBlock::kGPU, {this, GraphicsReadThunk, GraphicsWriteThunk});
++  } else {
++    title_context_->SetCoveredPhysicalSize(0x20000000, "no graphics system");
+   }
+   REXSYS_DEBUG("GPU initialized");
+ 
+@@ -350,6 +352,14 @@ std::optional<ppc::PPCCallUsage> TitleState::GetCallUsage(PPCFunc* host) const {
+ Result<void> TitleState::InstallImage() {
+   const rex::ppc::PPCImage& image_info = image_->GetImage();
+ 
++  // The second physical block changes what 0xC0000000 maps. A title's Direct3D reaches its own
++  // memory through that view unless codegen emitted its conversions for the block.
++  if (memory_->GetExtendedPhysicalHeap() && !image_info.codegen_flags.physical_ext) {
++    return Err(ErrorCategory::kRuntime,
++               "runtime.physical_ext needs code generated with a [physical_ext] manifest table, "
++               "set it to 0 for this build");
++  }
++
+   codegen_flags_ = image_info.codegen_flags;
+   func_mappings_ = image_info.func_mappings;
+   call_usage_ = image_info.call_usage;
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_memory.cpp b/src/kernel/xboxkrnl/xboxkrnl_memory.cpp
+index 3163b072..62fe330d 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_memory.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_memory.cpp
+@@ -541,14 +541,23 @@ u32 MmQueryStatistics_entry(GuestPtrT<X_MM_QUERY_STATISTICS_RESULT> stats_ptr) {
+   u32 unreserved_pages = 0;
+   u32 used_pages = 0;
+   u32 reserved_pages_bytes = 0;
++  auto* address_space = kernel::GetCurrentState().GetAddressSpace();
++  // With the second physical block (runtime.physical_ext) the third view is that block. It counts
++  // as title memory only when allocations go there by themselves (modes 2 and 3). In mode 1 the
++  // figures are the console's, and highest_physical_page and system.available_pages tell a title
++  // or mod that asks for the block that it is there.
++  kernel::PhysicalHeap* extended = address_space->GetExtendedPhysicalHeap();
++  const u32 ext_mode = address_space->GetPhysicalExtMode();
+   const kernel::BaseHeap* physical_heaps[3] = {
+-      kernel::GetCurrentState().GetAddressSpace()->LookupHeapByType(true, 0x1000),
+-      kernel::GetCurrentState().GetAddressSpace()->LookupHeapByType(true, 0x10000),
+-      kernel::GetCurrentState().GetAddressSpace()->LookupHeapByType(true, 0x1000000)};
++      address_space->LookupHeapByType(true, 0x1000), address_space->LookupHeapByType(true, 0x10000),
++      extended ? extended : address_space->LookupHeapByType(true, 0x1000000)};
++  const size_t physical_heap_count = extended && ext_mode < 2 ? 2 : std::size(physical_heaps);
++  if (extended && ext_mode >= 2) {
++    stats_ptr->total_physical_pages = address_space->GetPhysicalSize() >> 12;
++  }
+ 
+-  kernel::GetCurrentState().GetAddressSpace()->GetHeapsPageStats(
+-      physical_heaps, std::size(physical_heaps), unreserved_pages, reserved_pages, used_pages,
+-      reserved_pages_bytes);
++  address_space->GetHeapsPageStats(physical_heaps, physical_heap_count, unreserved_pages,
++                                   reserved_pages, used_pages, reserved_pages_bytes);
+ 
+   REX_ASSERT(used_pages < stats_ptr->total_physical_pages);
+ 
+@@ -567,7 +576,10 @@ u32 MmQueryStatistics_entry(GuestPtrT<X_MM_QUERY_STATISTICS_RESULT> stats_ptr) {
+   stats_ptr->title.page_table_pages = 0x00000100;
+   stats_ptr->title.cache_pages = 0x00000100;
+ 
+-  stats_ptr->system.available_pages = 0x00000000;
++  stats_ptr->system.available_pages =
++      extended && ext_mode != 0
++          ? extended->GetUnreservedPageCount() * (extended->GetPageSize() >> 12)
++          : 0;
+   stats_ptr->system.total_virtual_memory_bytes = 0x00000000;
+   stats_ptr->system.reserved_virtual_memory_bytes = 0x00000000;
+   stats_ptr->system.physical_pages = 0x00000000;
+@@ -579,7 +591,8 @@ u32 MmQueryStatistics_entry(GuestPtrT<X_MM_QUERY_STATISTICS_RESULT> stats_ptr) {
+   stats_ptr->system.page_table_pages = 0x00000000;
+   stats_ptr->system.cache_pages = 0x00000000;
+ 
+-  stats_ptr->highest_physical_page = 0x0001FFFF;
++  stats_ptr->highest_physical_page =
++      extended && ext_mode != 0 ? (address_space->GetPhysicalSize() >> 12) - 1 : 0x0001FFFF;
+ 
+   return X_STATUS_SUCCESS;
+ }
+diff --git a/src/xenos/texture_layout.cpp b/src/xenos/texture_layout.cpp
+index 5c8a43c2..afea7c89 100644
+--- a/src/xenos/texture_layout.cpp
++++ b/src/xenos/texture_layout.cpp
+@@ -19,10 +19,27 @@
+ 
+ namespace rex::xenos {
+ 
++namespace {
++
++/** Returns the physical 4 KB page of a fetch constant page, without the A/C/E range prefix. */
++u32 PhysicalPage(u32 page, bool second_physical_block) {
++  if (second_physical_block) {
++    if (page - 0xC0000u < 0x20000u) {
++      return page - 0xA0000u;
++    }
++    if (page - 0x20000u < 0x20000u) {
++      return page;
++    }
++  }
++  return page & 0x1FFFF;
++}
++
++}  // namespace
++
+ void GetSubresourcesFromFetchConstant(const xenos::TextureFetch& fetch, u32* width_minus_1_out,
+                                       u32* height_minus_1_out, u32* depth_or_array_size_minus_1_out,
+                                       u32* base_page_out, u32* mip_page_out, u32* mip_min_level_out,
+-                                      u32* mip_max_level_out) {
++                                      u32* mip_max_level_out, bool second_physical_block) {
+   u32 width_minus_1 = 0;
+   u32 height_minus_1 = 0;
+   u32 depth_or_array_size_minus_1 = 0;
+@@ -68,8 +85,8 @@ void GetSubresourcesFromFetchConstant(const xenos::TextureFetch& fetch, u32* wid
+   }
+   u32 size_mip_max_level = rex::log2_floor(longest_axis_minus_1 + static_cast<u32>(1));
+ 
+-  u32 base_page = fetch.base_address & 0x1FFFF;
+-  u32 mip_page = fetch.mip_address & 0x1FFFF;
++  u32 base_page = PhysicalPage(fetch.base_address, second_physical_block);
++  u32 mip_page = PhysicalPage(fetch.mip_address, second_physical_block);
+ 
+   u32 mip_min_level, mip_max_level;
+   // Shader fetches may override mip_filter, so kBaseMap does not limit mip_max_level.
+diff --git a/tests/unit/CMakeLists.txt b/tests/unit/CMakeLists.txt
+index 391f02b2..2913101c 100644
+--- a/tests/unit/CMakeLists.txt
++++ b/tests/unit/CMakeLists.txt
+@@ -20,6 +20,7 @@ add_executable(
+   kernel/heap_allocation_test.cpp
+   kernel/access_violation_test.cpp
+   kernel/memory_budget_test.cpp
++  kernel/physical_ext_test.cpp
+   kernel/kernel_pool_test.cpp
+   base/byte_swap_test.cpp
+   base/mapped_memory_test.cpp
+diff --git a/tests/unit/gpu/graphics_system_test.cpp b/tests/unit/gpu/graphics_system_test.cpp
+index 20d70d23..5bbe2622 100644
+--- a/tests/unit/gpu/graphics_system_test.cpp
++++ b/tests/unit/gpu/graphics_system_test.cpp
+@@ -36,6 +36,7 @@
+ #include <rex/driver_registration.h>
+ #include <rex/driver_module.h>
+ #include <rex/app_info.h>
++#include <rex/kernel/runtime_settings.h>
+ #include <rex/kernel/title_runtime.h>
+ #include <rex/setting.h>
+ #include <rex/title.h>
+@@ -370,6 +371,23 @@ REX_TEST_CASE("vd calls with no driver at all do not warn", "[gpu]") {
+   sink_guard.Reset();
+ }
+ 
++REX_TEST_CASE("with no driver the graphics system turns the second physical block off",
++              "[gpu][physical_ext]") {
++  GraphicsApp app("none", false, {}, rex::GraphicsFamily::kNone);
++  REQUIRE(app.Start());
++  rex::kernel::RuntimeSettings& settings = rex::kernel::GetRuntimeSettings();
++  REQUIRE(settings.physical_ext.Set(3));
++  const rex::ScopeGuard reset([&settings] { CHECK(settings.physical_ext.Reset()); });
++  auto tool = app.OpenTitle();
++  REQUIRE(tool);
++  auto& state = StateOf(tool->GetRuntime());
++  REQUIRE(state.GetAddressSpace()->GetExtendedPhysicalHeap() != nullptr);
++  CHECK(state.GetAddressSpace()->GetPhysicalSizeToCover() == 0x40000000);
++  REQUIRE(state.AttachSystems(app.GetGraphicsControl(), nullptr, nullptr, nullptr, nullptr,
++                              rex::VideoMode{}));
++  CHECK(state.GetAddressSpace()->GetPhysicalSizeToCover() == 0x20000000);
++}
++
+ REX_TEST_CASE("vd calls and registers reach a xenos driver", "[gpu]") {
+   GraphicsApp app("fake");
+   auto tool = app.OpenTitle();
+diff --git a/tests/unit/kernel/physical_ext_test.cpp b/tests/unit/kernel/physical_ext_test.cpp
+new file mode 100644
+index 00000000..ca2edbaa
+--- /dev/null
++++ b/tests/unit/kernel/physical_ext_test.cpp
+@@ -0,0 +1,95 @@
++/**
++ * @file        tests/unit/kernel/physical_ext_test.cpp
++ * @brief       The second physical block of runtime.physical_ext
++ *
++ * @copyright   Copyright (c) 2026 Saints Reborn contributors
++ *              All rights reserved.
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++
++#include "rex_test.h"
++
++#include <chrono>
++
++#include <rex/kernel/heap.h>
++#include <rex/kernel/runtime_settings.h>
++#include <rex/kernel/title_runtime.h>
++#include <rex/title.h>
++
++#include "kernel/title_fixture.h"
++#include "kernel/title_state.h"
++#include "test_memory.h"
++
++using rex::u32;
++using rex::kernel::GuestAddressSpace;
++using rex::kernel::HeapAllocation;
++using rex::kernel::kPageSize16MiB;
++using rex::kernel::kPageSize4KiB;
++using rex::kernel::kPageSize64KiB;
++
++namespace {
++
++constexpr u32 kRW = rex::kernel::kMemoryProtectRead | rex::kernel::kMemoryProtectWrite;
++
++HeapAllocation RegionAt(GuestAddressSpace& memory, u32 address) {
++  HeapAllocation info{};
++  CHECKED_ELSE(memory.LookupHeap(address)->QueryRegionInfo(address, &info)) {
++    FAIL_CHECK("the check above failed");
++  }
++  return info;
++}
++
++}  // namespace
++
++REX_TEST_CASE("The second physical block keeps an allocation in its physical range",
++              "[kernel][physical_ext]") {
++  rex::test::TitleBoot boot;
++  REQUIRE(rex::kernel::GetRuntimeSettings().physical_ext.Set(1));
++  GuestAddressSpace& memory = rex::test::GetTestMemory();
++  REQUIRE(memory.GetExtendedPhysicalHeap() != nullptr);
++  CHECK(memory.GetCoveredPhysicalSize() == 0);
++  memory.SetCoveredPhysicalSize(0x40000000, "test");
++  REQUIRE(memory.GetPhysicalExtMode() == 1);
++  CHECK(memory.GetCoveredPhysicalSize() == 0x40000000);
++
++  // The XDK's Direct3D ends a list at a link of 0xC0000000.
++  CHECK(RegionAt(memory, 0xC0000000).state == rex::kernel::kMemoryAllocationReserve);
++
++  const u32 low = memory.AllocPhysical(0x10000, kPageSize64KiB, kRW, 0x20000000, 0x2FFFFFFF, 0);
++  CHECK(low >= 0xC0010000);
++  CHECK(low <= 0xCFFF0000);
++  const u32 high = memory.AllocPhysical(0x10000, kPageSize64KiB, kRW, 0x30000000, 0xFFFFFFFF, 0);
++  CHECK(high >= 0xD0000000);
++  CHECK(high <= 0xDFFF0000);
++
++  const u32 large = memory.AllocPhysical(0x1000, kPageSize16MiB, kRW, 0x20000000, 0xFFFFFFFF, 0);
++  REQUIRE(large != 0);
++  CHECK(large % kPageSize16MiB == 0);
++  CHECK(RegionAt(memory, large).allocation_size == kPageSize16MiB);
++
++  // No view shows the block in 4 KiB pages.
++  CHECK(memory.AllocPhysical(0x1000, kPageSize4KiB, kRW, 0x20000000, 0xFFFFFFFF, 0) == 0);
++}
++
++REX_TEST_CASE("Without a graphics system the second physical block turns off at attach",
++              "[kernel][physical_ext]") {
++  rex::test::TitleBoot boot;
++  REQUIRE(rex::kernel::GetRuntimeSettings().physical_ext.Set(3));
++  rex::kernel::TitleRuntime runtime;
++  REQUIRE(runtime.Load());
++  GuestAddressSpace& memory = *StateOf(runtime).GetAddressSpace();
++  CHECK(memory.GetExtendedPhysicalHeap() != nullptr);
++  REQUIRE(StateOf(runtime).AttachSystems(nullptr, nullptr, nullptr, nullptr, nullptr,
++                                         rex::VideoMode{}));
++  CHECK(memory.GetPhysicalSizeToCover() == 0x20000000);
++  CHECK(memory.GetCoveredPhysicalSize() == 0x20000000);
++  CHECK(memory.GetPhysicalExtMode() == 0);
++
++  // Refused at once, not after the wait for a driver's report.
++  const auto start = std::chrono::steady_clock::now();
++  CHECK(memory.AllocPhysical(0x10000, kPageSize64KiB, kRW, 0x20000000, 0xFFFFFFFF, 0) == 0);
++  CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(1));
++  runtime.Unload(rex::kernel::TitleUnloadReason::kTitleExit);
++}
+-- 
+2.55.0.windows.5
+

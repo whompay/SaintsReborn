@@ -12,8 +12,13 @@ struct OptionsHost {
   std::function<void(bool)> set_fullscreen;
   std::function<bool()> fps_counter_shown;
   std::function<void(bool)> set_fps_counter;
+  std::function<void()> close_window;  // as the window's X button does
 };
 void SetOptionsHost(OptionsHost host);
+
+// Quits the game the way closing the window does (main.cpp OnStop, with its
+// shutdown watchdog): the main menu's QUIT GAME (coop_menu.cpp). Any thread.
+void RequestQuit();
 
 // Resolution scale in use when res_scale.txt doesn't exist (main.cpp picks it
 // from the hardware); the menu shows it.

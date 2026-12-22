@@ -413,6 +413,34 @@ int main(int argc, char** argv) {
   auto stop_group = [&](const std::vector<Endpoint*>& g) { for (auto* e : g) e->s->Stop(net.now); step(500); };
   auto print_log = [](Endpoint* e, size_t n) { for (size_t k = e->log.size() > n ? e->log.size() - n : 0; k < e->log.size(); ++k) std::printf("      slot %d log: %s\n", e->s->MySlot(), e->log[k].c_str()); };
 
+  // 9b. Two players, the host vanishes. The one left becomes the session host; with nobody to link to it
+  // again it gives the session up after kRejoinWaitMs (its own link may be the one that failed), unless it is
+  // told the old host is gone for good (online: Epic made it the lobby's owner): then it stays the host and a
+  // new player can join it.
+  {
+    std::vector<Endpoint*> g = migration_group({192 + 21, 192 + 22}, "two", false)   /* (low 6 bits 21, 22: no other test's switches) */;
+    Check(group_ok(g), "two players: a host and a client joined");
+    net.cut[21] = true;
+    step(10000);
+    Check(g[1]->s->IsHost() && g[1]->s->AwaitingRelink(), "two players: the host vanishes; the client is the session host and waits for a link");
+    step(25000);
+    Check(!g[1]->s->IsHost(), "two players: nobody linked in 20 s and nothing says the host is gone: the session is given up (as before)");
+    stop_group(g); net.cut[21] = false;
+    g = migration_group({256 + 21, 256 + 22}, "twob", false);
+    net.cut[21] = true;
+    step(10000);
+    g[1]->s->HostGoneForGood();
+    step(30000);
+    Check(g[1]->s->IsHost() && g[1]->s->Joined() && !g[1]->s->AwaitingRelink() && g[1]->s->PlayerCount() == 1, "two players: told the host is gone for good, the last player stays the session host");
+    Endpoint* late = make(320);
+    late->s->EnableMigration(true);
+    late->s->StartClient(g[1]->addr, "late");
+    for (int t = 0; t < 5000 && !late->s->Joined(); t += 100) step(100);
+    step(1000);
+    Check(late->s->Joined() && g[1]->s->PlayerCount() == 2, "two players: a new player joins the last player's session");
+    late->s->Stop(net.now); stop_group(g); net.cut[21] = false;
+  }
+
   // 10. Host migration (co-op 3 phase 4): a session host and 4 clients with
   // migration on. The host vanishes: everyone picks slot 1 (the most
   // senior), which becomes the host and the relay; the slots stay; what was
@@ -933,6 +961,143 @@ int main(int argc, char** argv) {
     Check(order_c && voice_h, "protocol 13 events through the session: the set before its action (everyone), the line to its target only, decoded the same");
     for (auto* e : {h, in[0], in[1]}) e->s->Stop(net.now);
     step(500);
+  }
+
+  // 21. The session host's admin calls (the dedicated server): the dedicated
+  // flag and the password flag in kJoinOk, a password (kJoinPass), the ban
+  // list, Kick (a client that knows kKick, and one that never gets it: an
+  // older build), and the relay's tap. No loss: each step is checked by
+  // itself.
+  {
+    const double loss = net.loss, dup = net.dup;
+    net.loss = 0; net.dup = 0;
+    for (int i = 32; i < 46; ++i) net.cut[i] = false;
+    const uint8_t abc[3] = {'a', 'b', 'c'};
+    Check(coopnet::HashBlock(abc, 3) == 0xba7816bf8f01cfeaull, "HashBlock is SHA-256's first 8 bytes (\"abc\")");
+    Check(coopnet::PasswordHash("sesame", 1) != coopnet::PasswordHash("sesame", 2) && coopnet::PasswordHash("sesame", 1) != coopnet::PasswordHash("sesamf", 1) &&
+          coopnet::PasswordHash("sesame", 7) == coopnet::PasswordHash("sesame", 7), "PasswordHash depends on the password and on the join's token");
+
+    Endpoint* plain = make(128 + 32);
+    plain->s->StartHost("plain");
+    Endpoint* pc = make(128 + 33);
+    pc->s->StartClient(plain->addr, "guest");
+    Check(!pc->s->HostDedicated(), "dedicated flag: false before the join is answered");
+    step(1500);
+    Check(pc->s->Joined() && !pc->s->HostDedicated() && !pc->s->HostPassword() && pc->s->SessionMax() == coopnet::kMaxSlots, "a player's host: not dedicated, no password, the cap still read");
+    plain->s->Stop(net.now); pc->s->Stop(net.now);
+
+    Endpoint* h = make(128 + 34);
+    h->s->SetDedicated(true);
+    h->s->SetPassword("sesame");
+    h->s->MaxPlayers(8);
+    h->s->StartHost("server");
+    struct Tap { uint8_t type, origin, target; uint16_t len; bool reliable; };
+    std::vector<Tap> taps;
+    h->s->RelayTap([&taps](uint8_t type, uint8_t origin, uint8_t target, const uint8_t*, uint16_t len, bool reliable) { taps.push_back({type, origin, target, len, reliable}); });
+    Endpoint* none = make(128 + 35); Endpoint* wrong = make(128 + 36); Endpoint* a = make(128 + 37); Endpoint* b = make(128 + 38);
+    none->s->StartClient(h->addr, "nopass");
+    wrong->s->SetPassword("Sesame"); wrong->s->StartClient(h->addr, "wrongpass");
+    a->s->SetPassword("sesame"); a->s->StartClient(h->addr, "Alice");
+    b->s->SetPassword("sesame"); b->s->StartClient(h->addr, "Bob");
+    step(1500);
+    Check(!none->s->Joined() && none->s->DenyReason().find("needs a password") != std::string::npos, "password: a join without one is refused: " + none->s->DenyReason());
+    Check(!wrong->s->Joined() && wrong->s->DenyReason().find("wrong") != std::string::npos, "password: a wrong one is refused: " + wrong->s->DenyReason());
+    Check(a->s->Joined() && b->s->Joined() && h->s->PlayerCount() == 3, "password: the right one joins");
+    Check(a->s->HostDedicated() && a->s->HostPassword() && h->s->HostDedicated() && a->s->SessionMax() == 8, "the dedicated and password flags reach the client, after the cap");
+    h->s->SetPassword("");
+    none->s->StartClient(h->addr, "nopass");
+    step(1500);
+    Check(none->s->Joined() && !none->s->HostPassword(), "password: cleared at run time, a client without one joins");
+
+    // The tap: every game message of a client, once, whoever it is for.
+    const uint8_t sa = a->s->MySlot(), sb = b->s->MySlot();
+    taps.clear(); h->got.clear(); b->got.clear();
+    const uint8_t body[5] = {1, 2, 3, 4, 5};
+    a->s->Send(sb, 40, body, 5, true);
+    a->s->Send(coopnet::kEveryone, 41, body, 3, false);
+    a->s->Send(h->s->MySlot(), 42, body, 1, true);
+    step(500);
+    bool tap_ok = taps.size() == 3;
+    for (const Tap& t : taps) tap_ok &= t.origin == sa && ((t.type == 40 && t.target == sb && t.len == 5 && t.reliable) || (t.type == 41 && t.target == coopnet::kEveryone && t.len == 3 && !t.reliable) || (t.type == 42 && t.target == h->s->MySlot() && t.len == 1 && t.reliable));
+    size_t h40 = 0, b40 = 0;
+    for (auto& r : h->got) h40 += r.type == 40;
+    for (auto& r : b->got) b40 += r.type == 40;
+    Check(tap_ok && h40 == 0 && b40 == 1, "relay tap: the host sees a client's three messages once each (one only for another client, not in the host's inbox)");
+
+    // Bans: by name (case ignored) and by address; lifted at run time.
+    Endpoint* g = make(128 + 39); Endpoint* away = make(128 + 40);
+    away->addr.sin_addr.s_addr = htonl(0x0A000002);
+    h->s->SetBans({{0, "GRIEFER", "spam"}, {away->addr.sin_addr.s_addr, "", ""}});
+    g->s->StartClient(h->addr, "Griefer");
+    away->s->StartClient(h->addr, "Faraway");
+    step(1500);
+    Check(!g->s->Joined() && g->s->DenyReason() == "banned from this server: spam", "ban by name: refused with the reason: " + g->s->DenyReason());
+    Check(!away->s->Joined() && away->s->DenyReason() == "banned from this server", "ban by address: refused: " + away->s->DenyReason());
+    Check(a->s->Joined() && b->s->Joined(), "bans: the players in stay");
+    h->s->SetBans({});
+    away->s->StartClient(h->addr, "Faraway");
+    step(1500);
+    Check(away->s->Joined(), "ban lifted: the address joins");
+
+    // Kick: Bob knows kKick.
+    a->got.clear(); b->got.clear(); h->got.clear();
+    Check(!h->s->Kick(0, "x") && !h->s->Kick(11, "x") && !a->s->Kick(sb, "x"), "kick: not the host's own slot, not an empty one, not by a client");
+    Check(h->s->Kick(sb, "afk"), "kick: a player");
+    step(300);
+    bool left_a = false, left_b = false, deny_b = false, left_h = false;
+    for (auto& r : a->got) left_a |= r.type == coopnet::kPeerLeft && r.origin == sb && !r.data.empty() && r.data[0] == coopnet::kLeftLeave;
+    for (auto& r : h->got) left_h |= r.type == coopnet::kPeerLeft && r.origin == sb;
+    for (auto& r : b->got) { if (r.type == coopnet::kPeerLeft && r.origin == h->s->MySlot() && !deny_b) left_b = true; deny_b |= left_b && r.type == coopnet::kJoinDeny; }
+    Check(!b->s->Joined() && b->s->DenyReason() == "removed from the server: afk" && left_b && deny_b, "kick: the player is out at once and told why (its host's kPeerLeft, then kJoinDeny): " + b->s->DenyReason());
+    Check(left_a && left_h && !a->s->Present(sb) && !h->s->Present(sb), "kick: the others and the host's own inbox get its kPeerLeft (left, not timed out)");
+    // (Server test 1: the game's log had "join refused" 2 ms after the kick.
+    // That is the kick's own reason, the inbox's kJoinDeny above: no join is
+    // sent. Nothing at all leaves the kicked game, and the host refuses none.)
+    b->s->TakeStats();
+    const size_t host_log = h->log.size();
+    b->got.clear();
+    step(8000);
+    bool refused = false, more = false;
+    for (size_t i = host_log; i < h->log.size(); ++i) refused |= h->log[i].find("refused a join") != std::string::npos;
+    for (auto& r : b->got) more |= r.type == coopnet::kJoinDeny || r.type == coopnet::kPeerLeft;
+    const uint32_t sent = b->s->TakeStats().packets_out;
+    Check(!b->s->Joined() && !h->s->Present(sb), "kick: it doesn't join again by itself");
+    Check(sent == 0 && !refused && !more && b->s->DenyReason() == "removed from the server: afk",
+          "kick: the kicked game sends nothing in the next 8 s (" + std::to_string(sent) + " packets), the host refuses no join, the reason is told once and kept");
+    b->s->StartClient(h->addr, "Bob");
+    step(1500);
+    Check(!b->s->Joined() && b->s->DenyReason() == "removed from the server: afk", "kick: joining again at once is refused with the reason");
+    step(coopnet::kKickHoldMs);
+    b->s->StartClient(h->addr, "Bob");
+    step(1500);
+    Check(b->s->Joined(), "kick: after the hold it may join again (a ban keeps it out)");
+
+    // Kick: Alice never gets the kKick (an older client ignores the type):
+    // it times out, joins again by itself and is refused with the reason.
+    net.drop_next[{h->index & 63, a->index & 63}] = 3;
+    Check(h->s->Kick(sa, "cheating"), "kick: a player whose kKick is lost");
+    step(1000);
+    Check(a->s->Joined(), "kick (older client): it still believes it is in");
+    step(9000);
+    Check(!a->s->Joined() && a->s->DenyReason() == "removed from the server: cheating" && !h->s->Present(sa), "kick (older client): timed out, joined again, refused with the reason: " + a->s->DenyReason());
+    for (auto* e : {h, none, wrong, a, b, g, away}) e->s->Stop(net.now);
+    step(500);
+    net.loss = loss; net.dup = dup;
+  }
+
+  // LAN sessions: this network's (and the virtual LAN apps') addresses, not the internet's.
+  {
+    auto ip = [](const char* t) {   // dotted text -> s_addr
+      unsigned b[4] = {};
+      std::sscanf(t, "%u.%u.%u.%u", &b[0], &b[1], &b[2], &b[3]);
+      return uint32_t(htonl(b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3]));
+    };
+    bool lan = true, outside = false;
+    for (const char* t : {"192.168.1.20", "10.0.0.5", "172.16.0.1", "172.31.255.1", "127.0.0.1", "169.254.3.4", "100.100.3.4", "26.12.0.7", "25.1.2.3"})
+      lan &= coopnet::LanAddress(ip(t));
+    for (const char* t : {"172.32.0.1", "172.15.255.255", "8.8.8.8", "100.128.0.1", "192.169.0.1", "11.0.0.1", "24.255.0.1", "27.0.0.1"})
+      outside |= coopnet::LanAddress(ip(t));
+    Check(lan && !outside, "LanAddress tells this network's addresses from the internet's");
   }
 
   const coopnet::Stats hs = host->s->TakeStats();

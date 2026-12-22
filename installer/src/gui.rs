@@ -39,10 +39,12 @@ pub struct SetupApp {
     result: Option<Result<String, String>>,
     show_log: bool,
     error: Option<String>,
+    /// --branch from the command line (a test version), for this run.
+    branch: Option<String>,
 }
 
 impl SetupApp {
-    pub fn new(update: bool, dir: Option<PathBuf>) -> Self {
+    pub fn new(update: bool, dir: Option<PathBuf>, branch: Option<String>) -> Self {
         let dir = dir
             .or_else(here_install_dir)
             .unwrap_or_else(platform::default_install_dir);
@@ -71,6 +73,7 @@ impl SetupApp {
             result: None,
             show_log: false,
             error: None,
+            branch,
         }
     }
 
@@ -93,6 +96,8 @@ impl SetupApp {
             accept_license: self.accept,
             force: false,
             eos: std::env::var_os("SR_EOS").map(PathBuf::from),
+            branch: self.branch.clone(),
+            cli: false,
         }
     }
 

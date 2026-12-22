@@ -26,13 +26,19 @@
 //    Street-level rendering is unchanged. File "pvs_original" = original behaviour.
 
 #include "saintsrow_config.h"
+#include "sr_runtime.h"
 #include "saintsrow_init.h"
 #include "options_menu.h"
 #include "native_renderer_bridge.h"
+#include "physical_ext.h"
 #include "wml/mod_loader.h"
 
-#include <rex/logging.h>
-#include <rex/ppc/function.h>
+#include <rex/kernel/heap.h>
+#include <rex/kernel/object/kernel_thread.h>
+#include <rex/kernel/thread_state.h>
+#include <rex/logging/log_category.h>
+
+#include <format>
 
 #include <cstdint>
 #include <intrin.h>
@@ -45,8 +51,6 @@
 #include <atomic>
 #include <chrono>
 #include <map>
-#include <rex/system/kernel_state.h>
-#include <rex/system/xthread.h>
 extern "C" __declspec(dllimport) unsigned long long __stdcall GetTickCount64(void);
 #include <unordered_map>
 #include <vector>
@@ -252,7 +256,7 @@ std::string RecentEvents(int ms) {
     std::string out;
     for (const auto& e : g_events) {
         const auto age = std::chrono::duration_cast<std::chrono::milliseconds>(now - e.t).count();
-        if (age <= ms) out += fmt::format(" [-{} ms {}]", age, e.text);
+        if (age <= ms) out += std::format(" [-{} ms {}]", age, e.text);
     }
     return out;
 }
@@ -261,8 +265,28 @@ constexpr uint32_t kRenderConfigCount = 9;
 
 }  // namespace
 
+// At its end 82183008 picks the config table the renderer uses (pointer
+// 0x8370D674, read by ~25 functions) from the frame size: up to 640 x 480 the
+// SD table (0x827D72B8), up to 1280 x 720 the HD table (kRenderConfigs), and
+// for a wider frame (21:9 = 1680) none: the pointer stays 0, every pass reads
+// its config from address 0 and its resolves come out empty ("Resolve region
+// 0 <= x < 1680 is outside the surface pitch 0"): black 3D world, issues #24,
+// #44. The HD table is set before the call; the game still overwrites it for
+// the frames it knows.
+constexpr uint32_t kRenderConfigTable = 0x8370D674;
 extern "C" void __imp__sub_82183008(PPCContext& ctx, uint8_t* base);
 PPC_FUNC(sub_82183008) {
+    const uint32_t table_before = Rd32(base, kRenderConfigTable);
+    Wr32(base, kRenderConfigTable, kRenderConfigs);
+    struct TableLog {
+        uint8_t* base;
+        uint32_t before;
+        ~TableLog() {
+            REXLOG_INFO("Render configs: table {:08X} (was {:08X}, HD {:08X}) for the {}x{} frame",
+                        Rd32(base, kRenderConfigTable), before, kRenderConfigs,
+                        sr::AspectFrameWidth() > 0 ? sr::AspectFrameWidth() : 1280, sr::FrameHeight());
+        }
+    } table_log{base, table_before};
     static const bool keep_tiling = FileExists("msaa_tiling");
     if (!keep_tiling) {
         // Config 0 is the normal 1x single-tile one; copy its full-screen rect.
@@ -499,7 +523,7 @@ uint32_t Build(uint8_t* base, uint32_t grid, int32_t ix, int32_t iy, int32_t iz,
     built_grid = grid; built_x = ix; built_y = iy; built_z = iz; built_radius = radius;
     built_ok = false;
     if (!mem) {
-        mem = REX_KERNEL_STATE()->memory()->SystemHeapAlloc(kMemSize);
+        mem = sr::SystemHeapAlloc(kMemSize);
         if (!mem) return 0;
     }
     const uint32_t cells = Rd32(base, grid + 4);
@@ -620,7 +644,7 @@ uint32_t TwoCells(uint8_t* base, uint32_t grid, int32_t a, int32_t b) {
     built = want;
     built_ok = false;
     if (!two_mem) {
-        two_mem = REX_KERNEL_STATE()->memory()->SystemHeapAlloc(kMemSize);
+        two_mem = sr::SystemHeapAlloc(kMemSize);
         if (!two_mem) return 0;
     }
     const uint32_t cells = Rd32(base, grid + 4);
@@ -643,7 +667,7 @@ uint32_t TwoCells(uint8_t* base, uint32_t grid, int32_t a, int32_t b) {
     Wr32(base, two_mem + 40, uint32_t(sb.size()));
     Wr32(base, two_mem + 44, stream_b);
     built_ok = true;
-    AddEvent(fmt::format("PVS street set: {} cells", want.size()));
+    AddEvent(std::format("PVS street set: {} cells", want.size()));
     return two_mem;
 }
 }  // namespace pvs_union
@@ -958,10 +982,10 @@ void CensusLog() {  // once per frame (82194BD8)
         std::string t;
         uint64_t ti = 0, td = 0;
         for (int g = 0; g < 4; ++g) {
-            t += fmt::format(" | {}", kGrp[g]);
+            t += std::format(" | {}", kGrp[g]);
             for (int b = 0; b < 6; ++b) {
                 const int c = g * 6 + b;
-                t += fmt::format(" {:.0f}/{:.0f}", v[0][p][c] / f, v[1][p][c] / f);
+                t += std::format(" {:.0f}/{:.0f}", v[0][p][c] / f, v[1][p][c] / f);
                 ti += v[0][p][c]; td += v[1][p][c];
             }
         }
@@ -1770,22 +1794,39 @@ PPC_FUNC(sub_82128848) {
         if (mem_lines < 40 && tnow >= next_mem) {
             next_mem = tnow + std::chrono::seconds(10);
             ++mem_lines;
-            auto* memory = REX_KERNEL_STATE()->memory();
-            const rex::memory::BaseHeap* heaps[3] = {memory->LookupHeapByType(true, 0x1000),
-                                                     memory->LookupHeapByType(true, 0x10000),
-                                                     memory->LookupHeapByType(true, 0x1000000)};
+            auto* state = rex::kernel::ThreadState::Get();
+            auto* memory = state ? state->GetAddressSpace() : nullptr;
             uint32_t unreserved = 0, reserved = 0, used = 0, reserved_bytes = 0;
-            memory->GetHeapsPageStatsSummary(heaps, 3, unreserved, reserved, used, reserved_bytes);
+            std::string second_block;
+            if (memory) {
+                // With the second physical block (runtime.physical_ext) the 16 MB page heap is the
+                // 64 KB one: count the console's 512 MB once and the block apart.
+                const rex::kernel::BaseHeap* heaps[3] = {memory->LookupHeapByType(true, 0x1000),
+                                                         memory->LookupHeapByType(true, 0x10000),
+                                                         memory->LookupHeapByType(true, 0x1000000)};
+                rex::kernel::PhysicalHeap* block = memory->GetExtendedPhysicalHeap();
+                memory->GetHeapsPageStats(heaps, block ? 2 : 3, unreserved, reserved, used, reserved_bytes);
+                if (block) {
+                    const rex::kernel::BaseHeap* block_heap[1] = {block};
+                    uint32_t block_unreserved = 0, block_reserved = 0, block_used = 0, block_bytes = 0;
+                    memory->GetHeapsPageStats(block_heap, 1, block_unreserved, block_reserved, block_used,
+                                              block_bytes);
+                    second_block = std::format(" (+{} MB in the second block)", uint64_t(block_used) * 4096 >> 20);
+                }
+            }
             std::string pool;
-            for (uint32_t off = 0; off < 0x40; off += 4) pool += fmt::format(" {:08X}", Rd32(base, 0x838B4D90 + off));
-            REXLOG_INFO("MEMORY guest physical: used {} MB of 512, reserved {} MB | city page pool:{}",
-                        uint64_t(used) * 4096 >> 20, uint64_t(reserved_bytes) >> 20, pool);
+            for (uint32_t off = 0; off < 0x40; off += 4) pool += std::format(" {:08X}", Rd32(base, 0x838B4D90 + off));
+            // direct3d pool (section 8b): +40 used, +56 size (full = frame textures at address 0).
+            REXLOG_INFO("MEMORY guest physical: used {} MB of 512{}, reserved {} MB | city page pool:{} | direct3d pool "
+                        "used {} of {} KB",
+                        uint64_t(used) * 4096 >> 20, second_block, uint64_t(reserved_bytes) >> 20, pool,
+                        Rd32(base, 0x827DD558 + 40) >> 10, Rd32(base, 0x827DD558 + 56) >> 10);
             // The detailed-chunk mempools picked by 8211D940 (max 2 detailed
             // chunks): 0x827DD37C, 0x827DD3C0, 0x827DD438, and 0x827DD48C.
             if (mem_lines <= 3) {
                 for (uint32_t obj : {0x827DD37Cu, 0x827DD3C0u, 0x827DD438u, 0x827DD48Cu}) {
                     std::string d;
-                    for (uint32_t off = 0; off < 0x44; off += 4) d += fmt::format(" {:08X}", Rd32(base, obj + off));
+                    for (uint32_t off = 0; off < 0x44; off += 4) d += std::format(" {:08X}", Rd32(base, obj + off));
                     REXLOG_INFO("MEMPOOL {:08X}:{}", obj, d);
                 }
             }
@@ -1807,7 +1848,7 @@ PPC_FUNC(sub_82128848) {
                 const uint32_t c = Rd32(base, 0x829A97E8 + 16 + i * 4);
                 if (!c) continue;
                 const uint32_t id = base[c + 8], al = base[c + 9];
-                line += fmt::format(" [{} fl {:02X} vis {} own_draw {} al_draw {}]", ChunkName(base, c), base[c + 20],
+                line += std::format(" [{} fl {:02X} vis {} own_draw {} al_draw {}]", ChunkName(base, c), base[c + 20],
                                     base[c + 228], int(base[0x829ABE10 + id * 8]),
                                     al < 255 ? int(base[0x829ABE10 + al * 8]) : -1);
             }
@@ -1877,7 +1918,7 @@ PPC_FUNC(sub_82128848) {
             auto desc = [&](uint32_t c) {
                 if (!c) return std::string("-");
                 const uint8_t id = base[c + 8], al = base[c + 9];
-                return fmt::format("{} fl {:02X} vis {} own {} al {}", ChunkName(base, c), base[c + 20],
+                return std::format("{} fl {:02X} vis {} own {} al {}", ChunkName(base, c), base[c + 20],
                                    base[c + 228], int(base[0x829ABE10 + id * 8]),
                                    al < 255 ? int(base[0x829ABE10 + al * 8]) : -1);
             };
@@ -1949,7 +1990,7 @@ PPC_FUNC(sub_82128848) {
             for (uint32_t j = 0; j < prev_count; ++j) {
                 bool found = false;
                 for (uint32_t i = 0; i < count && !found; ++i) found = prev_list[j] == list[i];
-                if (!found && removed.size() < 300) removed += fmt::format(" {:08X}", prev_list[j]);
+                if (!found && removed.size() < 300) removed += std::format(" {:08X}", prev_list[j]);
             }
         }
         std::memcpy(prev_list, list, count * 4);
@@ -1965,11 +2006,11 @@ PPC_FUNC(sub_82128848) {
             if (cs->have) {
                 if (cs->own[id] != own) {
                     ++own_flips[id];
-                    AddEvent(fmt::format("{} detailed {}", ChunkName(base, c), own ? "shown" : "hidden"));
+                    AddEvent(std::format("{} detailed {}", ChunkName(base, c), own ? "shown" : "hidden"));
                 }
                 if (al < 255 && cs->al[al] != ald) {
                     ++al_flips[id];
-                    AddEvent(fmt::format("{} low-detail {}", ChunkName(base, c), ald ? "shown" : "hidden"));
+                    AddEvent(std::format("{} low-detail {}", ChunkName(base, c), ald ? "shown" : "hidden"));
                 }
             }
             cs->own[id] = own;
@@ -2010,7 +2051,7 @@ PPC_FUNC(sub_82128848) {
         if (!c) continue;
         const uint8_t id = base[c + 8];
         if (own_flips[id] || al_flips[id])
-            flips += fmt::format(" [{} own {} al {}]", ChunkName(base, c), own_flips[id], al_flips[id]);
+            flips += std::format(" [{} own {} al {}]", ChunkName(base, c), own_flips[id], al_flips[id]);
     }
     const uint32_t tests = fade_hysteresis::g_fade_tests.exchange(0);
     const uint32_t fflips = fade_hysteresis::g_fade_flips.exchange(0);
@@ -2018,21 +2059,21 @@ PPC_FUNC(sub_82128848) {
     for (int i = 0; i < 4; ++i) {
         const uint32_t lr_i = fade_hysteresis::g_caller_lr[i].load();
         if (!lr_i) continue;
-        per_caller += fmt::format(" [{:08X} tests {} changes {} rapid {}]", lr_i,
+        per_caller += std::format(" [{:08X} tests {} changes {} rapid {}]", lr_i,
                                   fade_hysteresis::g_c_tests[i].exchange(0), fade_hysteresis::g_c_flips[i].exchange(0),
                                   fade_hysteresis::g_c_rapid[i].exchange(0));
     }
     {
         std::string rj;
-        for (int i = 0; i < 10; ++i) rj += fmt::format(" {}", fade_hysteresis::g_reject[i].exchange(0));
+        for (int i = 0; i < 10; ++i) rj += std::format(" {}", fade_hysteresis::g_reject[i].exchange(0));
         rj += " | flag bits 40000000/200000/100000/80000/8000/20 detailed:";
-        for (int b = 0; b < 6; ++b) rj += fmt::format(" {}", fade_hysteresis::g_flagbit[0][b].exchange(0));
-        rj += fmt::format(" | fade stamps: same frame {}, previous frame {}, GAP {}, restarts prevented {}, counter +{}/s",
+        for (int b = 0; b < 6; ++b) rj += std::format(" {}", fade_hysteresis::g_flagbit[0][b].exchange(0));
+        rj += std::format(" | fade stamps: same frame {}, previous frame {}, GAP {}, restarts prevented {}, counter +{}/s",
                           fade_hysteresis::g_st_same.exchange(0), fade_hysteresis::g_st_next.exchange(0),
                           fade_hysteresis::g_st_gap.exchange(0), fade_hysteresis::g_st_fixed.exchange(0),
                           fade_hysteresis::g_counter_steps.exchange(0));
         rj += " al:";
-        for (int b = 0; b < 6; ++b) rj += fmt::format(" {}", fade_hysteresis::g_flagbit[1][b].exchange(0));
+        for (int b = 0; b < 6; ++b) rj += std::format(" {}", fade_hysteresis::g_flagbit[1][b].exchange(0));
         static int rl = 0;
         if (far_clip::g_air_view && rl++ < 400)
             REXLOG_INFO("AIRFLICKER near (<80 m) objects 1s: {} tests, {} drawn | rejected by reason 0-9:{}",
@@ -2093,7 +2134,7 @@ PPC_FUNC(sub_82121F60) {
                     }
                 }
                 const uint32_t id = base[c + 8], al = base[c + 9];
-                line += fmt::format(" [{} id {} al {} fl {:02X} vis {} al_draw {}]", name, id, al, base[c + 20],
+                line += std::format(" [{} id {} al {} fl {:02X} vis {} al_draw {}]", name, id, al, base[c + 20],
                                     base[c + 228], al < 255 ? int(base[0x829ABE10 + al * 8]) : -1);
             }
             REXLOG_INFO("CHUNKS (camera {:.0f} {:.0f} {:.0f}): {} loaded:{}", RdF(base, pos + 0), RdF(base, pos + 4),
@@ -2218,10 +2259,64 @@ uint32_t extra = 0;  // the third pool object, 0 = none
 constexpr uint32_t kChunk0 = 0x827DD37C, kChunk1 = 0x827DD3C0;
 }  // namespace chunk_pool
 
+// 8b. Room for a wider frame (21:9, section 9). The game's frame-sized
+//     textures (three scene copies and the depth copy that shares its memory
+//     with the 960 x 960 shadow map) come from the fixed "direct3d" pool
+//     (0x827DD558, 82184260 allocates it at 821848F4: 0x1EAD410 = 30.68 MB),
+//     which a 1280 x 720 frame fills to within 46 KB. At 1680 x 720 the last
+//     one no longer fits: the pool hands out address 0, the depth and shadow
+//     resolves go to address 0 ("Resolve region 0 <= x < 1680 is outside the
+//     surface pitch 0") and the 3D world is black (issues #24, #44). A frame
+//     bigger than 1280 x 720 makes the block bigger by four times the growth
+//     of one 32-bit frame texture (rows and lines aligned to 32), plus 512 KB.
+namespace d3d_pool {
+constexpr uint32_t kPool = 0x827DD558;
+constexpr uint32_t kSize = 0x01EAD410;        // the game's literal (lis 490 / ori 54288)
+constexpr uint32_t kCallReturn = 0x821848F8;  // after the bl 82716618 at 821848F4
+uint32_t size = 0;                            // enlarged block size, 0 = the game's
+uint32_t Extra() {
+    const int w = sr::AspectFrameWidth(), h = sr::FrameHeight();
+    if (w <= 0 || h <= 0) return 0;
+    auto bytes = [](uint64_t x, uint64_t y) { return ((x + 31) & ~31ull) * ((y + 31) & ~31ull) * 4; };
+    const uint64_t normal = bytes(1280, 720), want = bytes(uint64_t(w), uint64_t(h));
+    if (want <= normal) return 0;
+    return uint32_t(((want - normal) * 4 + 0x80000 + 0xFFFF) & ~0xFFFFull);
+}
+}  // namespace d3d_pool
+
 extern "C" void __imp__sub_82716618(PPCContext& ctx, uint8_t* base);
+PPC_FUNC(sub_82716618) {
+    const bool d3d_call = uint32_t(ctx.lr) == d3d_pool::kCallReturn;
+    const uint32_t extra = (d3d_call && ctx.r3.u32 == d3d_pool::kSize && !d3d_pool::size) ? d3d_pool::Extra() : 0;
+    if (d3d_call && !extra)
+        REXLOG_INFO("Direct3d pool: {} KB as the game asks (frame {}x{}, size {:08X}, {})", ctx.r3.u32 >> 10,
+                    sr::AspectFrameWidth(), sr::FrameHeight(), ctx.r3.u32,
+                    ctx.r3.u32 != d3d_pool::kSize ? "not the expected size" : "no extra needed");
+    if (extra) {
+        const uint64_t r[3] = {ctx.r4.u64, ctx.r5.u64, ctx.r6.u64};
+        ctx.r3.u64 = uint64_t(d3d_pool::kSize) + extra;
+        __imp__sub_82716618(ctx, base);
+        REXLOG_INFO("Direct3d pool: {} KB for the {}x{} frame ({} KB more) {}", (d3d_pool::kSize + extra) >> 10,
+                    sr::AspectFrameWidth(), sr::FrameHeight(), extra >> 10,
+                    ctx.r3.u32 ? std::format("at {:08X}", ctx.r3.u32) : std::string("NOT available, the game's size"));
+        if (ctx.r3.u32) {
+            d3d_pool::size = d3d_pool::kSize + extra;
+            return;
+        }
+        ctx.r3.u64 = d3d_pool::kSize;
+        ctx.r4.u64 = r[0]; ctx.r5.u64 = r[1]; ctx.r6.u64 = r[2];
+    }
+    __imp__sub_82716618(ctx, base);
+}
+
 extern "C" void __imp__sub_82184260(PPCContext& ctx, uint8_t* base);
 PPC_FUNC(sub_82184260) {
     __imp__sub_82184260(ctx, base);
+    // 8b: the pool object got the game's size; it owns the bigger block.
+    if (d3d_pool::size && Rd32(base, d3d_pool::kPool + 56) == d3d_pool::kSize) {
+        Wr32(base, d3d_pool::kPool + 56, d3d_pool::size);
+        if (Rd32(base, d3d_pool::kPool + 64) == d3d_pool::kSize) Wr32(base, d3d_pool::kPool + 64, d3d_pool::size);
+    }
     if (FileExists("chunk_pool_off") || chunk_pool::extra) return;
     const uint64_t saved[7] = {ctx.r3.u64, ctx.r4.u64, ctx.r5.u64, ctx.r6.u64, ctx.r7.u64, ctx.r8.u64, ctx.r9.u64};
     const uint32_t size = Rd32(base, chunk_pool::kChunk1 + 56);
@@ -2234,7 +2329,7 @@ PPC_FUNC(sub_82184260) {
         __imp__sub_82716618(ctx, base);
         mem = ctx.r3.u32;
     }
-    uint32_t obj = mem ? REX_KERNEL_STATE()->memory()->SystemHeapAlloc(0x80) : 0;
+    uint32_t obj = mem ? sr::SystemHeapAlloc(0x80) : 0;
     if (mem && obj) {
         std::memcpy(base + obj, base + chunk_pool::kChunk1, 0x44);  // fresh pool: vtable, alignment, sizes
         Wr32(base, obj + 4, mem);
@@ -2323,6 +2418,15 @@ PPC_FUNC(sub_8211D940) {
 //    becomes an ordinary one. A stale extra chunk (far behind) is unloaded
 //    for the next. Air view only, not in multiplayer, one request at a time.
 //    File "chunk_prefetch_off" = off.
+//    Interiors (#21, falling into limbo entering the Fox Drive steel mill):
+//    an interior chunk (flag 0x40, e.g. sr_chunk18_steelmill) streams by its
+//    trigger box or a script's load_chunks into its own pool, and our 56 MB
+//    request queued in front of it or an unload of ours can make it late, so
+//    its floor is not there when the player walks in. So the prefetch stands
+//    down (no request, no adoption, no unload of ours; a hidden extra chunk
+//    stays hidden) while an interior is loading or loaded, for 10 s after the
+//    game asked for any chunk that is not a main city chunk, and while a
+//    mission runs (0x82B3106C, the current mission slot).
 namespace chunk_prefetch {
 constexpr uint32_t kList = 0x829A97E8;  // +0 count, +8 main count, +16 chunk pointers
 bool MainChunkName(const std::string& n) {
@@ -2388,14 +2492,41 @@ extern "C" void __imp__sub_8211D060(PPCContext& ctx, uint8_t* base);
 namespace chunk_prefetch {
 bool own_call = false;
 std::chrono::steady_clock::time_point last_game_request{};
+std::chrono::steady_clock::time_point last_interior_request{};  // the game asked for a chunk that is not sr_chunkNN[x]
+std::string interior_request;
+constexpr uint32_t kMissionSlot = 0x82B3106C;  // current mission slot, 0 in free roam
+bool stood_down = false;
+int stand_down_lines = 0;
+// Why the prefetch stands down now ("" = it doesn't).
+std::string StandDownReason(uint8_t* base) {
+    const uint32_t n = std::min<uint32_t>(Rd32(base, kList), 64);
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t c = Rd32(base, kList + 16 + i * 4);
+        if (c && (base[c + 20] & 0x40))
+            return "interior " + air_flicker::ChunkName(base, c) + ((base[c + 20] & 0x20) ? " loading" : " loaded");
+    }
+    if (std::chrono::steady_clock::now() - last_interior_request < std::chrono::seconds(10))
+        return "the game asked for " + interior_request;
+    if (Rd32(base, kMissionSlot) != 0) return "a mission is running";
+    return {};
 }
+}  // namespace chunk_prefetch
 PPC_FUNC(sub_82512C30) {
     const bool game = !chunk_prefetch::own_call;
+    // r3 = the chunk's name. Anything but a main city chunk or its low-detail
+    // copy is an interior (or a script's chunk): noted for the prefetch.
+    std::string name;
+    if (game) name = chunk_prefetch::GuestString(base, ctx.r3.u32);
     __imp__sub_82512C30(ctx, base);
     if (game && int32_t(ctx.r3.u32) >= 0) chunk_prefetch::last_game_request = std::chrono::steady_clock::now();
+    if (game && !name.empty() && !chunk_prefetch::MainChunkName(name) &&
+        !(name.size() > 3 && name.compare(name.size() - 3, 3, "_al") == 0)) {
+        chunk_prefetch::last_interior_request = std::chrono::steady_clock::now();
+        chunk_prefetch::interior_request = name;
+    }
 }
 extern "C" void __imp__sub_82510A58(PPCContext& ctx, uint8_t* base);
-PPC_FUNC(sub_82510A58) {
+static void StreamManagerUpdate(PPCContext& ctx, uint8_t* base) {
     using namespace chunk_prefetch;
     static const bool off = FileExists("chunk_prefetch_off");
     const uint32_t pool2 = chunk_pool::extra;
@@ -2462,6 +2593,20 @@ PPC_FUNC(sub_82510A58) {
         }
     }
     if (std::chrono::steady_clock::now() - last_game_request < std::chrono::seconds(4)) streaming = true;
+    // Interiors and missions: see the section comment. Only looked at while the
+    // prefetch can act (air view, or a chunk of ours requested or loaded).
+    bool stand_down = false;
+    if (far_clip::g_air_view || extra_chunk || !pending.empty()) {
+        const std::string why = StandDownReason(base);
+        stand_down = !why.empty();
+        if (stand_down != stood_down) {
+            stood_down = stand_down;
+            if (stand_down_lines++ < 200) {
+                if (stand_down) REXLOG_INFO("Chunk prefetch: standing down ({})", why);
+                else REXLOG_INFO("Chunk prefetch: back on");
+            }
+        }
+    }
     auto run_unload = [&](int32_t index, const char* why, const std::string& name) {
         PPCContext saved = ctx;
         ctx.r3.u64 = uint32_t(index);
@@ -2500,7 +2645,7 @@ PPC_FUNC(sub_82510A58) {
     }
     // The third pool is free again once nothing of ours is in it.
     if (!extra_chunk && pending.empty()) chunk_pool::reserved = 0;
-    if (extra_chunk && !streaming) {
+    if (extra_chunk && !streaming && !stand_down) {
         const bool wanted = BoxDistance(base, extra_name, cx, cy, cz, true) == 0.0f ||
                             BoxDistance(base, extra_name, px, py, pz, true) == 0.0f;
         if (wanted) {
@@ -2539,7 +2684,7 @@ PPC_FUNC(sub_82510A58) {
         base[extra_chunk + 20] = uint8_t((base[extra_chunk + 20] & ~0x80) | (saved_flags & 0x80));
         Wr32(base, kList + 8, Rd32(base, kList + 8) + 1);
     }
-    if (!far_clip::g_air_view) return;
+    if (!far_clip::g_air_view || stand_down) return;
     // Camera velocity (sampled every 250 ms).
     static float lx = 0, lz = 0, vx = 0, vz = 0;
     static auto lt = std::chrono::steady_clock::time_point{};
@@ -2630,6 +2775,53 @@ PPC_FUNC(sub_82510A58) {
                     best_str, best, cx, cy, cz, result);
 }
 
+// 9b. Minimap table (issue #22, black minimap). The story-mode minimap draws
+//     the map picture of a detailed chunk ("<chunk name>.tga", 822E9DB8) and
+//     takes the chunk from a table of two level indexes at 0x827AF124 (255 =
+//     empty): the camera's chunk if it is in the table, else the other entry
+//     (822ECB18). The game fills an empty entry when a detailed chunk finishes
+//     loading (82512228) and empties it on unload (8211D060), so the table
+//     assumes at most two detailed chunks. The prefetched third chunk
+//     (section 9) arrives while both entries are taken and gets none; once it
+//     is adopted and the other chunk unloaded, the camera is in a chunk the
+//     table doesn't know, and the minimap draws the remaining chunk's picture
+//     far off-centre: a black disc with only the blips, until that chunk is
+//     streamed out again. After every stream update a loaded detailed chunk
+//     the game can see that has no entry gets the free one.
+namespace minimap_slots {
+constexpr uint32_t kSlots = 0x827AF124;
+void Fill(uint8_t* base) {
+    using namespace chunk_prefetch;
+    if (base[0x8370E9F6]) return;  // multiplayer: the minimap uses the map's own regions
+    const uint32_t n = std::min<uint32_t>(Rd32(base, kList), 64);
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t c = Rd32(base, kList + 16 + i * 4);
+        if (c && (base[c + 20] & 0x20)) return;  // a chunk is finishing its load: the game fills its entry itself
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t c = Rd32(base, kList + 16 + i * 4);
+        if (!c || c == extra_chunk || (base[c + 20] & 0xC0)) continue;  // hidden prefetch / low-detail chunks
+        const std::string name = air_flicker::ChunkName(base, c);
+        if (!MainChunkName(name)) continue;
+        const uint32_t level = base[c + 8];
+        const uint32_t s0 = Rd32(base, kSlots), s1 = Rd32(base, kSlots + 4);
+        if (s0 == level || s1 == level) continue;
+        const int slot = s0 == 255 ? 0 : s1 == 255 ? 1 : -1;
+        if (slot < 0) return;
+        Wr32(base, kSlots + uint32_t(slot) * 4, level);
+        static int lines = 0;
+        if (lines++ < 40)
+            REXLOG_INFO("Minimap: {} (level {}) had no minimap entry (table {} {}), now entry {}", name, level, s0,
+                        s1, slot);
+    }
+}
+}  // namespace minimap_slots
+
+PPC_FUNC(sub_82510A58) {
+    StreamManagerUpdate(ctx, base);
+    minimap_slots::Fill(base);
+}
+
 // 11. Native renderer step 1: DEPTH PRE-PASS CAPTURE PROBE (read only).
 // The game's D3D DrawIndexedVertices (825D2478: r3 device, r4 primitive,
 // r5 base vertex, r6 start index, r7 index count) first flushes the device's
@@ -2658,9 +2850,9 @@ struct Hist {
         std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.second > b.second; });
         std::string s;
         for (int i = 0; i < n && v[i].second; ++i)
-            s += hex64 ? fmt::format(" {:016X}x{}", v[i].first, v[i].second)
-                       : fmt::format(" {:08X}x{}", uint32_t(v[i].first), v[i].second);
-        if (other) s += fmt::format(" other x{}", other);
+            s += hex64 ? std::format(" {:016X}x{}", v[i].first, v[i].second)
+                       : std::format(" {:08X}x{}", uint32_t(v[i].first), v[i].second);
+        if (other) s += std::format(" other x{}", other);
         return s;
     }
     void Clear() { e = {}; other = 0; }
@@ -2720,9 +2912,9 @@ void MaybeLog() {  // mutex held
         uint64_t shared = 0, max_share = 0;
         for (auto& [m, n] : meshes) { if (n > f) shared += n; max_share = std::max<uint64_t>(max_share, n); }
         std::string ip, mp, th;
-        for (auto& [p, n] : inst_pass) ip += fmt::format(" p{}:{:.0f}", p, n / fr);
-        for (auto& [p, n] : mesh_pass) mp += fmt::format(" p{}:{:.0f}", p, n / fr);
-        for (auto& [t, n] : threads) th += fmt::format(" {:X}:{:.0f}", t, n / fr);
+        for (auto& [p, n] : inst_pass) ip += std::format(" p{}:{:.0f}", p, n / fr);
+        for (auto& [p, n] : mesh_pass) mp += std::format(" p{}:{:.0f}", p, n / fr);
+        for (auto& [t, n] : threads) th += std::format(" {:X}:{:.0f}", t, n / fr);
         REXLOG_INFO("MESH CENSUS {} frames: per frame instance renders {:.0f} ({:.2f} ms) by pass{} | mesh draws "
                     "{:.0f} ({:.2f} ms, {:.1f} submeshes each) by pass{} | DrawIndexed {:.0f} ({:.2f} ms), from the "
                     "mesh path {:.0f} ({:.2f} ms) | vertex-fetch patcher {:.0f} ({:.2f} ms) | threads{}",
@@ -2813,15 +3005,15 @@ void Record(const char* kind, PPCContext& ctx, uint8_t* base) {
         chain[i] = ret;
         sp = next;
     }
-    fmt::format_to(std::back_inserter(s), "{}\t{}\t{:X}\t{}\t{}\t{:08X},{:08X},{:08X},{:08X},{:08X}\t{:X}\t{:X}\t{:X}\t{:X}\t{:X}\t{:X}",
+    std::format_to(std::back_inserter(s), "{}\t{}\t{:X}\t{}\t{}\t{:08X},{:08X},{:08X},{:08X},{:08X}\t{:X}\t{:X}\t{:X}\t{:X}\t{:X}\t{:X}",
                    kind, tick.load(std::memory_order_relaxed), GetCurrentThreadId(), depth, my_seq, chain[0], chain[1],
                    chain[2], chain[3], chain[4], ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32, ctx.r8.u32,
                    ctx.r9.u32);
-    fmt::format_to(std::back_inserter(s), "\tinst {:X} p{:X} mesh {:X} p{:X}", inst, inst_pass, mesh_p, mesh_pass);
+    std::format_to(std::back_inserter(s), "\tinst {:X} p{:X} mesh {:X} p{:X}", inst, inst_pass, mesh_p, mesh_pass);
     const uint32_t known = device.load(std::memory_order_relaxed);
     if (IsDevice(dev)) {
         // render target / pass state from the device shadow (what the next flush sends)
-        fmt::format_to(std::back_inserter(s), "\trt {:08X} {:08X} {:08X} {:08X} cmask {:08X} zctl {:08X} mode {:08X}",
+        std::format_to(std::back_inserter(s), "\trt {:08X} {:08X} {:08X} {:08X} cmask {:08X} zctl {:08X} mode {:08X}",
                        Rd32(base, dev + 10240), Rd32(base, dev + 10244), Rd32(base, dev + 10248),
                        Rd32(base, dev + 10252), Rd32(base, dev + 10332), Rd32(base, dev + 10420),
                        Rd32(base, dev + 10452));
@@ -2829,12 +3021,12 @@ void Record(const char* kind, PPCContext& ctx, uint8_t* base) {
         uint32_t vsa = 0, vsn = 0, psa = 0, psn = 0;
         if (vs) { vsa = Rd32(base, vs + 48); vsn = Rd32(base, vs + 600); }
         if (ps) { psa = Rd32(base, ps + 24); psn = Rd32(base, ps + 64); }
-        fmt::format_to(std::back_inserter(s), "\tvs {:X} {:X}/{} {:016X} ps {:X} {:X}/{} {:016X}", vs, vsa, vsn,
+        std::format_to(std::back_inserter(s), "\tvs {:X} {:X}/{} {:016X} ps {:X} {:X}/{} {:016X}", vs, vsa, vsn,
                        UcodeHash(base, vsa, vsn), ps, psa, psn, UcodeHash(base, psa, psn));
         const uint32_t ib = Rd32(base, dev + 12180);
-        fmt::format_to(std::back_inserter(s), "\tib {:X} {:08X} {:08X} decl {:X}", ib, ib ? Rd32(base, ib) : 0,
+        std::format_to(std::back_inserter(s), "\tib {:X} {:08X} {:08X} decl {:X}", ib, ib ? Rd32(base, ib) : 0,
                        ib ? Rd32(base, ib + 24) : 0, Rd32(base, dev + 11552));
-        fmt::format_to(std::back_inserter(s), "\tdirty {:016X} {:016X} {:016X} {:016X} {:016X}",
+        std::format_to(std::back_inserter(s), "\tdirty {:016X} {:016X} {:016X} {:016X} {:016X}",
                        __builtin_bswap64(*reinterpret_cast<uint64_t*>(base + dev + 0)),
                        __builtin_bswap64(*reinterpret_cast<uint64_t*>(base + dev + 8)),
                        __builtin_bswap64(*reinterpret_cast<uint64_t*>(base + dev + 16)),
@@ -2846,7 +3038,7 @@ void Record(const char* kind, PPCContext& ctx, uint8_t* base) {
             const uint32_t f = dev + 1024 + slot * 24;
             const uint32_t d0 = Rd32(base, f);
             if ((d0 & 3) == 2)
-                fmt::format_to(std::back_inserter(s), " {}:{:08X}:{:08X}:{:08X}", slot, Rd32(base, f + 4),
+                std::format_to(std::back_inserter(s), " {}:{:08X}:{:08X}:{:08X}", slot, Rd32(base, f + 4),
                                Rd32(base, f + 8), Rd32(base, f + 12));
         }
         s += "\tvf";
@@ -2855,13 +3047,13 @@ void Record(const char* kind, PPCContext& ctx, uint8_t* base) {
             const uint32_t f = dev + 1024 + i * 8;
             const uint32_t d0 = Rd32(base, f);
             if ((d0 & 3) == 3)
-                fmt::format_to(std::back_inserter(s), " {}:{:08X}:{:08X}", i, d0, Rd32(base, f + 4));
+                std::format_to(std::back_inserter(s), " {}:{:08X}:{:08X}", i, d0, Rd32(base, f + 4));
         }
-        fmt::format_to(std::back_inserter(s), "\tc0-31 {:016X} c4 {:08X} {:08X} {:08X} {:08X}",
+        std::format_to(std::back_inserter(s), "\tc0-31 {:016X} c4 {:08X} {:08X} {:08X} {:08X}",
                        Fnv(base + dev + 1792, 32 * 16), Rd32(base, dev + 1856), Rd32(base, dev + 1860),
                        Rd32(base, dev + 1864), Rd32(base, dev + 1868));
     } else {
-        fmt::format_to(std::back_inserter(s), "\tr3 {:X} (not the device {:X})", dev, known);
+        std::format_to(std::back_inserter(s), "\tr3 {:X} (not the device {:X})", dev, known);
     }
     std::lock_guard lock(mutex);
     lines.push_back(std::move(s));
@@ -2880,7 +3072,7 @@ void Frame() {
         { std::lock_guard lock(mutex); out.swap(lines); n = seq.exchange(0); }
         std::error_code ec;
         std::filesystem::create_directories("framecap_out", ec);
-        const std::string name = fmt::format("framecap_out/cap_{}.tsv", captures);
+        const std::string name = std::format("framecap_out/cap_{}.tsv", captures);
         FILE* f = std::fopen(name.c_str(), "wb");
         if (!f) { REXLOG_INFO("FRAMECAP {}: could not write {}", captures, name); return; }
         {
@@ -3065,9 +3257,9 @@ void MaybeLog() {
             const uint64_t tk = ticks[i][t].exchange(0), c = calls[i][t].exchange(0);
             if (first || !f) continue;
             const double ms = tk * us / 1000.0 / f;
-            if (ms >= 0.03) part += fmt::format(" {:08X}<{:08X} {:.3f}ms x{:.1f}", addr[i], parent[i], ms, double(c) / f);
+            if (ms >= 0.03) part += std::format(" {:08X}<{:08X} {:.3f}ms x{:.1f}", addr[i], parent[i], ms, double(c) / f);
         }
-        if (!part.empty()) s += fmt::format(" || thread {:X}:{}", tids[t].load(), part);
+        if (!part.empty()) s += std::format(" || thread {:X}:{}", tids[t].load(), part);
     }
     if (!first && f) REXLOG_INFO("RT BREAKDOWN {} frames (inclusive ms per frame, child<parent){}", f, s);
 }
@@ -3121,7 +3313,7 @@ void Frame() {  // main thread, once per frame (82194BD8)
         if (e.tid != cur) { flush(); cur = e.tid; }
         const double a = (double(int64_t(e.t0 - t_begin))) * us / 1000.0, d = (e.t1 - e.t0) * us / 1000.0;
         if (d < 0.05 && e.id != 1) continue;
-        line += e.extra ? fmt::format(" {:08X}({:X})@{:.2f}+{:.2f}", e.id, e.extra, a, d) : fmt::format(" {:08X}@{:.2f}+{:.2f}", e.id, a, d);
+        line += e.extra ? std::format(" {:08X}({:X})@{:.2f}+{:.2f}", e.id, e.extra, a, d) : std::format(" {:08X}@{:.2f}+{:.2f}", e.id, a, d);
         if (++n_in_line >= 60) flush();
     }
     flush();
@@ -3202,7 +3394,7 @@ void Frame(uint8_t* base) {  // main thread, 82194BD8
         for (int i = 0; i < kModes; ++i) {
             const double f = double(frames[i].load());
             if (f < 1) continue;
-            s += fmt::format(" | batch {}: {:.0f} frames, frame {:.2f} ms, 821938B8 {:.2f} ms, 82193A20 {:.2f} ms", kValues[i], f,
+            s += std::format(" | batch {}: {:.0f} frames, frame {:.2f} ms, 821938B8 {:.2f} ms, 82193A20 {:.2f} ms", kValues[i], f,
                              frame_ticks[i] * us / 1000.0 / f, t938[i] * us / 1000.0 / f, t3a20[i] * us / 1000.0 / f);
         }
         REXLOG_INFO("LIST BATCH A/B (cumulative){}", s);
@@ -3637,7 +3829,7 @@ PPC_FUNC(sub_82194BD8) {
         if (lines < 400) {
             std::string ls;
             for (int l = 0; l < 4; ++l)
-                ls += fmt::format(" [{} max: fullest {}, frames at max {}]", chunk_order_lists::kMax[l],
+                ls += std::format(" [{} max: fullest {}, frames at max {}]", chunk_order_lists::kMax[l],
                                   chunk_order_lists::max_count[l].exchange(0), chunk_order_lists::full_frames[l].exchange(0));
             REXLOG_INFO("RENDER LISTS 10 s:{} | air budget: size/distance cut {:.4f}, skipped {}", ls,
                         fade_hysteresis::g_budget_k.load(), fade_hysteresis::g_budget_skipped.exchange(0));
@@ -3859,7 +4051,7 @@ bool Original() { return true; }
 uint32_t Block() {
     static const uint32_t block = [] {
         const uint32_t size = 1500 * 36 + 512 * 36 + 256 * 36;
-        const uint32_t b = REX_KERNEL_STATE()->memory()->SystemHeapAlloc(size + 64);
+        const uint32_t b = sr::SystemHeapAlloc(size + 64);
         REXLOG_INFO("Render lists: small lists moved to {:08X} ({} bytes), main list {} entries", b, size,
                     b ? 4768 : 2500);
         return b ? ((b + 15) & ~15u) : 0u;
@@ -3950,8 +4142,8 @@ template <void (*Orig)(PPCContext&, uint8_t*)>
 void ShadowLockGuard(PPCContext& ctx, uint8_t* base, uint32_t lock_off, uint32_t buf_off) {
     static const bool off = FileExists("shadow_lock_fix_off");
     const uint32_t inst = ctx.r3.u32, cs = inst + lock_off;
-    const auto* thread = rex::system::XThread::GetCurrentThread();
-    const uint32_t me = thread ? thread->guest_object() : 0;
+    const auto* thread = rex::kernel::KernelThread::GetCallingThread();
+    const uint32_t me = thread ? thread->GetGuestObject() : 0;
     const uint32_t owner_before = Rd32(base, cs + 24), depth_before = Rd32(base, cs + 20);
     Orig(ctx, base);
     if (off || ctx.r3.u32 || !me || Rd32(base, inst + buf_off) || Rd32(base, cs + 24) != me ||

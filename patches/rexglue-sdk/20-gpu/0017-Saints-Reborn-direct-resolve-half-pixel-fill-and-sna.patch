@@ -1,0 +1,389 @@
+From 134cfc3018cb43b050235aa825f2f37d8bc08a87 Mon Sep 17 00:00:00 2001
+From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 22:39:04 -0700
+Subject: [PATCH 17/18] Saints Reborn: direct resolve half-pixel fill and
+ snapshot memory (review)
+
+The 8888 colour direct resolve applies the half-pixel offset fill of the
+normal resolve (first covered host column and row for the ones before),
+so it matches it bit for bit at 2x and 3x.
+
+Direct resolve snapshot textures unused for 120 frames are freed once the
+GPU is done with them, and their total stays under 256 MB (least
+recently used first); snapshots holding the only copy of their contents
+are kept. Logged in the DIRECT RESOLVE line.
+---
+ src/gpu/xenos/d3d12/render_target_cache.cpp |  46 ++++++---
+ src/gpu/xenos/d3d12/texture_cache.cpp       | 107 +++++++++++++++++---
+ src/gpu/xenos/d3d12/texture_cache.h         |  26 +++++
+ 3 files changed, 151 insertions(+), 28 deletions(-)
+
+diff --git a/src/gpu/xenos/d3d12/render_target_cache.cpp b/src/gpu/xenos/d3d12/render_target_cache.cpp
+index c59afa4d..6c44e1f1 100644
+--- a/src/gpu/xenos/d3d12/render_target_cache.cpp
++++ b/src/gpu/xenos/d3d12/render_target_cache.cpp
+@@ -2045,7 +2045,9 @@ const std::vector<RenderTargetCache::Transfer>* D3D12RenderTargetCache::RtDeadSk
+ // 8888 texture, the host render target region is also copied into the texture that loads the
+ // destination (or a snapshot owned by the texture cache), so loading that texture later is a
+ // copy or nothing instead of an untile from the scaled resolve buffer. The normal resolve still
+-// runs unless its memory write may be skipped (see Resolve).
++// runs unless its memory write may be skipped (see Resolve). Like the normal resolve, the copy
++// takes the first covered host column and row for the ones before them when the half-pixel offset
++// fill is on (resolve_resolution_scale_fill_half_pixel_offset).
+ namespace {
+ 
+ const char kDirectResolveCopyCS[] = R"(
+@@ -2056,11 +2058,13 @@ cbuffer constants : register(b0) {
+   uint2 size;
+   uint swap_red_blue;
+   float scale;
++  // First covered host pixel of the half-pixel offset fill, 0 without the fill.
++  uint2 fill_first;
+ };
+ [numthreads(8, 8, 1)]
+ void main(uint3 id : SV_DispatchThreadID) {
+   if (id.x >= size.x || id.y >= size.y) return;
+-  float4 color = source.Load(int3(origin + id.xy, 0));
++  float4 color = source.Load(int3(origin + max(id.xy, fill_first), 0));
+   if (swap_red_blue) color = color.bgra;
+   dest[id.xy] = saturate(color * scale);
+ }
+@@ -2797,7 +2801,7 @@ bool D3D12RenderTargetCache::EnsureDirectResolveCopyPipeline() {
+   ranges[1].NumDescriptors = 1;
+   D3D12_ROOT_PARAMETER parameters[3] = {};
+   parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+-  parameters[0].Constants.Num32BitValues = 6;
++  parameters[0].Constants.Num32BitValues = 8;
+   parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+   for (u32 i = 0; i < 2; ++i) {
+     parameters[1 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+@@ -3244,6 +3248,10 @@ bool D3D12RenderTargetCache::SnapshotDirectResolve(const draw_state::ResolveRequ
+   if (x0 + host_width > rt_desc.Width || y0 + host_height > rt_desc.Height) {
+     return skip("outside the render target");
+   }
++  // The half-pixel offset fill of the normal resolve: the columns and rows of the area before the
++  // first covered host pixel take its value.
++  u32 fill_x = edram.fill_half_pixel_offset ? scale_x >> 1 : 0;
++  u32 fill_y = edram.fill_half_pixel_offset ? scale_y >> 1 : 0;
+   bool needs_shader = dest_info.copy_dest_swap || dest_info.copy_dest_exp_bias;
+   if (needs_shader && !EnsureDirectResolveCopyPipeline()) {
+     return skip("no copy shader");
+@@ -3277,16 +3285,19 @@ bool D3D12RenderTargetCache::SnapshotDirectResolve(const draw_state::ResolveRequ
+     struct {
+       u32 origin_x, origin_y, size_x, size_y, swap;
+       f32 scale;
++      u32 fill_first_x, fill_first_y;
+     } constants = {x0,
+                    y0,
+                    host_width,
+                    host_height,
+                    static_cast<u32>(dest_info.copy_dest_swap),
+-                   std::ldexp(1.0f, static_cast<int>(dest_info.copy_dest_exp_bias))};
++                   std::ldexp(1.0f, static_cast<int>(dest_info.copy_dest_exp_bias)),
++                   fill_x,
++                   fill_y};
+     DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
+     command_processor_.SetExternalPipeline(direct_resolve_copy_pipeline_.Get());
+     command_list.D3DSetComputeRootSignature(direct_resolve_copy_root_signature_.Get());
+-    command_list.D3DSetComputeRoot32BitConstants(0, 6, &constants, 0);
++    command_list.D3DSetComputeRoot32BitConstants(0, 8, &constants, 0);
+     command_list.D3DSetComputeRootDescriptorTable(1, descriptors[0].second);
+     command_list.D3DSetComputeRootDescriptorTable(2, descriptors[1].second);
+     command_processor_.SubmitBarriers();
+@@ -3304,15 +3315,22 @@ bool D3D12RenderTargetCache::SnapshotDirectResolve(const draw_state::ResolveRequ
+   location_dest.pResource = snapshot;
+   location_dest.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+   location_dest.SubresourceIndex = 0;
+-  D3D12_BOX box;
+-  box.left = x0;
+-  box.top = y0;
+-  box.front = 0;
+-  box.right = x0 + host_width;
+-  box.bottom = y0 + host_height;
+-  box.back = 1;
+-  command_processor_.GetDeferredCommandList().D3DCopyTextureRegion(&location_dest, 0, 0, 0,
+-                                                                   &location_source, &box);
++  // The area from the first covered host pixel on is one copy; each fill column and row before it
++  // is a copy of the first covered one (a single copy of the whole area without the fill).
++  DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
++  for (u32 dest_y = 0; dest_y <= fill_y; ++dest_y) {
++    for (u32 dest_x = 0; dest_x <= fill_x; ++dest_x) {
++      D3D12_BOX box;
++      box.left = x0 + fill_x;
++      box.top = y0 + fill_y;
++      box.front = 0;
++      box.right = dest_x < fill_x ? box.left + 1 : x0 + host_width;
++      box.bottom = dest_y < fill_y ? box.top + 1 : y0 + host_height;
++      box.back = 1;
++      command_list.D3DCopyTextureRegion(&location_dest, dest_x, dest_y, 0, &location_source,
++                                        &box);
++    }
++  }
+   return true;
+ }
+ 
+diff --git a/src/gpu/xenos/d3d12/texture_cache.cpp b/src/gpu/xenos/d3d12/texture_cache.cpp
+index db5ad8cb..6919b407 100644
+--- a/src/gpu/xenos/d3d12/texture_cache.cpp
++++ b/src/gpu/xenos/d3d12/texture_cache.cpp
+@@ -657,9 +657,11 @@ void D3D12TextureCache::BeginSubmission(u64 new_submission_index) {
+ }
+ 
+ void D3D12TextureCache::BeginFrame() {
+-  // Saints Reborn: direct resolve snapshots are replaced least recently used first.
++  // Saints Reborn: direct resolve snapshots are replaced least recently used first, and their
++  // textures are freed when idle.
+   ++direct_resolve_frame_;
+   if (IsDrawResolutionScaled()) {
++    ReleaseIdleDirectResolves();
+     LogDirectResolveStats();
+   }
+ 
+@@ -2063,13 +2065,7 @@ ID3D12Resource* D3D12TextureCache::BeginDirectResolve(u32 base, u32 extent_start
+   u32 scaled_height = height * GetDrawResolutionScaleY();
+   u64 completed_submission = command_processor_.GetCompletedSubmission();
+   std::lock_guard<std::mutex> lock(direct_resolve_mutex_);
+-  // Release replaced snapshot textures the GPU is done with.
+-  direct_resolve_graveyard_.erase(
+-      std::remove_if(direct_resolve_graveyard_.begin(), direct_resolve_graveyard_.end(),
+-                     [completed_submission](const auto& released) {
+-                       return released.first <= completed_submission;
+-                     }),
+-      direct_resolve_graveyard_.end());
++  ReleaseCompletedDirectResolveTextures(completed_submission);
+   // Every other snapshot overlapping the range is out of date now.
+   u32 extent_end = extent_start + extent_length;
+   DirectResolveSnapshot* slot = nullptr;
+@@ -2116,13 +2112,17 @@ ID3D12Resource* D3D12TextureCache::BeginDirectResolve(u32 base, u32 extent_start
+           [](const DirectResolveSnapshot& a, const DirectResolveSnapshot& b) {
+             return a.last_used_frame < b.last_used_frame;
+           });
+-      direct_resolve_graveyard_.emplace_back(command_processor_.GetCurrentSubmission(),
+-                                             std::move(lru->resource));
++      if (lru->resource) {
++        ReleaseDirectResolveResource(*lru, true);
++      }
+       *lru = DirectResolveSnapshot();
+       slot = &*lru;
+     } else {
+       slot = &direct_resolves_.emplace_back();
+     }
++  }
++  // A new snapshot, or one whose texture was freed while idle or for the size cap.
++  if (!slot->resource) {
+     D3D12_RESOURCE_DESC desc = {};
+     desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+     desc.Width = scaled_width;
+@@ -2134,16 +2134,40 @@ ID3D12Resource* D3D12TextureCache::BeginDirectResolve(u32 base, u32 extent_start
+     desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+     desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+     const gpu::d3d12::D3D12Provider& provider = command_processor_.GetD3D12Provider();
++    ID3D12Device* device = provider.GetDevice();
++    u64 resource_bytes = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
++    // Stay below the size cap: free the least recently used other snapshot textures first, except
++    // ones holding the only copy of their contents.
++    while (direct_resolve_snapshot_bytes_ + resource_bytes > kDirectResolveSnapshotBytesCap) {
++      DirectResolveSnapshot* victim = nullptr;
++      for (DirectResolveSnapshot& snapshot : direct_resolves_) {
++        if (&snapshot == slot || !snapshot.resource ||
++            (snapshot.valid && !snapshot.written_to_consumer && snapshot.memory_stale)) {
++          continue;
++        }
++        if (!victim || snapshot.resource_last_used_frame < victim->resource_last_used_frame) {
++          victim = &snapshot;
++        }
++      }
++      if (!victim) {
++        break;
++      }
++      ReleaseDirectResolveResource(*victim, true);
++      ++direct_resolve_stat_cap_frees_;
++    }
+     // The resolve writes the whole snapshot.
+-    if (FAILED(provider.GetDevice()->CreateCommittedResource(
++    if (FAILED(device->CreateCommittedResource(
+             &gpu::d3d12::objects::kHeapPropertiesDefault, provider.GetHeapFlagCreateNotZeroed(),
+             &desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&slot->resource)))) {
+       REXGPU_ERROR("Direct resolve: failed to create a {}x{} snapshot texture", scaled_width,
+                    scaled_height);
+-      *slot = DirectResolveSnapshot();
++      // Nothing holds the contents of the destination now.
++      slot->valid = false;
+       return nullptr;
+     }
+     slot->state = D3D12_RESOURCE_STATE_COPY_DEST;
++    slot->resource_bytes = resource_bytes;
++    direct_resolve_snapshot_bytes_ += resource_bytes;
+   }
+   slot->base = base;
+   slot->extent_start = extent_start;
+@@ -2156,6 +2180,8 @@ ID3D12Resource* D3D12TextureCache::BeginDirectResolve(u32 base, u32 extent_start
+   slot->dxgi_format = dxgi_format;
+   slot->valid = true;
+   slot->last_used_frame = direct_resolve_frame_;
++  slot->resource_last_used_frame = direct_resolve_frame_;
++  slot->resource_last_used_submission = command_processor_.GetCurrentSubmission();
+   if (slot->state != state) {
+     command_processor_.PushTransitionBarrier(slot->resource.Get(), slot->state, state);
+     slot->state = state;
+@@ -2164,6 +2190,50 @@ ID3D12Resource* D3D12TextureCache::BeginDirectResolve(u32 base, u32 extent_start
+   return slot->resource.Get();
+ }
+ 
++void D3D12TextureCache::ReleaseDirectResolveResource(DirectResolveSnapshot& snapshot,
++                                                     bool retire) {
++  if (retire) {
++    direct_resolve_graveyard_.emplace_back(command_processor_.GetCurrentSubmission(),
++                                           std::move(snapshot.resource));
++  }
++  snapshot.resource.Reset();
++  direct_resolve_snapshot_bytes_ -= snapshot.resource_bytes;
++  snapshot.resource_bytes = 0;
++  snapshot.state = D3D12_RESOURCE_STATE_COPY_DEST;
++  // Contents written into the consumer stay valid without the snapshot texture.
++  if (!snapshot.written_to_consumer) {
++    snapshot.valid = false;
++  }
++}
++
++void D3D12TextureCache::ReleaseCompletedDirectResolveTextures(u64 completed_submission) {
++  direct_resolve_graveyard_.erase(
++      std::remove_if(direct_resolve_graveyard_.begin(), direct_resolve_graveyard_.end(),
++                     [completed_submission](const auto& released) {
++                       return released.first <= completed_submission;
++                     }),
++      direct_resolve_graveyard_.end());
++}
++
++void D3D12TextureCache::ReleaseIdleDirectResolves() {
++  u64 completed_submission = command_processor_.GetCompletedSubmission();
++  std::lock_guard<std::mutex> lock(direct_resolve_mutex_);
++  ReleaseCompletedDirectResolveTextures(completed_submission);
++  for (DirectResolveSnapshot& snapshot : direct_resolves_) {
++    // Not used for a while and the GPU is done with it, unless it holds the only copy of the
++    // contents (the memory write of the resolve was skipped).
++    if (!snapshot.resource ||
++        direct_resolve_frame_ - snapshot.resource_last_used_frame <
++            kDirectResolveSnapshotIdleFrames ||
++        snapshot.resource_last_used_submission > completed_submission ||
++        (snapshot.valid && !snapshot.written_to_consumer && snapshot.memory_stale)) {
++      continue;
++    }
++    ReleaseDirectResolveResource(snapshot, false);
++    ++direct_resolve_stat_idle_frees_;
++  }
++}
++
+ bool D3D12TextureCache::TryLoadFromDirectResolve(Texture& texture, bool load_base,
+                                                  bool load_mips) {
+   bool handled = TryLoadFromDirectResolveInner(texture, load_base, load_mips);
+@@ -2262,6 +2332,9 @@ bool D3D12TextureCache::TryLoadFromDirectResolveInner(Texture& texture, bool loa
+     } else if (found->written_to_consumer && found->consumer != &texture) {
+       // Written into another texture of the same memory, there is no snapshot to copy.
+       reason = "other consumer";
++    } else if (!found->written_to_consumer && !found->resource) {
++      // Not expected: freeing the snapshot texture invalidates contents not in the consumer.
++      reason = "snapshot freed";
+     }
+     if (reason) {
+       if (found) {
+@@ -2281,6 +2354,8 @@ bool D3D12TextureCache::TryLoadFromDirectResolveInner(Texture& texture, bool loa
+     }
+     found->consumer = &texture;
+     source = found->resource.Get();
++    found->resource_last_used_frame = direct_resolve_frame_;
++    found->resource_last_used_submission = command_processor_.GetCurrentSubmission();
+     if (found->state != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+       command_processor_.PushTransitionBarrier(source, found->state,
+                                                D3D12_RESOURCE_STATE_COPY_SOURCE);
+@@ -2334,14 +2409,16 @@ void D3D12TextureCache::LogDirectResolveStats() {
+       "DIRECT RESOLVE per second: direct writes into textures {:.1f}, loads skipped {:.1f}, "
+       "snapshots {:.1f}, loads from snapshots {:.1f}, scaled loads the old way {:.1f}, "
+       "invalidated {:.1f} (by CPU {:.1f}), memory writes skipped {:.1f}, stale reads {:.1f} | "
+-      "snapshots kept {} ({} valid) | resolves not snapshotted:{} | loads not from snapshots:{}",
++      "snapshots kept {} ({} valid) | resolves not snapshotted:{} | loads not from snapshots:{} | "
++      "snapshot MB {}, freed idle {}, freed for cap {}",
+       per_second(direct_resolve_stat_direct_writes_), per_second(direct_resolve_stat_noop_loads_),
+       per_second(direct_resolve_stat_snapshots_), per_second(direct_resolve_stat_loads_),
+       per_second(direct_resolve_stat_scaled_loads_normal_),
+       per_second(direct_resolve_stat_invalidated_),
+       per_second(direct_resolve_stat_cpu_invalidated_),
+       per_second(direct_resolve_stat_memory_skips_), per_second(direct_resolve_stat_stale_reads_),
+-      direct_resolves_.size(), valid_count, skips, misses);
++      direct_resolves_.size(), valid_count, skips, misses, direct_resolve_snapshot_bytes_ >> 20,
++      direct_resolve_stat_idle_frees_, direct_resolve_stat_cap_frees_);
+   // The destinations resolved to most often, with why they are not written directly or skipped.
+   std::vector<std::pair<u32, DirectResolveDestStats>> dest_stats(
+       direct_resolve_dest_stats_.begin(), direct_resolve_dest_stats_.end());
+@@ -2386,6 +2463,8 @@ void D3D12TextureCache::LogDirectResolveStats() {
+   direct_resolve_stat_noop_loads_ = 0;
+   direct_resolve_stat_memory_skips_ = 0;
+   direct_resolve_stat_stale_reads_ = 0;
++  direct_resolve_stat_idle_frees_ = 0;
++  direct_resolve_stat_cap_frees_ = 0;
+ }
+ 
+ void D3D12TextureCache::UpdateHostTextureBindings(u32 fetch_constant_mask) {
+diff --git a/src/gpu/xenos/d3d12/texture_cache.h b/src/gpu/xenos/d3d12/texture_cache.h
+index 2f9b24a2..16aaa425 100644
+--- a/src/gpu/xenos/d3d12/texture_cache.h
++++ b/src/gpu/xenos/d3d12/texture_cache.h
+@@ -531,8 +531,17 @@ class D3D12TextureCache final : public TextureCache {
+     xenos::TextureFormat format = xenos::TextureFormat::k_8_8_8_8;
+     xenos::Endian endian = xenos::Endian::kNone;
+     DXGI_FORMAT dxgi_format = DXGI_FORMAT_UNKNOWN;
++    /**
++     * The snapshot texture. Null after it was freed (idle or over the size cap); the contents are
++     * then valid only when they are in the consumer.
++     */
+     Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+     D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COPY_DEST;
++    /** Allocation size of resource. */
++    u64 resource_bytes = 0;
++    /** Frame and submission of the last GPU use of resource (written or copied from). */
++    u64 resource_last_used_frame = 0;
++    u64 resource_last_used_submission = 0;
+     bool valid = false;
+     u64 last_used_frame = 0;
+     /** The texture that loaded the snapshot last. Later resolves write straight into it. */
+@@ -558,6 +567,19 @@ class D3D12TextureCache final : public TextureCache {
+     std::string never_skip_reason;
+   };
+   static constexpr size_t kMaxDirectResolveSnapshots = 48;
++  /** A snapshot texture not used for this many frames is freed once the GPU is done with it. */
++  static constexpr u64 kDirectResolveSnapshotIdleFrames = 120;
++  /** Snapshot textures together stay below this; the least recently used ones go first. */
++  static constexpr u64 kDirectResolveSnapshotBytesCap = u64{256} << 20;
++  /**
++   * Frees the snapshot texture: right away, or with retire once the current submission completes.
++   * Called with direct_resolve_mutex_ held.
++   */
++  void ReleaseDirectResolveResource(DirectResolveSnapshot& snapshot, bool retire);
++  /** Releases the replaced snapshot textures the GPU is done with. Mutex held. */
++  void ReleaseCompletedDirectResolveTextures(u64 completed_submission);
++  /** Frees the idle snapshot textures, once per frame. */
++  void ReleaseIdleDirectResolves();
+   /** Loads the texture from a snapshot or its own direct write. Returns false to load normally. */
+   bool TryLoadFromDirectResolve(Texture& texture, bool load_base, bool load_mips);
+   bool TryLoadFromDirectResolveInner(Texture& texture, bool load_base, bool load_mips);
+@@ -646,6 +668,8 @@ class D3D12TextureCache final : public TextureCache {
+   std::vector<DirectResolveSnapshot> direct_resolves_;
+   /** Replaced snapshot textures with the submission that may still use them. */
+   std::vector<std::pair<u64, Microsoft::WRL::ComPtr<ID3D12Resource>>> direct_resolve_graveyard_;
++  /** Total resource_bytes of the snapshots. */
++  u64 direct_resolve_snapshot_bytes_ = 0;
+   u64 direct_resolve_frame_ = 0;
+   int direct_resolve_enabled_ = -1;
+   u64 direct_resolve_enabled_next_check_ = 0;
+@@ -665,6 +689,8 @@ class D3D12TextureCache final : public TextureCache {
+   u64 direct_resolve_stat_noop_loads_ = 0;
+   u64 direct_resolve_stat_memory_skips_ = 0;
+   u64 direct_resolve_stat_stale_reads_ = 0;
++  u64 direct_resolve_stat_idle_frees_ = 0;
++  u64 direct_resolve_stat_cap_frees_ = 0;
+   u64 direct_resolve_stat_time_ = 0;
+ };
+ 
+-- 
+2.55.0.windows.5
+

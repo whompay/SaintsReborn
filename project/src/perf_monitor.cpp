@@ -11,17 +11,22 @@
 #include <unordered_map>
 #include <vector>
 
-#include <rex/logging.h>
-#include <rex/cvar.h>
-#include <rex/filesystem.h>
-#include <rex/graphics/flags.h>
+#include <rex/logging/log_category.h>
+#include <rex/platform/file.h>
+
+#include "sr_settings.h"
 
 #include <filesystem>
+#include <fstream>
 #include <iterator>
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #include <psapi.h>
 #include <tlhelp32.h>
@@ -344,30 +349,31 @@ void LimitFrameRate(double fps) {
     static HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr,
                                                  CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                                  TIMER_ALL_ACCESS);
+    // Sleep the whole wait, no spinning at the end (issue #62): the schedule
+    // runs from `next`, not from the wake-up, so a late wake-up only shortens
+    // the next wait and the average rate stays on the cap.
     auto remaining = next - now;
-    // Sleep most of the way, then spin for the last half millisecond.
-    auto sleep_for = remaining - microseconds(500);
-    if (sleep_for > microseconds(0)) {
-      bool slept = false;
-      if (timer) {
-        LARGE_INTEGER due;
-        due.QuadPart = -int64_t(duration_cast<nanoseconds>(sleep_for).count() / 100);
-        if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
-          slept = WaitForSingleObject(timer, INFINITE) == WAIT_OBJECT_0;
-        }
+    bool slept = false;
+    if (timer) {
+      LARGE_INTEGER due;
+      due.QuadPart = -int64_t(duration_cast<nanoseconds>(remaining).count() / 100);
+      if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+        slept = WaitForSingleObject(timer, INFINITE) == WAIT_OBJECT_0;
       }
-      // Older Windows versions may reject the high-resolution timer flag.
-      // Do not turn the entire remaining frame budget into a busy wait.
-      if (!slept) {
-        std::this_thread::sleep_until(next - microseconds(500));
-      }
+    }
+    // Older Windows versions may reject the high-resolution timer flag.
+    if (!slept) {
+      std::this_thread::sleep_until(next);
+    }
+    static bool logged = false;
+    if (!logged) {
+      logged = true;
+      REXLOG_INFO("Frame cap: {:.0f} fps, waiting by sleeping (high-resolution timer {})", fps,
+                  timer ? "yes" : "no");
     }
 #else
-    std::this_thread::sleep_until(next - microseconds(500));
+    std::this_thread::sleep_until(next);
 #endif
-    while (steady_clock::now() < next) {
-      std::this_thread::yield();
-    }
   }
   next += interval;
   // Don't bank time from slow frames: never let the schedule fall behind now.
@@ -386,31 +392,35 @@ namespace {
 constexpr int kFpsCaps[] = {30, 60, 90, 120, 0};
 
 std::filesystem::path FpsCapFile() {
-  return rex::filesystem::GetExecutableFolder() / "fps_cap.txt";
+  return AppRoot() / "fps_cap.txt";
 }
 
 // The game presents on the guest's vertical blank, which comes at the video
-// mode's 60 Hz. Above 60, vertical blanks come at the cap's rate instead (as
-// on a faster display) and the limiter paces the frames.
+// mode's 60 Hz (gpu.vsync stays on, main.cpp). Above 60, vertical blanks come
+// at the cap's rate instead (as on a faster display) and the limiter paces
+// the frames.
 void ApplyFpsCap(int cap) {
   g_fps_cap.store(cap, std::memory_order_relaxed);
-  REXCVAR_SET(vsync, true);
   // No cap: vertical blanks every millisecond (the vblank thread's tick), so
   // the game never waits for one; the frame limiter is off.
-  REXCVAR_SET(guest_vblank_rate, cap == 0 ? 1000.0 : cap > 60 ? double(cap) : 0.0);
+  SetSetting("gpu.vblank_rate", std::to_string(cap == 0 ? 1000 : cap > 60 ? cap : 0));
+}
+
+void WriteFpsCapFile(int cap) {
+  std::ofstream(FpsCapFile()) << cap << "\n";
 }
 }  // namespace
 
 void LoadFpsCap() {
   int cap = 60;
-  if (FILE* f = std::fopen(FpsCapFile().string().c_str(), "r")) {
+  if (std::ifstream f(FpsCapFile()); f) {
     int v = 0;
-    if (std::fscanf(f, "%d", &v) == 1) {
+    if (f >> v) {
       for (int c : kFpsCaps) if (c == v) cap = v;
     }
-    std::fclose(f);
   }
   ApplyFpsCap(cap);
+  REXLOG_INFO("Frame rate cap: {}", cap ? std::to_string(cap) : std::string("off"));
 }
 
 void SetFpsCap(int cap) {
@@ -418,10 +428,7 @@ void SetFpsCap(int cap) {
   for (int c : kFpsCaps) known |= c == cap;
   if (!known) return;
   ApplyFpsCap(cap);
-  if (FILE* f = std::fopen(FpsCapFile().string().c_str(), "w")) {
-    std::fprintf(f, "%d\n", cap);
-    std::fclose(f);
-  }
+  WriteFpsCapFile(cap);
   REXLOG_INFO("FPS cap: {}", cap ? std::to_string(cap) : std::string("off"));
 }
 
@@ -432,10 +439,7 @@ int CycleFpsCap() {
     if (kFpsCaps[i] == cur) { next = kFpsCaps[(i + 1) % std::size(kFpsCaps)]; break; }
   }
   ApplyFpsCap(next);
-  if (FILE* f = std::fopen(FpsCapFile().string().c_str(), "w")) {
-    std::fprintf(f, "%d\n", next);
-    std::fclose(f);
-  }
+  WriteFpsCapFile(next);
   REXLOG_INFO("FPS cap: {}", next ? std::to_string(next) : std::string("off"));
   return next;
 }

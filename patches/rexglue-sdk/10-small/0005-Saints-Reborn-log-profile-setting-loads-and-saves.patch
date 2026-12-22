@@ -1,0 +1,60 @@
+From c36c9ba952c815fba9cf35ff1256a2238b9fd0ed Mon Sep 17 00:00:00 2001
+From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:50:08 -0700
+Subject: [PATCH 5/6] Saints Reborn: log profile setting loads and saves
+
+Port of the logging in the v0.10 patch's src/system/xam/user_profile.cpp:
+"Profile load: <file> found/NOT FOUND" and "Profile save: <file> (N
+bytes)", for save and options problems. The v0.10 guard against a failed
+open is already in v0.15 (SaveSetting warns and returns).
+
+Not ported here: UserProfile::name() from xam_player_name with the
+reserved-name check (online_identity.cpp) and signin_state() from
+xam_signed_in_to_live. Both belong to the online layer (stage 5), as does
+the xam_notify.cpp "Live connection established" notification.
+---
+ src/xam/user_profile.cpp | 14 ++++++++++++--
+ 1 file changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/src/xam/user_profile.cpp b/src/xam/user_profile.cpp
+index bb33b780..4b65ba54 100644
+--- a/src/xam/user_profile.cpp
++++ b/src/xam/user_profile.cpp
+@@ -16,6 +16,7 @@
+ 
+ #include <rex/logging/log_category.h>
+ #include <rex/platform/file.h>
++#include <rex/string/text.h>
+ #include <rex/xam/content_manager.h>
+ #include <rex/xam/user_profile.h>
+ 
+@@ -127,7 +128,13 @@ void UserProfile::LoadSetting(UserProfile::Setting* setting) {
+     auto content_dir = content_->ResolveGameUserContentPath();
+     auto setting_id = std::format("{:08X}", setting->setting_id);
+     auto file_path = content_dir / setting_id;
+-    if (auto serialized_data = rex::platform::ReadHostFile(file_path)) {
++    auto serialized_data = rex::platform::ReadHostFile(file_path);
++    // Saints Reborn (v0.10 patch, user_profile.cpp): every profile setting
++    // file that is read or written shows in the log, for save and options
++    // problems.
++    REXSYS_INFO("Profile load: {} {}", rex::string::PathToUTF8(file_path),
++                serialized_data ? "found" : "NOT FOUND");
++    if (serialized_data) {
+       setting->Deserialize(*serialized_data);
+       setting->loaded_title_id = title_id_();
+     }
+@@ -148,7 +155,10 @@ void UserProfile::SaveSetting(UserProfile::Setting* setting) {
+     }
+     auto setting_id = std::format("{:08X}", setting->setting_id);
+     auto file_path = content_dir / setting_id;
+-    if (auto written = rex::platform::WriteHostFile(file_path, serialized_setting); !written) {
++    auto written = rex::platform::WriteHostFile(file_path, serialized_setting);
++    REXSYS_INFO("Profile save: {} ({} bytes){}", rex::string::PathToUTF8(file_path),
++                serialized_setting.size(), written ? "" : " - COULD NOT WRITE");
++    if (!written) {
+       REXSYS_WARN("profile setting is not saved, {}", written.error().message);
+     }
+   } else {
+-- 
+2.55.0.windows.5
+

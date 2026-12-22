@@ -65,7 +65,7 @@ and a global `wml` table:
 | `wml.set_look({sharpen, bloom, bloom_threshold, exposure, contrast, saturation, vibrance, filmic, temperature, tint, vignette, black_level, fxaa, anisotropic_filtering})` | Changes the finished picture (see the Modern Look mod for what each value does). `wml.set_look()` restores the original picture. Native mods: `set_look` in `wml.h`. |
 | `wml.mouse_look()` | Returns how far the mouse (or the controller's right stick) would have turned the camera since the last call, as `yaw, pitch` in radians (positive = right / up). For mods that steer a view themselves. |
 | `wml.on_frame(function)` | Calls the function once every frame. |
-| `wml.hook(addr, function(ctx) ... end)` | Replaces the game function at `addr`. |
+| `wml.hook(addr, function(ctx) ... end)` | Replaces the game function at `addr`. Raises an error if it can't be hooked (`wml.log` says why); call it with `pcall` to keep the rest of the script running then. |
 | `wml.setting(name, default)` | A value from the mod's `[settings]` (see Settings below). |
 | `wml.mod_name`, `wml.mod_folder` | This mod's name and folder. |
 
@@ -175,6 +175,86 @@ can also show plain text over the game with `overlay_text`. The example in
 `modding/examples/ExampleNative` is built by `setup.bat`; to build your own
 DLL, compile it as a 64-bit Windows DLL with any compiler and add
 `modding/include` to the include path.
+
+### Moving a mod to mod API 2 (SDK v0.15)
+
+The game on ReXGlue SDK v0.15 has mod API 2 (`WML_API_VERSION` in `wml.h`);
+the game on SDK v0.10 has mod API 1. Only code mods (DLLs) are affected.
+
+What changed:
+
+- The `WmlApi` table is the same in both: the same functions in the same
+  order, and the same `size`.
+- A `WmlContext` is the SDK's `PPCContext` (`rex/ppc/context.h`), and its
+  layout changed after `fpscr`: new fields, and the floating-point and vector
+  registers moved. `r0`-`r31` and `lr` stay where they were. This is why the
+  version went up.
+- The loader does not check the version. A DLL whose `wml_mod_init` returns
+  anything but 0 is unloaded, and `mods\wml.log` says "a mod built for another
+  version of the game refuses to start; this game has mod API 2". A mod built
+  for API 1 that checks `loader->version != WML_API_VERSION` refuses itself
+  this way.
+
+What to change depends on how the mod reaches the registers.
+
+**The mod only uses `WmlApi`** (`get_r`, `set_r`, `get_f`, `call` with the
+context its hook received, `guest_pointer` ...) and never includes
+`rex/ppc/context.h`. Its code doesn't depend on the SDK. Let the version check
+accept both games, and the same DLL runs on API 1 and API 2:
+
+```c
+/* Before: refuses every game but the one it was built for. */
+if (!loader || loader->version != WML_API_VERSION || loader->size < sizeof(WmlApi)) return 1;
+
+/* After: only WmlApi is used, and it is the same in mod API 1 and 2. */
+if (!loader || loader->version < 1 || loader->size < sizeof(WmlApi)) return 1;
+```
+
+Rebuilding against the new `wml.h` while keeping `!=` only moves the problem:
+that DLL then refuses the v0.10 game.
+
+**The mod uses `PPCContext` itself**: it includes `rex/ppc/context.h`, copies
+a `WmlContext` into its own `PPCContext` to call game functions, or reads
+fields such as `ctx->f1` directly. Rebuild it against the v0.15 SDK and keep
+`loader->version != WML_API_VERSION` (now 2), so an old build never runs on
+the new game and the new build never runs on the old one. Build it like
+`core/Zombies` in `project/CMakeLists.txt`: link `rex::sdk` from the SDK
+`setup.bat` installs in `build\sdk`, with the compiler `setup.bat` picked for
+the game (`CMAKE_CXX_COMPILER` in `build\game\CMakeCache.txt`; Visual Studio's own
+clang is too old for these headers). One DLL can't serve both games; ship one
+build per mod API.
+
+Other v0.15 changes a code mod may run into:
+
+- `rexruntime.dll` and `rexgpu-xenos.dll` are gone. The mod data channel
+  (`SrModSend`, `SrModPoll`, `SrModMyIp`) is exported by the game's exe now
+  (it sends over Epic when the online pack's `SaintsRebornOnline.dll` is
+  installed, else it reaches no one): look in `GetModuleHandleA(NULL)` first
+  and in `rexruntime.dll` for the old game, as `NetReady` in
+  `core/Zombies/zombies.cpp` does. For beams and the
+  picture look, use `overlay_beams` and `set_look` instead of the GPU DLL's
+  exports.
+- Addresses from 0xE0000000 up: on v0.10 their host address was
+  `base + address + 0x1000`, on v0.15 (Windows) it is `base + address`. Use
+  `guest_pointer` or the read and write functions, which are right on both,
+  instead of adding to `base` yourself.
+- With the second physical memory block (`runtime.physical_ext`, on by
+  default; see `docs/HOW_IT_WORKS.md`), 0xC0000000 to 0xDFFFFFFF is memory of
+  its own, not another view of the first 512 MB, on every PC (where the
+  graphics driver can't read it, nothing is put there). The co-op mod puts other players' clothing
+  and bodies there. Don't turn such a pointer into a physical address with
+  `& 0x1FFFFFFF`, or read it through 0xA0000000.
+- A mod that patches the game's x86 code itself (its own MinHook, byte
+  patterns in the exe) must be checked again: v0.15 recompiles the game code
+  differently. `hook` and `call` take Xbox 360 addresses and keep working.
+
+What does not need changing:
+
+- Lua script mods, patch scripts and file mods. The loader reads `ctx` for
+  Lua, and it is built with the game.
+- Game addresses: the Xbox 360 code is the same, so hook addresses, memory
+  addresses and structure offsets stay.
+- Calls through `WmlApi`, `mod.ini` and the mod folder layout.
 
 ## Bundled mods
 

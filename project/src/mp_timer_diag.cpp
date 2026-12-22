@@ -3,13 +3,13 @@
 // time left is below it), +44 beep interval, +48 beeps on. Logged every 2 s
 // while the timer runs, and whenever +36/+44/+48 change.
 #include "saintsrow_config.h"
+#include "sr_call_frame.h"
 #include "saintsrow_init.h"
 
 #include <chrono>
 #include <cstring>
 
-#include <rex/logging.h>
-#include <rex/ppc/function.h>
+#include <rex/logging/log_category.h>
 
 extern "C" void __imp__sub_821FD630(PPCContext& ctx, uint8_t* base);
 extern "C" void __imp__sub_826292D0(PPCContext& ctx, uint8_t* base);
@@ -29,7 +29,7 @@ PPC_FUNC(sub_821FD630) {
   const uint32_t warn = R32(base, t + 36), iv = R32(base, t + 44), on = base[t + 48], running = R32(base, t + 8);
   const auto now = std::chrono::steady_clock::now();
   if (running && (warn != last_warn || iv != last_iv || on != last_on || now - last_log > std::chrono::seconds(2))) {
-    rex::CallFrame f(ctx);
+    sr::CallFrame f(ctx);
     f.ctx.r3.u64 = t + 8;
     __imp__sub_826292D0(f.ctx, base);  // time left (ms)
     REXLOG_INFO("MP TIMER: left {} ms, warn below {} ms, beep every {} ms, beeps {}, mode {}", int32_t(f.ctx.r3.u32),

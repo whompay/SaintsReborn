@@ -13,6 +13,7 @@
 // discord_app_id.txt next to the exe overrides it).
 
 #include "discord_presence.h"
+#include "sr_online.h"
 
 #include <atomic>
 #include <chrono>
@@ -22,8 +23,7 @@
 #include <string>
 #include <thread>
 
-#include <rex/cvar.h>
-#include <rex/logging.h>
+#include <rex/logging/log_category.h>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -74,7 +74,7 @@ int CoopState() {
 void Describe(std::string& details, std::string& state) {
   const uint32_t player = Load32(0x8309ABECu);
   const bool creator = Load32(0x827B04D4u) == 1 || Load32(0x839E0DF8u) == 0x82FFB7BCu;
-  const std::string online = rex::cvar::GetFlagByName("online_session");
+  const std::string online = sr::OnlineValue("online_session");
   const int coop = CoopState();  // 1 hosting, 2 joined, 4 connected
   if (creator) {
     details = "Creating a character";

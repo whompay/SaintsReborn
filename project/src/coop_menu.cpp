@@ -5,7 +5,8 @@
 // jump table and moves the cursor with the generic list code): rows are added
 // after Quit Game - "Host Co-op" and "Join Co-op", or "End Co-op" / "Leave
 // Co-op" during a session. Rows past 3 are ignored by the game's A handler, so
-// ours are acted on here.
+// ours are acted on here. In an online (Epic) build Host Co-op goes online
+// (join code) and "Host Co-op (LAN)" hosts by IP for this network only.
 //
 // Main menu (built by sub_822852B0, 7 rows; its update sub_822861F0 keeps the
 // cursor at menu object +8 and dispatches A on it): "Join Co-op" is added as
@@ -14,12 +15,21 @@
 // state 0x8370DDB0 = 44, see kbm.cpp); once the picked save has loaded, the
 // co-op mod joins.
 //
+// "Quit Game" is the main menu's last row (with or without the co-op mod): the
+// Xbox game has none. It asks "Do you really want to quit?" (the game's own
+// QUIT_GAME_TEXT_SHORT, unused on the Xbox) in the same message dialog as the
+// code box, then closes the window the normal way (sr::RequestQuit).
+//
 // Both lists are finished with sub_8228CAD8; our rows are added right before
 // that (recognised by the return address), with the generic row adder
 // sub_8228BAB0 like the PC rows in options_menu.cpp.
 
 #include "coop_menu.h"
+#include "sr_call_frame.h"
+#include "sr_online.h"
+#include "sr_runtime.h"
 #include "online_players.h"
+#include "options_menu.h"
 #include "photo_mode.h"
 
 #include <sr_reserved_names.h>
@@ -37,11 +47,7 @@
 #include <string>
 #include <vector>
 
-#include <rex/cvar.h>
-#include <rex/hook.h>
-#include <rex/logging.h>
-#include <rex/ppc/function.h>
-#include <rex/system/kernel_state.h>
+#include <rex/logging/log_category.h>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -55,12 +61,15 @@ constexpr uint32_t kMainMenuDone = 0x822861B8u;      // return address of sub_82
 constexpr uint32_t kPlayer = 0x8309ABECu;
 constexpr uint32_t kActiveScreen = 0x839E0DF8u;
 
-enum Action { kHost, kJoin, kStop, kName, kZombies };
+enum Action { kHost, kJoin, kStop, kName, kZombies, kHostLan };
 // 0-3: rows of the pause menu's CO-OP tab (mixed case like the game's own
-// rows), 4: the tab's name, 5: the main menu row (upper case like its rows).
-const char* const kLabels[] = {"Host Co-op", "Join Co-op", "End Co-op", "Leave Co-op", "CO-OP", "JOIN CO-OP", "Photo Mode"};
-constexpr int kLabelCount = 7;
-constexpr int kTabLabel = 4, kMainLabel = 5, kPhotoLabel = 6;
+// rows), 4: the tab's name, 5: the main menu row (upper case like its rows),
+// 7: the CO-OP tab's direct host in an online build (Host Co-op is online there),
+// 8: the main menu's quit row.
+const char* const kLabels[] = {"Host Co-op", "Join Co-op", "End Co-op", "Leave Co-op", "CO-OP", "JOIN CO-OP", "Photo Mode",
+                               "Host Co-op (LAN)", "QUIT GAME"};
+constexpr int kLabelCount = 9;
+constexpr int kTabLabel = 4, kMainLabel = 5, kPhotoLabel = 6, kLanLabel = 7, kQuitLabel = 8;
 // Story pause menu > OPTIONS: "Photo Mode" after Quit Game (photo_mode.cpp). Its list row, -1 = none.
 int g_photo_row = -1;
 
@@ -115,6 +124,12 @@ std::vector<Action> g_pause_actions;
 constexpr uint32_t kMainMenuObject = 0x82816CC0u;  // the main menu screen
 constexpr int kMainJoinRow = 2;
 int g_main_row = -1;            // our row in the main menu list
+// QUIT GAME: always the last row, after the game's 7 rows (and JOIN CO-OP), so
+// the rows above keep their numbers. Its game row number is 7, one past the
+// game's own rows: the A handler's jump table only takes 0-6 (cmplwi 6, bgt in
+// sub_822861F0), so the game ignores A on it, and ListRow / GameRow below map
+// it like any row after ours.
+int g_quit_row = -1;
 uint32_t g_main_object = 0;
 uint16_t g_main_cursor_before = 0;
 
@@ -142,13 +157,18 @@ std::string g_typed;
 bool g_typed_changed = false;
 bool g_name_changed = false;  // rebuild the CO-OP tab (new name row text)
 bool g_key_was_down[256] = {};
-enum class DialogFor { kNone, kPause, kMainMenu, kName, kFriend } g_dialog_for = DialogFor::kNone;
+enum class DialogFor { kNone, kPause, kMainMenu, kName, kFriend, kQuit } g_dialog_for = DialogFor::kNone;
+// Controller buttons while the dialog is open (kbm.cpp, sr::CoopDialogPad) and
+// at the last poll; the Quit Game box takes A / B from them.
+constexpr uint16_t kPadA = 0x1000, kPadB = 0x2000;
+std::atomic<uint16_t> g_dialog_pad{0};
+uint16_t g_dialog_pad_was = 0;
 
 // From the pause menu, hosting / joining starts once the game runs again
 // (hosting online right away with the pause menu up crashed): the pause
 // menu is closed with a short Start press (sent by kbm.cpp), then the action
 // runs when no menu is open (or after 4 s regardless).
-int g_resume_action = 0;  // 1 host, 2 join, 3 photo mode (it starts itself once the menu is gone)
+int g_resume_action = 0;  // 1 host, 2 join, 3 photo mode (it starts itself once the menu is gone), 4 host LAN
 std::string g_resume_code;
 std::chrono::steady_clock::time_point g_resume_since{};
 bool g_resume_clock = false;
@@ -159,7 +179,7 @@ void StartAfterResume(int action, const std::string& code) {
   g_resume_clock = false;
 }
 
-uint8_t* Host(uint8_t* base, uint32_t a) { return base + a + (a >= 0xE0000000u ? 0x1000u : 0u); }
+uint8_t* Host(uint8_t* base, uint32_t a) { return base + a + SrHostOffset(a); }
 uint32_t R32(uint8_t* base, uint32_t a) {
   uint32_t v;
   std::memcpy(&v, Host(base, a), 4);
@@ -197,6 +217,13 @@ int CoopState() {
 }
 void CoopHost() {
   if (auto f = CoopFunction<void (*)()>("WhompaysCoopHost")) f();
+}
+// Host Co-op (LAN): in an online (Epic) build, where Host Co-op goes online,
+// a direct host that only this network can join (a co-op without the export:
+// no row).
+bool CoopHasLan() { return (CoopState() & 8) && CoopFunction<void (*)()>("WhompaysCoopHostLan"); }
+void CoopHostLan() {
+  if (auto f = CoopFunction<void (*)()>("WhompaysCoopHostLan")) f();
 }
 void CoopStop() {
   if (auto f = CoopFunction<void (*)()>("WhompaysCoopStop")) f();
@@ -240,7 +267,7 @@ std::string CoopLastJoin() {
 // cvar xam_player_name at start): the name other players see in co-op, System
 // Link and the Xbox Live menus. Up to 15 characters.
 std::string PlayerName() {
-  std::string n = rex::cvar::GetFlagByName("xam_player_name");
+  std::string n = sr::PlayerName();
   return n;
 }
 // Reserved names ("Whompay" and look-alikes, sr_reserved_names.h) only on
@@ -258,8 +285,9 @@ std::string NameRowText() {
   const std::string name = PlayerName();
   return "Player Name: " + (name.empty() ? std::string("(not set)") : name);
 }
-void SetPlayerName(const std::string& name) {
-  rex::cvar::SetFlagByName("xam_player_name", name);
+void SetPlayerName(const std::string& typed) {
+  const std::string name = typed.substr(0, 15);
+  sr::SetPlayerName(name);
   if (FILE* f = std::fopen("player_name.txt", "wb")) {
     std::fwrite(name.data(), 1, name.size(), f);
     std::fclose(f);
@@ -320,7 +348,7 @@ std::string MinPlayersRowText() {
 
 bool EnsureTexts(uint8_t* base) {
   if (g_text[0]) return true;
-  const uint32_t block = REX_KERNEL_STATE()->memory()->SystemHeapAlloc(256 + kInfoChars * 14);
+  const uint32_t block = sr::SystemHeapAlloc(256 + kInfoChars * 14);
   if (!block) return false;
   g_info_text = block + 256;
   W16(base, g_info_text, 0);
@@ -347,7 +375,7 @@ bool EnsureTexts(uint8_t* base) {
 }
 
 bool GuestBool(PPCContext& parent, uint8_t* base, void (*fn)(PPCContext&, uint8_t*), uint32_t arg) {
-  rex::CallFrame frame(parent);
+  sr::CallFrame frame(parent);
   frame.ctx.r3.u64 = arg;
   fn(frame.ctx, base);
   return (frame.ctx.r3.u32 & 0xFF) != 0;
@@ -470,6 +498,79 @@ int PollTyping() {
   return 0;
 }
 
+// The Quit Game box: 1 for Enter / Y / the controller's A, -1 for Esc /
+// Backspace / N / B, 0 otherwise. Only new presses count (the A that picked
+// the row must be let go first).
+int PollConfirm() {
+  const uint16_t pad = g_dialog_pad.load();
+  const uint16_t pad_pressed = uint16_t(pad & ~g_dialog_pad_was);
+  g_dialog_pad_was = pad;
+  int r = (pad_pressed & kPadA) ? 1 : (pad_pressed & kPadB) ? -1 : 0;
+  if (!WindowFocused()) {
+    for (int vk = 0; vk < 256; ++vk) g_key_was_down[vk] = KeyDown(vk);
+    return r;
+  }
+  // Every key is polled each time, so all of them track their presses.
+  const bool enter = Pressed(VK_RETURN), y = Pressed('Y');
+  const bool esc = Pressed(VK_ESCAPE), back = Pressed(VK_BACK), n = Pressed('N');
+  if (enter || y) r = 1;
+  else if (esc || back || n) r = -1;
+  return r;
+}
+
+// The game's text for a string table key (UTF-16BE), or 0. The game looks
+// texts up with sub_8251F318(table 0x83E87D30, hash of the key), usually
+// through sub_8251EBC8(key): an open-addressed table (+8 entries of 8 bytes:
+// hash, text; +12 entry count), only once the strings are loaded (byte
+// 0x837100B3). The hash (sub_82637B58) is a CRC over the key's bytes with the
+// table the game builds at 0x82AB5060.
+uint32_t GameText(uint8_t* base, const char* key) {
+  constexpr uint32_t kStringTable = 0x83E87D30u, kHashTable = 0x82AB5060u;
+  if (!Host(base, 0x837100B3u)[0] || !R32(base, kHashTable + 4)) return 0;
+  uint32_t hash = 0;
+  for (const char* c = key; *c; ++c) hash = R32(base, kHashTable + ((uint8_t(*c) ^ hash) & 0xFF) * 4) ^ (hash >> 8);
+  const uint32_t entries = R32(base, kStringTable + 8), count = R32(base, kStringTable + 12);
+  if (!entries || !count) return 0;
+  uint32_t i = hash % count;
+  for (uint32_t n = 0; n < count; ++n, i = (i + 1) % count) {
+    const uint32_t e = entries + i * 8;
+    if (R32(base, e) == hash) return R32(base, e + 4);
+    if (!R32(base, e + 4)) return 0;
+  }
+  return 0;
+}
+
+// The Quit Game box's text in the game's own words where it has them
+// (QUIT_GAME_TEXT_SHORT, CONTROL_YES / CONTROL_NO), with the A / B button
+// characters like the code box.
+void WriteQuitBody(uint8_t* base) {
+  std::vector<uint16_t> body;
+  const auto add_ascii = [&](const char* s) {
+    for (; *s; ++s) body.push_back(uint16_t(uint8_t(*s)));
+  };
+  const auto add_game = [&](const char* key, const char* fallback) {
+    const uint32_t t = GameText(base, key);
+    if (!t || !R16(base, t)) {
+      add_ascii(fallback);
+      return;
+    }
+    for (uint32_t i = 0; i < 160; ++i) {
+      const uint16_t c = R16(base, t + i * 2);
+      if (!c) break;
+      body.push_back(c);
+    }
+  };
+  add_game("QUIT_GAME_TEXT_SHORT", "Do you really want to quit?");
+  add_ascii("\n\n\x7F ");
+  add_game("CONTROL_YES", "YES");
+  add_ascii("     \x81 ");
+  add_game("CONTROL_NO", "NO");
+  const uint32_t room = kTextSize / 2 - 1;
+  if (body.size() > room) body.resize(room);
+  for (size_t i = 0; i < body.size(); ++i) W16(base, g_dialog_text + uint32_t(i) * 2, body[i]);
+  W16(base, g_dialog_text + uint32_t(body.size()) * 2, 0);
+}
+
 void ShowDialog(PPCContext& ctx, uint8_t* base, DialogFor why);
 
 }  // namespace
@@ -482,7 +583,7 @@ namespace {
 void ShowDialog(PPCContext& ctx, uint8_t* base, DialogFor why) {
   if (g_dialog_state != DialogState::kClosed) return;
   if (!g_dialog) {
-    const uint32_t block = REX_KERNEL_STATE()->memory()->SystemHeapAlloc(kDialogSize + kTitleSize + kTextSize);
+    const uint32_t block = sr::SystemHeapAlloc(kDialogSize + kTitleSize + kTextSize);
     if (!block) return;
     g_dialog = block;
     g_dialog_title = block + kDialogSize;
@@ -498,7 +599,7 @@ void ShowDialog(PPCContext& ctx, uint8_t* base, DialogFor why) {
   g_dialog_for = why;
   if (why == DialogFor::kName) {
     g_typed = PlayerName().substr(0, 15);
-  } else if (why == DialogFor::kFriend) {
+  } else if (why == DialogFor::kFriend || why == DialogFor::kQuit) {
     g_typed.clear();
   } else {
     g_typed = CoopLastJoin();
@@ -507,13 +608,22 @@ void ShowDialog(PPCContext& ctx, uint8_t* base, DialogFor why) {
   }
   g_typed_changed = false;
   WriteText(base, g_dialog_title,
-            why == DialogFor::kName ? "PLAYER NAME" : why == DialogFor::kFriend ? "ADD FRIEND" : "JOIN CO-OP", kTitleSize);
-  WriteText(base, g_dialog_text, DialogBody(), kTextSize);
+            why == DialogFor::kName     ? "PLAYER NAME"
+            : why == DialogFor::kFriend ? "ADD FRIEND"
+            : why == DialogFor::kQuit   ? "QUIT GAME"
+                                        : "JOIN CO-OP",
+            kTitleSize);
+  if (why == DialogFor::kQuit) WriteQuitBody(base);
+  else WriteText(base, g_dialog_text, DialogBody(), kTextSize);
   for (int vk = 0; vk < 256; ++vk) g_key_was_down[vk] = KeyDown(vk);
+  // Controller buttons held now don't count (all count as held until
+  // kbm.cpp reports them again).
+  g_dialog_pad.store(0xFFFF);
+  g_dialog_pad_was = 0xFFFF;
   g_dialog_for = why;
   g_dialog_state = DialogState::kOpen;
   g_dialog_open.store(true);
-  rex::CallFrame frame(ctx);
+  sr::CallFrame frame(ctx);
   frame.ctx.r3.u64 = g_dialog;
   frame.ctx.r4.u64 = 0;
   __imp__sub_8229B6C8(frame.ctx, base);
@@ -530,7 +640,7 @@ extern "C" void __imp__sub_822B7D68(PPCContext& ctx, uint8_t* base);
 
 namespace {
 void AddRow(PPCContext& ctx, uint8_t* base, uint32_t text, bool selectable = true) {
-  rex::CallFrame frame(ctx);
+  sr::CallFrame frame(ctx);
   frame.ctx.r3.u64 = text;
   frame.ctx.r4.u64 = 0;  // plain text row
   frame.ctx.r5.u64 = 0;
@@ -595,7 +705,7 @@ uint16_t GameRow(uint16_t list_row) {
 }
 
 void Select(PPCContext& ctx, uint8_t* base, uint32_t row) {
-  rex::CallFrame frame(ctx);
+  sr::CallFrame frame(ctx);
   frame.ctx.r3.u64 = row;
   __imp__sub_8228BE98(frame.ctx, base);
 }
@@ -636,9 +746,9 @@ PPC_FUNC(sub_8228CAD8) {
       g_mp_name_row = int(R16(base, menu + 58));
       AddRow(ctx, base, g_name_text);
       // (Players to Start is in the lobby's GAME list only.)
-      // Friends (runtime eos_lan.cpp): this player's code, and Add Friend.
-      rex::cvar::SetFlagByName("online_wanted", "true");
-      g_code_shown = rex::cvar::GetFlagByName("online_friend_code");
+      // Friends (online/eos_lan.cpp): this player's code, and Add Friend.
+      sr::SetOnlineValue("online_wanted", "true");
+      g_code_shown = sr::OnlineValue("online_friend_code");
       WriteText(base, g_code_text,
                 "Friend Code: " + (g_code_shown.empty() ? std::string("connecting...") : g_code_shown), kInfoChars * 2);
       AddRow(ctx, base, g_code_text, false);
@@ -653,20 +763,29 @@ PPC_FUNC(sub_8228CAD8) {
     g_mp_reselect_minp = false;
     return;
   }
-  if (lr == kMainMenuDone && CoopLoaded()) {
+  if (lr == kMainMenuDone) {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     const uint32_t menu = R32(base, kMenuPointer);
+    g_quit_row = -1;
     if (menu && EnsureTexts(base)) {
-      const int first = int(R16(base, menu + 58));
-      AddRow(ctx, base, g_text[kMainLabel]);
-      if (MoveLastRow(base, menu, first, kMainJoinRow)) g_main_row = kMainJoinRow;
-      else g_main_row = first;
+      if (CoopLoaded()) {
+        const int first = int(R16(base, menu + 58));
+        AddRow(ctx, base, g_text[kMainLabel]);
+        if (MoveLastRow(base, menu, first, kMainJoinRow)) g_main_row = kMainJoinRow;
+        else g_main_row = first;
+      }
+      // QUIT GAME, last.
+      const int row = int(R16(base, menu + 58));
+      AddRow(ctx, base, g_text[kQuitLabel]);
+      if (int(R16(base, menu + 58)) == row + 1) g_quit_row = row;
     }
   }
   __imp__sub_8228CAD8(ctx, base);
-  if (lr == kMainMenuDone && g_main_row >= 0) {
+  if (lr == kMainMenuDone && (g_main_row >= 0 || g_quit_row >= 0)) {
     // The builder put the cursor on the game's remembered row before ours
-    // was there: put it on the same row in the new order.
+    // were there (sub_8228BE98 ignores a row past the end, so a cursor left
+    // on QUIT GAME went back to the top): put it on the same row in the new
+    // order.
     const uint32_t object = g_main_object ? g_main_object : kMainMenuObject;
     Select(ctx, base, ListRow(R16(base, object + 8)));
   }
@@ -687,11 +806,11 @@ namespace {
 bool CoopTabOn(uint8_t* base) { return Host(base, kMultiplayerFlag)[0] == 0 && CoopLoaded(); }
 
 void Call0(PPCContext& parent, uint8_t* base, void (*fn)(PPCContext&, uint8_t*)) {
-  rex::CallFrame frame(parent);
+  sr::CallFrame frame(parent);
   fn(frame.ctx, base);
 }
 void Call1(PPCContext& parent, uint8_t* base, void (*fn)(PPCContext&, uint8_t*), uint64_t r3) {
-  rex::CallFrame frame(parent);
+  sr::CallFrame frame(parent);
   frame.ctx.r3.u64 = r3;
   fn(frame.ctx, base);
 }
@@ -705,7 +824,7 @@ void BuildCoopTab(PPCContext& ctx, uint8_t* base) {
   W32(base, 0x82FFE3E0u, 0x8203C19Cu);  // as OPTIONS in the story (no subtitle)
   Host(base, 0x82FFE3DCu)[0] = 0;
   {
-    rex::CallFrame frame(ctx);
+    sr::CallFrame frame(ctx);
     frame.ctx.r3.u64 = 0;
     frame.ctx.r4.u64 = 0;
     frame.ctx.r5.u64 = 0;
@@ -718,6 +837,7 @@ void BuildCoopTab(PPCContext& ctx, uint8_t* base) {
   const int s = CoopState();
   g_pause_actions.clear();
   if (s & 3) g_pause_actions = {kStop};
+  else if (CoopHasLan()) g_pause_actions = {kHost, kHostLan, kJoin};
   else g_pause_actions = {kHost, kJoin};
   // Player name row (only while no session: the name is sent when joining).
   if (!(s & 3)) g_pause_actions.push_back(kName);
@@ -733,7 +853,7 @@ void BuildCoopTab(PPCContext& ctx, uint8_t* base) {
       AddRow(ctx, base, g_name_text);
       continue;
     }
-    AddRow(ctx, base, g_text[a == kHost ? 0 : a == kJoin ? 1 : (s & 1) ? 2 : 3]);
+    AddRow(ctx, base, g_text[a == kHost ? 0 : a == kHostLan ? kLanLabel : a == kJoin ? 1 : (s & 1) ? 2 : 3]);
   }
   // During a session: the join code / IP (and whether the other player is
   // in) as a greyed row under End Co-op.
@@ -746,7 +866,7 @@ void BuildCoopTab(PPCContext& ctx, uint8_t* base) {
     float f;
     const uint32_t bits = R32(base, 0x820875ECu);
     std::memcpy(&f, &bits, 4);
-    rex::CallFrame frame(ctx);
+    sr::CallFrame frame(ctx);
     frame.ctx.r3.u64 = 0xFFFFFFFFFFFFFFFFull;
     frame.ctx.r4.u64 = 0xFFFFFFFFFFFFFFFFull;
     frame.ctx.r6.u64 = 1;
@@ -788,15 +908,16 @@ void UpdateCoopTab(PPCContext& ctx, uint8_t* base) {
         if (row >= 0 && row < int(g_pause_actions.size()) &&
             Host(base, menu + 64 + uint32_t(g_pause_first + row))[0]) {
           const Action a = g_pause_actions[size_t(row)];
-          REXLOG_INFO("Co-op menu: {}", a == kHost ? "host" : a == kJoin ? "join" : a == kName ? "name" : a == kZombies ? "zombies" : "end");
+          REXLOG_INFO("Co-op menu: {}", a == kHost ? "host" : a == kHostLan ? "host LAN" : a == kJoin ? "join" : a == kName ? "name" : a == kZombies ? "zombies" : "end");
           {
-            rex::CallFrame frame(ctx);
+            sr::CallFrame frame(ctx);
             frame.ctx.r3.u64 = R32(base, 0x827B05B8u);  // the menu's select sound
             frame.ctx.r4.u64 = 1;
             frame.ctx.r5.u64 = 1;
             __imp__sub_82287FC0(frame.ctx, base);
           }
           if (a == kHost) StartAfterResume(1, {});
+          else if (a == kHostLan) StartAfterResume(4, {});
           else if (a == kStop) {
             CoopStop();
             W32(base, kMenuRequested, kCoopId);  // build the tab again (Host / Join)
@@ -832,7 +953,7 @@ PPC_FUNC(sub_822903E8) {
   if (!EnsureTexts(base)) return;
   for (uint32_t i = 0; i < 4; ++i)
     W32(base, kMenuTable + kCoopId * 16 + i * 4, R32(base, kMenuTable + kOptionsId * 16 + i * 4));
-  rex::CallFrame frame(ctx);
+  sr::CallFrame frame(ctx);
   frame.ctx.r3.u64 = g_text[kTabLabel];
   frame.ctx.r4.u64 = 0;
   frame.ctx.r5.u64 = kCoopId;
@@ -864,7 +985,7 @@ PPC_FUNC(sub_822B7D68) {
     if (menu && int(R16(base, menu + 62)) == g_photo_row && g_photo_row < int(R16(base, menu + 58)) &&
         Host(base, menu + 64 + uint32_t(g_photo_row))[0] && ConfirmPressed(ctx, base)) {
       {
-        rex::CallFrame frame(ctx);
+        sr::CallFrame frame(ctx);
         frame.ctx.r3.u64 = R32(base, 0x827B05B8u);  // the menu's select sound
         frame.ctx.r4.u64 = 1;
         frame.ctx.r5.u64 = 1;
@@ -911,7 +1032,7 @@ PPC_FUNC(sub_82349018) {
         g_name_changed = false;
         g_mp_reselect = true;
         W32(base, kMenuRequested, kMpOptionsId);  // build the list again (new name)
-      } else if (rex::cvar::GetFlagByName("online_friend_code") != g_code_shown) {
+      } else if (sr::OnlineValue("online_friend_code") != g_code_shown) {
         W32(base, kMenuRequested, kMpOptionsId);  // the friend code arrived: show it
       } else if (g_mp_minp_row >= 0 && R16(base, menu + 62) == uint16_t(g_mp_minp_row) &&
                  MainConfirmPressed(ctx, base)) {
@@ -922,7 +1043,7 @@ PPC_FUNC(sub_82349018) {
         SetMinPlayers(v);
         ApplyMinPlayers(base);
         {
-          rex::CallFrame frame(ctx);
+          sr::CallFrame frame(ctx);
           frame.ctx.r3.u64 = R32(base, 0x827B05B8u);  // the menu's select sound
           frame.ctx.r4.u64 = 1;
           frame.ctx.r5.u64 = 1;
@@ -935,7 +1056,7 @@ PPC_FUNC(sub_82349018) {
       } else if (g_mp_add_row >= 0 && R16(base, menu + 62) == uint16_t(g_mp_add_row) && MainConfirmPressed(ctx, base)) {
         REXLOG_INFO("Co-op menu: add friend (multiplayer options)");
         {
-          rex::CallFrame frame(ctx);
+          sr::CallFrame frame(ctx);
           frame.ctx.r3.u64 = R32(base, 0x827B05B8u);  // the menu's select sound
           frame.ctx.r4.u64 = 1;
           frame.ctx.r5.u64 = 1;
@@ -946,7 +1067,7 @@ PPC_FUNC(sub_82349018) {
       } else if (R16(base, menu + 62) == uint16_t(g_mp_name_row) && MainConfirmPressed(ctx, base)) {
         REXLOG_INFO("Co-op menu: name (multiplayer options)");
         {
-          rex::CallFrame frame(ctx);
+          sr::CallFrame frame(ctx);
           frame.ctx.r3.u64 = R32(base, 0x827B05B8u);  // the menu's select sound
           frame.ctx.r4.u64 = 1;
           frame.ctx.r5.u64 = 1;
@@ -1009,7 +1130,7 @@ uint32_t g_lobby_selectors_menu = 0;
 bool EnsureLobbyItems(uint8_t* base) {
   for (auto& sel : g_lobby_selectors) {
     if (sel.item) continue;
-    const uint32_t block = REX_KERNEL_STATE()->memory()->SystemHeapAlloc(kSelectorSize + 64 + uint32_t(sel.choices.size()) * 16);
+    const uint32_t block = sr::SystemHeapAlloc(kSelectorSize + 64 + uint32_t(sel.choices.size()) * 16);
     if (!block) return false;
     sel.item = block;
     sel.label_text = block + kSelectorSize;
@@ -1049,7 +1170,7 @@ PPC_FUNC(sub_82399828) {
     if (row >= 64) break;
     BuildLobbyItem(base, sel);
     W32(base, kLobbyRowTypes + uint32_t(row) * 4, 3);
-    rex::CallFrame frame(ctx);
+    sr::CallFrame frame(ctx);
     frame.ctx.r3.u64 = sel.label_text;
     frame.ctx.r4.u64 = sel.item;
     frame.ctx.r5.u64 = 0;
@@ -1110,7 +1231,7 @@ void ShowZombieMode(uint8_t* base, bool on) {
   const uint32_t i = R32(base, g_mode_item + 788);
   if (on) {
     if (!g_zombies_label) {
-      g_zombies_label = REX_KERNEL_STATE()->memory()->SystemHeapAlloc(32);
+      g_zombies_label = sr::SystemHeapAlloc(32);
       if (!g_zombies_label) return;
       WriteText(base, g_zombies_label, "Zombies", 32);
     }
@@ -1282,7 +1403,7 @@ PPC_FUNC(sub_823963D0) {
         if (sel.row < 0 || int(R16(base, menu + 58)) <= sel.row) continue;
         if (RowItemAt(base, menu, sel.row) != sel.item) continue;  // a sub page uses the list now
         if (cursor == sel.row && (left || right)) {
-          rex::CallFrame frame(ctx);
+          sr::CallFrame frame(ctx);
           frame.ctx.r3.u64 = sel.item;
           frame.ctx.r4.u64 = 1;
           if (left) __imp__sub_82292CC8(frame.ctx, base);
@@ -1325,7 +1446,7 @@ uint32_t ZombieText(uint8_t* base, int which) {
       "Zombies: Survive the rounds - every hit on a zombie earns points!"};
   if (!texts[which]) {
     const uint32_t size = uint32_t(std::strlen(kTexts[which]) + 1) * 2;
-    texts[which] = REX_KERNEL_STATE()->memory()->SystemHeapAlloc(size);
+    texts[which] = sr::SystemHeapAlloc(size);
     if (texts[which]) WriteText(base, texts[which], kTexts[which], size * 2);
   }
   return texts[which];
@@ -1342,7 +1463,7 @@ uint32_t DynamicText(uint8_t* base, int slot, const std::string& text) {
   static std::string shown[4];
   constexpr uint32_t kChars = 64;
   if (slot < 0 || slot >= 4) return 0;
-  if (!buf[slot]) buf[slot] = REX_KERNEL_STATE()->memory()->SystemHeapAlloc(kChars * 2);
+  if (!buf[slot]) buf[slot] = sr::SystemHeapAlloc(kChars * 2);
   if (!buf[slot]) return 0;
   if (shown[slot] != text) {
     WriteText(base, buf[slot], text.substr(0, kChars - 1).c_str(), kChars * 2);
@@ -1413,8 +1534,16 @@ bool sr::CoopMainMenuPre(PPCContext& ctx, uint8_t* base) {
     return true;
   }
   const uint32_t menu = R32(base, kMenuPointer);
-  if (g_main_row < 0 || !g_main_object || !menu || g_main_row >= int(R16(base, menu + 58))) return false;
+  if (!g_main_object || !menu) return false;
+  const int rows = int(R16(base, menu + 58));
   const uint16_t cursor = R16(base, menu + 62);
+  // QUIT GAME: the game ignores A on it (its row number is past its own).
+  if (g_quit_row >= 0 && g_quit_row < rows && cursor == uint16_t(g_quit_row) && !g_dialog_open.load() &&
+      MainConfirmPressed(ctx, base)) {
+    REXLOG_INFO("Main menu: Quit Game");
+    ShowDialog(ctx, base, DialogFor::kQuit);
+  }
+  if (g_main_row < 0 || g_main_row >= rows) return false;
   // The game's A handler reads its own row number (it skips 0xFFFF, ours).
   W16(base, g_main_object + 8, GameRow(cursor));
   g_main_cursor_before = cursor;
@@ -1498,7 +1627,7 @@ void SoloStartPoll(uint8_t* base) {
       next_merge = now + std::chrono::seconds(2);
       using MergeFn = int (*)();
       static const MergeFn merge = [] {
-        HMODULE m = GetModuleHandleW(L"rexruntime.dll");
+        HMODULE m = GetModuleHandleW(nullptr);
         return m ? reinterpret_cast<MergeFn>(GetProcAddress(m, "SrMatchmakingMerge")) : nullptr;
       }();
       if (merge && merge()) return;
@@ -1612,9 +1741,10 @@ void sr::CoopMenuPoll(uint8_t* base) {
     const bool menu_open = R32(base, kActiveScreen) != 0;
     if ((!menu_open && ms >= 400) || ms >= 4000) {
       REXLOG_INFO("Co-op menu: {} ({} ms after leaving the menu, menu {})",
-                  g_resume_action == 1 ? "hosting" : g_resume_action == 2 ? "joining" : "photo mode", ms,
+                  g_resume_action == 1 ? "hosting" : g_resume_action == 4 ? "hosting on the LAN" : g_resume_action == 2 ? "joining" : "photo mode", ms,
                   menu_open ? "still open" : "closed");
       if (g_resume_action == 1) CoopHost();
+      else if (g_resume_action == 4) CoopHostLan();
       else if (g_resume_action == 2) CoopJoin(g_resume_code);
       else if (g_resume_action == 3) sr::photo::MenuGone();
       g_resume_action = 0;
@@ -1645,11 +1775,17 @@ bool sr::CoopDialogOpen() { return g_dialog_open.load(); }
 
 namespace {
 void DialogDone(bool ok) {
+  if (g_dialog_for == DialogFor::kQuit) {
+    REXLOG_INFO("Main menu: quit {}", ok ? "confirmed, closing the window" : "cancelled");
+    g_dialog_for = DialogFor::kNone;
+    if (ok) sr::RequestQuit();
+    return;
+  }
   std::string code;
   for (char c : g_typed)
     if (c != ' ') code += c;
   if (g_dialog_for == DialogFor::kFriend) {
-    if (ok && !code.empty()) rex::cvar::SetFlagByName("online_friend_add", code);
+    if (ok && !code.empty()) sr::SetOnlineValue("online_friend_add", code);
     REXLOG_INFO("Co-op menu: friend code box {}", ok && !code.empty() ? "sent" : "cancelled");
     g_dialog_for = DialogFor::kNone;
     return;
@@ -1695,7 +1831,7 @@ PPC_FUNC(sub_8229F288) {
     return;
   }
   if (g_dialog_state == DialogState::kOpen) {
-    const int r = PollTyping();
+    const int r = g_dialog_for == DialogFor::kQuit ? PollConfirm() : PollTyping();
     if (g_typed_changed) {
       g_typed_changed = false;
       // Wrap the new text again, keeping the box shown as it is.
@@ -1703,7 +1839,7 @@ PPC_FUNC(sub_8229F288) {
       std::memcpy(&fade, Host(base, object + 600), 4);
       const uint8_t shown = Host(base, object + 597)[0];
       WriteText(base, g_dialog_text, DialogBody(), kTextSize);
-      rex::CallFrame frame(ctx);
+      sr::CallFrame frame(ctx);
       frame.ctx.r3.u64 = object;
       __imp__sub_8229EF58(frame.ctx, base);
       std::memcpy(Host(base, object + 600), &fade, 4);
@@ -1722,10 +1858,14 @@ PPC_FUNC(sub_8229F288) {
 
 void DialogReleasePoll() {
   std::lock_guard<std::recursive_mutex> lock(g_mutex);
-  // Menus get the keyboard back once Enter / Esc are let go (or they would
-  // take the same press).
-  if (g_dialog_state == DialogState::kWaitRelease && !KeyDown(VK_RETURN) && !KeyDown(VK_ESCAPE)) {
+  // Menus get the keyboard back once Enter / Esc (and Backspace, the
+  // controller's A / B: the Quit Game box takes those) are let go (or they
+  // would take the same press).
+  if (g_dialog_state == DialogState::kWaitRelease && !KeyDown(VK_RETURN) && !KeyDown(VK_ESCAPE) &&
+      !KeyDown(VK_BACK) && (g_dialog_pad.load() & (kPadA | kPadB)) == 0) {
     g_dialog_state = DialogState::kClosed;
     g_dialog_open.store(false);
   }
 }
+
+void sr::CoopDialogPad(uint16_t buttons) { g_dialog_pad.store(buttons); }

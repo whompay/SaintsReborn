@@ -9,6 +9,7 @@
 // object +8 (position) and object +20 (rotation)).
 
 #include <algorithm>
+#include "physical_ext.h"
 #include <cmath>
 #include <atomic>
 #include <cstring>
@@ -21,9 +22,8 @@
 #include "saintsrow_config.h"
 #include "saintsrow_init.h"
 
-#include <rex/logging.h>
-#include <rex/ppc/function.h>
-#include <rex/ppc/intrinsics.h>
+#include <rex/logging/log_category.h>
+#include <format>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -450,7 +450,7 @@ void Census(uint8_t* base, double sec, uint64_t frames, double avg_ms, double ma
     }
   }
   std::string ts;
-  for (auto& [t, c] : types) ts += fmt::format(" {}:{}", t, c);
+  for (auto& [t, c] : types) ts += std::format(" {}:{}", t, c);
   static int lines = 0;
   if (lines++ < 2000)
     REXLOG_INFO("POP CENSUS 10 s: {:.1f} fps, frame avg {:.2f} max {:.2f} ms | objects live {}: people {} (<30 m {} <60 m {} <120 m {}) "
@@ -494,9 +494,9 @@ void ThreadCensus(uint64_t frames) {
       tc.t = (uint64_t(k.dwHighDateTime) << 32 | k.dwLowDateTime) + (uint64_t(u.dwHighDateTime) << 32 | u.dwLowDateTime);
       auto it = g_threads.find(te.th32ThreadID);
       tc.name = it != g_threads.end() ? it->second.name : ThreadName(h);
-      if (tc.name.empty()) tc.name = fmt::format("tid{:X}", te.th32ThreadID);
+      if (tc.name.empty()) tc.name = std::format("tid{:X}", te.th32ThreadID);
       if (it != g_threads.end() && frames && tc.t >= it->second.t)
-        rows.emplace_back(double(tc.t - it->second.t) / 10000.0 / double(frames), tc.name + fmt::format("[{:X}]", te.th32ThreadID));
+        rows.emplace_back(double(tc.t - it->second.t) / 10000.0 / double(frames), tc.name + std::format("[{:X}]", te.th32ThreadID));
       now[te.th32ThreadID] = tc;
     }
     CloseHandle(h);
@@ -507,7 +507,7 @@ void ThreadCensus(uint64_t frames) {
   double total = 0;
   for (auto& r : rows) total += r.first;
   std::string line;
-  for (size_t i = 0; i < rows.size() && i < 10; ++i) line += fmt::format(" | {} {:.2f}", rows[i].second, rows[i].first);
+  for (size_t i = 0; i < rows.size() && i < 10; ++i) line += std::format(" | {} {:.2f}", rows[i].second, rows[i].first);
   static int lines = 0;
   if (!rows.empty() && lines++ < 2000) REXLOG_INFO("POP CPU 10 s per frame (ms): all threads {:.2f}{}", total, line);
 }

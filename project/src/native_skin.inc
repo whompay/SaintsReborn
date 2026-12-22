@@ -100,7 +100,7 @@ PPC_FUNC(sub_82232D48) {
     using namespace native_skin;
     const int mode = Mode();
     if (mode == 0) { __imp__sub_82232D48(ctx, base); return; }
-    ctx.fpscr.disableFlushMode();
+    ctx.fpscr.DisableFlushMode();
     if (mode == 2) {
         static thread_local uint32_t tick = 0;
         if ((++tick & 31) == 0) {

@@ -6,7 +6,12 @@
 
 namespace native_renderer_bridge {
 
-// Stable, pointer-free ABI shared with rexgpu-xenos.dll (SDK include/rex/graphics/native_frame_bridge.h,
+// The SDK's D3D12 GPU driver module, which exports the bridge intake (rexglue v0.15; rexgpu-xenos.dll before v0.11).
+// Every RexNativeRenderer* entry point is looked up in it with GetProcAddress; a missing one leaves the emulated path
+// unchanged.
+inline constexpr wchar_t kGpuModule[] = L"rexgpu-xenos-d3d12.dll";
+
+// Stable, pointer-free ABI shared with rexgpu-xenos-d3d12.dll (SDK src/gpu/xenos/native_frame_bridge.h,
 // RexNativeDrawRecordV2). All addresses are 32-bit guest addresses. Verification only: submitting a
 // record never authorizes the project or the GPU backend to suppress the guest draw.
 //

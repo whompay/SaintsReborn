@@ -1,6 +1,8 @@
 #include "native_renderer_bridge.h"
+#include "physical_ext.h"
+#include "saintsrow_config.h"
 
-#include <rex/logging.h>
+#include <rex/logging/log_category.h>
 
 #include <Windows.h>
 
@@ -13,6 +15,7 @@
 #include <algorithm>
 #include <cstring>
 #include <deque>
+#include <format>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -141,8 +144,22 @@ constexpr uint32_t kDevSurface = 10240, kDevColorMask = 10332, kDevDepthControl 
 constexpr uint32_t kDevVertexDecl = 11552, kDevIndexBuffer = 12180, kDevPixelShader = 12432,
                    kDevVertexShader = 12436;
 
-inline const uint8_t* GuestPtr(const uint8_t* base, uint32_t a) {
-  return base + a + (a >= 0xE0000000u ? 0x1000u : 0u);
+// Host pointer of a guest address (the 0xE0000000 view's offset as SrHostOffset applies it).
+inline const uint8_t* GuestPtr(const uint8_t* base, uint32_t a) { return base + a + SrHostOffset(a); }
+// Whether the host pages behind guest [a, a + bytes) are committed and readable (guest views the title has not
+// mapped are reserved only).
+bool GuestRangeReadable(const uint8_t* base, uint32_t a, uint32_t bytes) {
+  const uint8_t* p = GuestPtr(base, a);
+  const uint8_t* const end = p + bytes;
+  while (p < end) {
+    MEMORY_BASIC_INFORMATION info;
+    if (!VirtualQuery(p, &info, sizeof(info)) || info.State != MEM_COMMIT ||
+        (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
+      return false;
+    }
+    p = static_cast<const uint8_t*>(info.BaseAddress) + info.RegionSize;
+  }
+  return true;
 }
 inline uint32_t G32(const uint8_t* base, uint32_t a) {
   uint32_t v;
@@ -277,7 +294,7 @@ bool VerificationEnabled() {
 
 const Api& GetApi() {
   std::call_once(g_resolve_once, [] {
-    HMODULE gpu = GetModuleHandleW(L"rexgpu-xenos.dll");
+    HMODULE gpu = GetModuleHandleW(kGpuModule);
     if (gpu) {
       g_api.submit = reinterpret_cast<SubmitFn>(GetProcAddress(gpu, "RexNativeRendererSubmitDrawRecordV2"));
       g_api.boundary = reinterpret_cast<BoundaryFn>(GetProcAddress(gpu, "RexNativeRendererFrameBoundaryV1"));
@@ -297,7 +314,7 @@ const Api& GetApi() {
                   g_api.submit_v3_batch ? ", v3 batch intake" : ", no v3 batch intake",
                   g_api.submit_meta ? ", draw-metadata batch intake" : ", no draw-metadata batch intake");
     } else {
-      REXLOG_INFO("NATIVE FRAME BRIDGE: SDK v2 intake unavailable (older rexgpu-xenos.dll); emulated rendering unchanged");
+      REXLOG_INFO("NATIVE FRAME BRIDGE: SDK v2 intake unavailable (no intake in rexgpu-xenos-d3d12.dll); emulated rendering unchanged");
     }
   });
   return g_api;
@@ -396,10 +413,10 @@ StreamMirror& Mirror(uint32_t dev) {
 }
 
 // Physical (GPU) address -> the guest view the CPU uses for physical memory.
-inline uint32_t PhysView(uint32_t gpu) { return 0xA0000000u | (gpu & 0x1FFFFFFFu); }
+inline uint32_t PhysView(uint32_t gpu) { return sr::PhysCpuView(gpu); }
 // Engine-side CPU address -> GPU physical (identical to NativeBridgeGpu in the SDK's verify code:
 // 0xE0000000-range pages carry +0x1000).
-inline uint32_t GpuAddr(uint32_t a) { return (a & 0x1FFFFFFFu) + (a >= 0xE0000000u ? 0x1000u : 0u); }
+inline uint32_t GpuAddr(uint32_t a) { return sr::PhysMask(a) + (a >= 0xE0000000u ? 0x1000u : 0u); }
 
 // What the writer's own stream mirror knew when it made a record (the rest came from the device shadow):
 // the kick merge keeps these and fills only the remainder from the kick mirror.
@@ -636,27 +653,29 @@ bool ApplyPackets(const uint8_t* base, StreamMirror& m, uint32_t from, uint32_t 
         for (uint32_t i = 1; i < body; ++i) m.Write(reg0 + i - 1, G32(base, p + 4 + i * 4));
         if (!t_kick_walk) g_set_const.fetch_add(1, std::memory_order_relaxed);
       } else if (opcode == 0x2F && body >= 3) {  // LOAD_ALU_CONSTANT
-        const uint32_t addr = G32(base, p + 4) & 0x3FFFFFFFu;
+        // The source as the SDK converts it (sr::GpuPhysical): a 30-bit mask would turn an 0xA0000000-view
+        // address into one of the second physical block. addr is the address as given (the virtual view probe).
+        const uint32_t raw = G32(base, p + 4);
+        const uint32_t addr = raw & 0x3FFFFFFFu;
         const uint32_t ot = G32(base, p + 8);
         const uint32_t n = G32(base, p + 12) & 0xFFFu;
         const uint32_t t = (ot >> 16) & 0xFFu;
         if (t < 5 && addr) {
           const uint32_t reg0 = kTypeBase[t] + (ot & 0x7FFu);
-          // Source as the SDK selects it (SelectGuestDataSource): the physical view unless its first words are all
-          // zero and the virtual view's are not.
-          uint32_t src = PhysView(addr);
+          // Source as the SDK reads it: rexglue v0.15's command processor reads the physical view only. v0.10 with
+          // our patch fell back to the virtual view when the physical one's first words were all zero and the
+          // virtual one's were not; such loads are counted (g_load_alu_virtual), reading the virtual view only
+          // where the title has it committed.
+          const uint32_t src = PhysView(sr::GpuPhysical(raw));
+          for (uint32_t i = 0; i < n; ++i) m.Write(reg0 + i, G32(base, src + i * 4));
           const uint32_t probe = n < 64u ? n : 64u;
           bool phys_any = false;
           for (uint32_t i = 0; i < probe && !phys_any; ++i) phys_any = G32(base, src + i * 4) != 0;
-          if (!phys_any && probe) {
+          if (!phys_any && probe && GuestRangeReadable(base, addr, probe * 4)) {
             bool virt_any = false;
             for (uint32_t i = 0; i < probe && !virt_any; ++i) virt_any = G32(base, addr + i * 4) != 0;
-            if (virt_any) {
-              src = addr;
-              g_load_alu_virtual.fetch_add(1, std::memory_order_relaxed);
-            }
+            if (virt_any) g_load_alu_virtual.fetch_add(1, std::memory_order_relaxed);
           }
-          for (uint32_t i = 0; i < n; ++i) m.Write(reg0 + i, G32(base, src + i * 4));
         }
         if (!t_kick_walk) {
           g_load_alu.fetch_add(1, std::memory_order_relaxed);
@@ -674,7 +693,7 @@ bool ApplyPackets(const uint8_t* base, StreamMirror& m, uint32_t from, uint32_t 
         // The SDK executes nested buffers up to depth 4.
         if (depth < 4 && ib && len && len <= 0xFFFFFu) {
           const uint32_t a = PhysView(ib);
-          if (emit) emit->k->nested.emplace_back(ib & 0x1FFFFFFFu, (ib & 0x1FFFFFFFu) + len * 4);
+          if (emit) emit->k->nested.emplace_back(sr::PhysMask(ib), sr::PhysMask(ib) + len * 4);
           if (emit && !PacketsTile(base, a, a + len * 4)) {
             emit->failed = true;
             m.Reset();
@@ -2057,21 +2076,13 @@ bool LeanApply(const uint8_t* base, LeanMirror& m, uint32_t from, uint32_t to, i
         const uint32_t reg0 = G32(base, p + 4) & 0xFFFFu;
         if (body > 1) m.WriteRun(base, reg0, p + 8, body - 1);
       } else if (opcode == 0x2F && body >= 3) {
-        const uint32_t addr = G32(base, p + 4) & 0x3FFFFFFFu;
+        const uint32_t raw = G32(base, p + 4);
         const uint32_t ot = G32(base, p + 8);
         const uint32_t n = G32(base, p + 12) & 0xFFFu;
         const uint32_t t = (ot >> 16) & 0xFFu;
-        if (t < 5 && addr) {
-          uint32_t src = PhysView(addr);
-          const uint32_t probe = n < 64u ? n : 64u;
-          bool phys_any = false;
-          for (uint32_t i = 0; i < probe && !phys_any; ++i) phys_any = G32(base, src + i * 4) != 0;
-          if (!phys_any && probe) {
-            bool virt_any = false;
-            for (uint32_t i = 0; i < probe && !virt_any; ++i) virt_any = G32(base, addr + i * 4) != 0;
-            if (virt_any) src = addr;
-          }
-          m.WriteRun(base, kTypeBase[t] + (ot & 0x7FFu), src, n);
+        if (t < 5 && (raw & 0x3FFFFFFFu)) {
+          // Physical view only, as the v0.15 command processor reads it (see the writer mirror above).
+          m.WriteRun(base, kTypeBase[t] + (ot & 0x7FFu), PhysView(sr::GpuPhysical(raw)), n);
         }
       } else if ((opcode == 0x3F || opcode == 0x37) && body >= 2) {
         const uint32_t ib = G32(base, p + 4);
@@ -2520,13 +2531,13 @@ void OnKick(uint8_t* base, uint32_t r3, uint32_t gpu_addr, uint32_t dwords) {
   if (g_meta_only.load(std::memory_order_relaxed)) {
     ++Kick().epoch;  // writers spanning this kick drop their forward walk
     TickScope ts(g_t_meta, g_n_meta);
-    MetaBuild(dev, gpu_addr & 0x1FFFFFFFu, dwords, 0, batch);
+    MetaBuild(dev, sr::PhysMask(gpu_addr), dwords, 0, batch);
     if (dwords && dwords < 0x400000u) MetaSend(batch);  // only when the caller really submits the stream
     return;
   }
   {
     TickScope ts(g_t_meta, g_n_meta);
-    MetaBuild(dev, gpu_addr & 0x1FFFFFFFu, dwords, 0, batch);
+    MetaBuild(dev, sr::PhysMask(gpu_addr), dwords, 0, batch);
   }
   if (g_lean.load(std::memory_order_relaxed)) {
     if (!g_meta_index) g_meta_index = new MetaIndex();  // lives for the process (bridge on only)
@@ -2594,14 +2605,14 @@ void OnKickWalk(uint8_t* base, uint32_t r3, uint32_t gpu_addr, uint32_t dwords) 
   }
   const uint32_t from = PhysView(gpu_addr);
   const uint32_t to = from + dwords * 4u;
-  const uint32_t from_gpu = gpu_addr & 0x1FFFFFFFu, to_gpu = from_gpu + dwords * 4u;
+  const uint32_t from_gpu = sr::PhysMask(gpu_addr), to_gpu = from_gpu + dwords * 4u;
   ++k.epoch;
   bool overlap = false;
   for (const KickState::Range& r : k.recent) {
     if (r.epoch && from_gpu < r.to && to_gpu > r.from) overlap = true;
   }
   if (overlap) g_kick_overlap.fetch_add(1, std::memory_order_relaxed);
-  if (!dwords || dwords >= 0x400000u || to < from || to_gpu > 0x20000000u) {
+  if (!dwords || dwords >= 0x400000u || to < from || to_gpu > sr::kPhysicalEnd) {
     g_kick_too_big.fetch_add(1, std::memory_order_relaxed);
     km.Reset();
   } else if (!dev) {

@@ -10,7 +10,7 @@
 //   * is counted in a per-pass census (log 'NATIVE CAPTURE CENSUS' every 10 s): pass key = RB_SURFACE_INFO pitch/msaa,
 //     colour/depth base, colour mask != 0, PS present; per pass draws/frame, self-sufficient %, why not, top writer callers
 //     (+ mesh pass id) and top (VS, PS) guest pairs;
-//   * goes out as a record VERSION 4 (instead of v3) when rexgpu-xenos.dll exports RexNativeRendererSubmitDrawRecordsV4Batch:
+//   * goes out as a record VERSION 4 (instead of v3) when rexgpu-xenos-d3d12.dll exports RexNativeRendererSubmitDrawRecordsV4Batch:
 //       v3 header (version 4, size = total) + values[value_words] (used VS/PS groups, as v3)
 //       + RexNativeDrawRecordV4Ext {magic 'M3X4', ext_size = 336 + 4 * fetch_value_words, state_values[64] (REG_VALUES if all 64
 //         known), fetch_unit_mask[3], fetch_value_words = 2 * units, draw_packet_words/draw_packet[8] = the DRAW packet}
@@ -58,7 +58,7 @@ struct CapApi {
 const CapApi& GetCapApi() {
   static const CapApi a = [] {
     CapApi r;
-    if (HMODULE gpu = GetModuleHandleW(L"rexgpu-xenos.dll")) {
+    if (HMODULE gpu = GetModuleHandleW(kGpuModule)) {
       r.submit_v4_batch = reinterpret_cast<CapBatchFn>(GetProcAddress(gpu, "RexNativeRendererSubmitDrawRecordsV4Batch"));
       r.masks_v2 = reinterpret_cast<CapMasksV2Fn>(GetProcAddress(gpu, "RexNativeRendererGetDrawMasksV2"));
     }
@@ -143,16 +143,16 @@ void CapLog(CapCensus& c, uint64_t now_ms) {
     const uint64_t k = x.key;
     std::string why, callers, pairs;
     for (uint32_t w = 0; w < kCwCount; ++w) {
-      if (x.why[w]) why += fmt::format(" {} {:.1f}", kCapWhyName[w], x.why[w] / frames);
+      if (x.why[w]) why += std::format(" {} {:.1f}", kCapWhyName[w], x.why[w] / frames);
     }
     // callers: key = caller << 32 | path << 24 | (pass_id & 0xFFFFFF)
     for (uint32_t j = 0; j < CapTop::kN; ++j) {
       if (x.callers.cnt[j])
-        callers += fmt::format(" {:08X}/p{}/m{:X}:{:.1f}", uint32_t(x.callers.key[j] >> 32),
+        callers += std::format(" {:08X}/p{}/m{:X}:{:.1f}", uint32_t(x.callers.key[j] >> 32),
                                uint32_t(x.callers.key[j] >> 24) & 0xFFu, uint32_t(x.callers.key[j]) & 0xFFFFFFu,
                                x.callers.cnt[j] / frames);
       if (x.pairs.cnt[j])
-        pairs += fmt::format(" {:08X}/{:08X}:{:.1f}", uint32_t(x.pairs.key[j] >> 32), uint32_t(x.pairs.key[j]),
+        pairs += std::format(" {:08X}/{:08X}:{:.1f}", uint32_t(x.pairs.key[j] >> 32), uint32_t(x.pairs.key[j]),
                              x.pairs.cnt[j] / frames);
     }
     REXLOG_INFO("NATIVE CAPTURE CENSUS pass pitch {} msaa {} cbase {:X} dbase {:X} {}{}: {:.1f} draws/frame, self-sufficient {:.2f} %, "
@@ -652,7 +652,7 @@ void CapRunLog(double frames) {
   CapRunStats& s = g_run_stats;
   std::string brk;
   for (uint32_t i = 0; i < kCbCount; ++i) {
-    if (s.brk[i]) brk += fmt::format(" {} {:.1f}", kCapBreakName[i], s.brk[i] / frames);
+    if (s.brk[i]) brk += std::format(" {} {:.1f}", kCapBreakName[i], s.brk[i] / frames);
   }
   REXLOG_INFO("NATIVE CAPTURE OWNED RUNS (29B, per frame): runs {:.1f}, owned draws {:.1f}, region words {:.0f} -> marker+restore {:.0f}, "
               "no-fit {:.2f}, SDK refused {:.2f} | runs ended by:{}",
@@ -661,7 +661,7 @@ void CapRunLog(double frames) {
   std::string why;
   for (uint32_t i = 0; i < 8; ++i) {
     const uint64_t v = g_own_why[i].exchange(0, std::memory_order_relaxed);
-    if (v) why += fmt::format(" {} {:.1f}", kOwnWhyName[i], double(v) / frames);
+    if (v) why += std::format(" {} {:.1f}", kOwnWhyName[i], double(v) / frames);
   }
   REXLOG_INFO("NATIVE CAPTURE OWNABLE (MAIN31, per frame, first failing reason; tiled allowed {}):{}",
               g_capture_own_tiled.load(std::memory_order_relaxed) ? 1 : 0, why.empty() ? " -" : why);

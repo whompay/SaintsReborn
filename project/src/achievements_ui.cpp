@@ -9,13 +9,11 @@
 //
 // There are no achievements to show on PC, so the call fails: the byte stays
 // 0 and the pause menu carries on as if the Guide had refused.
-#include "saintsrow_config.h"
-#include "saintsrow_init.h"
+#include "exports.h"
 
 #include <atomic>
 
-#include <rex/logging.h>
-#include <rex/ppc/function.h>
+#include <rex/logging/log_category.h>
 
 namespace {
 
@@ -23,11 +21,14 @@ constexpr uint32_t kErrorFunctionFailed = 0x65Bu;  // X_ERROR_FUNCTION_FAILED
 
 std::atomic<bool> g_logged{false};
 
+// XamShowAchievementsUI(user, flags) -> an error: no Guide list on PC.
+u32 ShowAchievementsUI(i32 user, u32 flags) {
+  (void)flags;
+  if (!g_logged.exchange(true))
+    REXLOG_INFO("Achievements UI: no achievements list on PC (user {}); the menu carries on", user);
+  return kErrorFunctionFailed;
+}
+
 }  // namespace
 
-// XamShowAchievementsUI(user, flags) -> an error: no Guide list on PC.
-PPC_FUNC_IMPL(__imp__XamShowAchievementsUI) {
-  if (!g_logged.exchange(true))
-    REXLOG_INFO("Achievements UI: no achievements list on PC (user {}); the menu carries on", ctx.r3.s32);
-  ctx.r3.u64 = kErrorFunctionFailed;
-}
+REX_EXPORT(__imp__XamShowAchievementsUI, ShowAchievementsUI)

@@ -244,6 +244,34 @@ pub fn copy_tree(
     Ok(())
 }
 
+/// Recreates a folder tree with hard links for the files of at least
+/// `link_min` bytes and copies of the smaller ones (so small files such as
+/// saves stay apart). Links and junctions in `from` are left out. Returns the
+/// bytes copied. Both must be on one volume.
+pub fn link_tree(r: &Reporter, from: &Path, to: &Path, link_min: u64) -> Result<u64> {
+    fs::create_dir_all(to)?;
+    let mut copied = 0;
+    for e in fs::read_dir(from).with_context(|| format!("could not read {}", from.display()))? {
+        r.check()?;
+        let e = e?;
+        let ty = e.file_type()?;
+        let dest = to.join(e.file_name());
+        if ty.is_symlink() {
+            continue;
+        }
+        if ty.is_dir() {
+            copied += link_tree(r, &e.path(), &dest, link_min)?;
+        } else if e.metadata()?.len() >= link_min {
+            fs::hard_link(e.path(), &dest)
+                .with_context(|| format!("could not link {}", e.path().display()))?;
+        } else {
+            copied += fs::copy(e.path(), &dest)
+                .with_context(|| format!("could not copy {}", e.path().display()))?;
+        }
+    }
+    Ok(copied)
+}
+
 /// True when `child` is inside `root` (no "..", no absolute part).
 pub fn safe_relative(rel: &str) -> Option<PathBuf> {
     let p = Path::new(rel);
