@@ -15,6 +15,7 @@
 // the write through its memory watch and uploads the new picture.
 
 #include "glyphs.h"
+#include "hw_profile.h"
 #include "physical_ext.h"
 #include "sr_settings.h"
 #include "saintsrow_config.h"
@@ -43,6 +44,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <psapi.h>
 #endif
 
 namespace sr {
@@ -376,62 +378,91 @@ uint8_t* HostPointer(uint8_t* base, uint32_t address) {
 // pages, 0xC0000000 16 MB pages, 0xE0000000 4 KB pages). An allocation is
 // only accessible through the view it was made in, so all three are scanned.
 size_t g_scanned_bytes[3] = {};
-void ScanView(uint8_t* base, uint32_t view, size_t& scanned) {
-  uint8_t* start = HostPointer(base, view);
-  uint8_t* end = start + kPhysicalSize;
-  for (uint8_t* region = start; region < end;) {
+
+constexpr size_t kPage = 0x1000;
+constexpr size_t kMaxPages = 4096;  // asked about at once: 16 MB
+
+// Which of `count` pages from `from` can be read right now. Not with VirtualQuery: it walks to the end of the region it
+// is asked about, 10 ms for 512 MB, and no other thread can change the protection of a page meanwhile, which the game
+// and the GPU thread do all the time. Wine on a Mac doesn't know its working set, there it has to be VirtualQuery.
+void ReadablePages(const uint8_t* from, size_t count, bool* readable) {
+  static std::vector<PSAPI_WORKING_SET_EX_INFORMATION> pages(kMaxPages);
+  static const bool working_set = !sr::WineOnMac();
+  std::fill_n(readable, count, false);
+  if (working_set) {
+    for (size_t i = 0; i < count; ++i) pages[i].VirtualAddress = const_cast<uint8_t*>(from + i * kPage);
+    if (!K32QueryWorkingSetEx(GetCurrentProcess(), pages.data(), DWORD(count * sizeof(pages[0])))) return;
+    // Bit 4 of the protection is PAGE_GUARD; a page without access is not in the working set.
+    for (size_t i = 0; i < count; ++i)
+      readable[i] = pages[i].VirtualAttributes.Valid && !(pages[i].VirtualAttributes.Win32Protection & 16);
+    return;
+  }
+  for (size_t i = 0; i < count;) {
     MEMORY_BASIC_INFORMATION mbi{};
-    if (!VirtualQuery(region, &mbi, sizeof(mbi))) break;
-    uint8_t* rend = std::min(end, static_cast<uint8_t*>(mbi.BaseAddress) + mbi.RegionSize);
-    if (rend <= region) break;
+    if (!VirtualQuery(from + i * kPage, &mbi, sizeof(mbi))) return;
     const DWORD p = mbi.Protect & 0xFF;
-    const bool readable = mbi.State == MEM_COMMIT && !(mbi.Protect & PAGE_GUARD) &&
-                          (p == PAGE_READONLY || p == PAGE_READWRITE || p == PAGE_EXECUTE_READ ||
-                           p == PAGE_EXECUTE_READWRITE || p == PAGE_WRITECOPY);
-    if (readable) {
-      scanned += size_t(rend - region);
-      for (uint8_t* page = region; page + 0x1000 <= rend; page += 0x1000) {
-        const uint64_t key = Key(page);
-        auto franges = g_font_keys.equal_range(key);
-        for (auto it = franges.first; it != franges.second; ++it) {
-          const FontTex& t = g_fonts[it->second];
-          if (size_t(page - region) < t.key_offset) continue;
-          uint8_t* tex = page - t.key_offset;
-          if (tex + t.size > rend || FontVersion(tex, t) < 0) continue;
-          const uint32_t address = view + uint32_t(tex - start);
-          bool known = false;
-          for (auto& f : g_found_fonts) known = known || PhysOf(f.address) == PhysOf(address);
-          if (!known) {
-            g_found_fonts.push_back({address, it->second});
-            REXLOG_INFO("Glyphs: font {} found at {:08X}", t.name, address);
-          }
-        }
-        auto sranges = g_small_keys.equal_range(KeySmall(page));
-        for (auto it = sranges.first; it != sranges.second; ++it) {
-          const FontTex& t = g_fonts[it->second];
-          if (page + t.size > rend || FontVersion(page, t) < 0) continue;
-          const uint32_t address = view + uint32_t(page - start);
-          bool known = false;
-          for (auto& f : g_found_fonts) known = known || PhysOf(f.address) == PhysOf(address);
-          if (!known) {
-            g_found_fonts.push_back({address, it->second});
-            REXLOG_INFO("Glyphs: {} found at {:08X}", t.name, address);
-          }
-        }
-      }
-    }
-    region = rend;
+    const bool ok = mbi.State == MEM_COMMIT && !(mbi.Protect & PAGE_GUARD) &&
+                    (p == PAGE_READONLY || p == PAGE_READWRITE || p == PAGE_EXECUTE_READ ||
+                     p == PAGE_EXECUTE_READWRITE || p == PAGE_WRITECOPY);
+    const size_t n = std::min(count - i, std::max<size_t>(1, mbi.RegionSize / kPage));
+    std::fill_n(readable + i, n, ok);
+    i += n;
   }
 }
 
-void Scan(uint8_t* base) {
+// `slice` pages at a time with a pause in between, so that the game's threads don't feel it.
+void ScanView(uint8_t* base, uint32_t view, size_t slice, size_t& scanned) {
+  static bool readable[kMaxPages], texture_pages[kMaxPages];
+  uint8_t* start = HostPointer(base, view);
+  uint8_t* end = start + kPhysicalSize;
+  uint8_t* piece = start;
+  size_t count = 0;
+  auto found = [&](unsigned font, uint8_t* tex) {
+    const FontTex& t = g_fonts[font];
+    if (size_t(end - tex) < t.size) return;
+    const size_t pages = (t.size + kPage - 1) / kPage;
+    if (pages > kMaxPages) return;
+    // A blank page looks like eight of the small pictures, so this runs for very many pages: only a texture that
+    // reaches out of the piece needs another question to the system.
+    const bool* ok = readable + (tex - piece) / ptrdiff_t(kPage);
+    if (tex < piece || size_t(tex - piece) / kPage + pages > count) {
+      ReadablePages(tex, pages, texture_pages);
+      ok = texture_pages;
+    }
+    if (std::find(ok, ok + pages, false) != ok + pages || FontVersion(tex, t) < 0) return;
+    const uint32_t address = view + uint32_t(tex - start);
+    for (auto& f : g_found_fonts)
+      if (PhysOf(f.address) == PhysOf(address)) return;
+    g_found_fonts.push_back({address, font});
+    REXLOG_INFO("Glyphs: {}{} found at {:08X}", t.small ? "" : "font ", t.name, address);
+  };
+  for (; piece < end; piece += slice * kPage) {
+    count = std::min(slice, size_t(end - piece) / kPage);
+    ReadablePages(piece, count, readable);
+    for (size_t i = 0; i < count; ++i) {
+      if (!readable[i]) continue;
+      uint8_t* page = piece + i * kPage;
+      scanned += kPage;
+      auto franges = g_font_keys.equal_range(Key(page));
+      for (auto it = franges.first; it != franges.second; ++it) {
+        const uint32_t offset = g_fonts[it->second].key_offset;
+        if (size_t(page - start) >= offset) found(it->second, page - offset);
+      }
+      auto sranges = g_small_keys.equal_range(KeySmall(page));
+      for (auto it = sranges.first; it != sranges.second; ++it) found(it->second, page);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+}
+
+void Scan(uint8_t* base, size_t slice) {
   // Without the second physical block 0xC0000000 is one more view of the first 512 MB (its fonts are found
   // through 0xA0000000); with it, it is the block.
   const uint32_t views[3] = {0xA0000000u, 0xC0000000u, 0xE0000000u};
   for (int i = 0; i < 3; ++i) {
     g_scanned_bytes[i] = 0;
     if (views[i] == 0xC0000000u && !sr::SecondBlockMapped()) continue;
-    ScanView(base, views[i], g_scanned_bytes[i]);
+    ScanView(base, views[i], slice, g_scanned_bytes[i]);
   }
 }
 
@@ -462,17 +493,21 @@ void Worker() {
       next_scan = now;
     }
     if (want_now != 0 && now >= next_scan) {
+      // The quick ones find a menu's pictures as it opens, the later ones have time.
+      size_t slice = kMaxPages;
       if (quick + 1 < kQuickScans) {
         next_scan = now + milliseconds(kQuickScansMs[quick + 1] - kQuickScansMs[quick]);
         ++quick;
       } else {
         next_scan = now + seconds(5);
+        slice = kMaxPages / 16;
       }
-      Scan(base);
+      Scan(base, slice);
+      const auto took = duration_cast<milliseconds>(steady_clock::now() - now).count();
       if (int(g_found_fonts.size()) != last_logged_count) {
         last_logged_count = int(g_found_fonts.size());
-        REXLOG_INFO("Glyphs: {} UI textures found (scanned {} / {} / {} MB)", g_found_fonts.size(),
-                    g_scanned_bytes[0] >> 20, g_scanned_bytes[1] >> 20, g_scanned_bytes[2] >> 20);
+        REXLOG_INFO("Glyphs: {} UI textures found (scanned {} / {} / {} MB in {} ms)", g_found_fonts.size(),
+                    g_scanned_bytes[0] >> 20, g_scanned_bytes[1] >> 20, g_scanned_bytes[2] >> 20, took);
       }
     }
     const int want = g_device.load() ? 1 + g_context.load() : 0;

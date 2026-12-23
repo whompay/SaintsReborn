@@ -755,14 +755,15 @@ protected:
         // and allocate the GPU copy of guest memory up front rather than
         // mapping it piece by piece (each mapping waits for the GPU).
         // Scaled to the GPU's memory: on a 1-2 GB laptop GPU these limits
-        // would push textures out into system RAM over the PCIe bus.
+        // would push textures out into system RAM over the PCIe bus. The tops
+        // are the most the SDK takes, reached with 12-14 GB of video memory.
         {
             const uint64_t budget = hw.gpu_budget_mb();
             texture_soft_mb_ = 2048;
             texture_hard_mb_ = 4096;
             if (budget > 0) {
-                texture_soft_mb_ = std::clamp<uint64_t>(budget * 35 / 100, 384, 2048);
-                texture_hard_mb_ = std::clamp<uint64_t>(budget * 60 / 100, 768, 4096);
+                texture_soft_mb_ = std::clamp<uint64_t>(budget * 35 / 100, 384, 4096);
+                texture_hard_mb_ = std::clamp<uint64_t>(budget * 60 / 100, 768, 8192);
             }
             sr::SetSetting("gpu.xenos.texture_cache_memory_limit_soft", std::to_string(texture_soft_mb_));
             sr::SetSetting("gpu.xenos.texture_cache_memory_limit_hard", std::to_string(texture_hard_mb_));
@@ -798,11 +799,16 @@ protected:
             std::fclose(gf);
         }
         // Let the game prepare the next command buffers while the GPU thread
-        // executes earlier ones (queue depth 4; each queued buffer carries
-        // copies of the command memory it uses). The GPU thread may also run
-        // at most 4 ms behind: on PCs where it couldn't keep up it fell a
-        // frame or more behind with 8 queued, and the game reused memory the
-        // queued work still needed (garbled graphics, then a crash).
+        // executes earlier ones (queue depth 16, 4 on CPUs with fewer than 4
+        // cores; each queued buffer carries copies of the command memory it
+        // uses). With 4 the game's main thread waited 1.4 ms a frame for a
+        // free place (Ryzen 5 2600X, ten districts); 16 gave 13 % more FPS
+        // there, 11 % with only 4 of its cores and 9 % on an M2 Pro (a Mac
+        // always gets 16: Wine's core count is wrong there).
+        // The GPU thread may also run at most 4 ms behind: before that limit,
+        // on PCs where it couldn't keep up, it fell a frame or more behind
+        // with 8 queued, and the game reused memory the queued work still
+        // needed (garbled graphics, then a crash).
         // "gpu_queue.txt" next to the exe sets another depth,
         // "gpu_max_lag.txt" another lag in microseconds (0 = no limit); a file
         // named "sync_gpu" turns queueing off (wait for every buffer).
@@ -813,7 +819,7 @@ protected:
                 if (std::fscanf(lf, "%d", &v) == 1 && v >= 0 && v <= 1000000) max_lag_us = v;
                 std::fclose(lf);
             }
-            int depth = 4;
+            int depth = sr::WineOnMac() || sr::GetHwProfile().physical_cores >= 4 ? 16 : 4;
             if (FILE* qf = std::fopen("gpu_queue.txt", "rb")) {
                 int v = 0;
                 if (std::fscanf(qf, "%d", &v) == 1 && v >= 0 && v <= 64) depth = v;
@@ -1149,7 +1155,7 @@ protected:
     }
 
     // F11 toggles between fullscreen and windowed, F1 shows the frame rate,
-    // F10 cycles the frame rate cap (30/60/90/120/off). On a Mac keyboard the
+    // F10 cycles the frame rate cap (30/60/90/120/144/off). On a Mac keyboard the
     // function keys need fn, so under Wine there the same things are also on
     // Option+Return, ` and P (not while typing in the chat or a co-op box).
     void OnInputEvent(rex::InputEvent& event) override {
