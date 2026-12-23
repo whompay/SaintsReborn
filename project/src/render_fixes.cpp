@@ -1075,6 +1075,29 @@ void FarLog() {
 }
 }  // namespace al_noprepass
 
+// The object data a record draws (its second set when flag 0x00010000 asks for it).
+static uint32_t DrawData(uint8_t* base, uint32_t rec) {
+    const uint32_t second = Rd32(base, rec + 68);
+    return (second && (Rd32(base, rec + 32) & 0x00010000)) ? second : Rd32(base, rec + 60);
+}
+// The checks 82129550 makes before the fade distance, with its arguments r5 / r6: 0-6 = the game hides this record
+// on purpose (hidden flags, the inside / outside version, toggles, decals), -1 = only the distance can hide it.
+static int HiddenOnPurpose(uint8_t* base, uint32_t rec, uint32_t chunk, uint32_t object, uint32_t r5b, uint32_t r6) {
+    const uint32_t flags = Rd32(base, rec + 32);
+    const uint32_t rd = DrawData(base, rec);
+    const uint32_t r108 = rd ? Rd32(base, rd + 108) : 0;
+    const uint8_t* g = base + 0x83710560;
+    const uint32_t cellrec = chunk ? Rd32(base, chunk + 232) : 0;
+    if ((r108 & 0x8000) && base[0x8370D991]) return 0;
+    if (flags & 0x40388020) return 1;
+    if ((r108 & 0x4000) && !base[0x8370DD00]) return 2;
+    if (!r5b && !r6 && (r108 & 0x1000) && cellrec && !base[cellrec + object * 24 + 20]) return 3;
+    if (!((g[0] && (flags & 0x08000000)) || (g[1] && (flags & 0x10000000)))) return 4;
+    if (g[6] && (flags & 0x00800000)) return 5;
+    if (flags & 0x200) return 6;
+    return -1;
+}
+
 extern "C" void __imp__sub_82129550(PPCContext& ctx, uint8_t* base);
 PPC_FUNC(sub_82129550) {
     using namespace fade_hysteresis;
@@ -1269,20 +1292,9 @@ PPC_FUNC(sub_82129550) {
         const float cx = RdF(base, 0x827D9778 + 44), cy = RdF(base, 0x827D9778 + 48), cz = RdF(base, 0x827D9778 + 52);
         near_d = std::sqrt((mx - cx) * (mx - cx) + (my - cy) * (my - cy) + (mz - cz) * (mz - cz));
         if (near_d < 80.0f) {
-            const uint32_t flags = Rd32(base, rec + 32);
-            const uint32_t r68 = Rd32(base, rec + 68);
-            const uint32_t rd = (r68 && (flags & 0x00010000)) ? r68 : Rd32(base, rec + 60);
-            const uint32_t r108 = rd ? Rd32(base, rd + 108) : 0;
-            const uint32_t r5b = ctx.r5.u32 & 0xFF, r6 = ctx.r6.u32;
-            const uint8_t* g = base + 0x83710560;
-            const uint32_t cellrec = chunk ? Rd32(base, chunk + 232) : 0;
-            if ((r108 & 0x8000) && base[0x8370D991]) reason = 0;
-            else if (flags & 0x40388020) reason = 1;
-            else if ((r108 & 0x4000) && !base[0x8370DD00]) reason = 2;
-            else if (!r5b && !r6 && (r108 & 0x1000) && cellrec && !base[cellrec + object * 24 + 20]) reason = 3;
-            else if (!((g[0] && (flags & 0x08000000)) || (g[1] && (flags & 0x10000000)))) reason = 4;
-            else if (g[6] && (flags & 0x00800000)) reason = 5;
-            else if (flags & 0x200) reason = 6;
+            const uint32_t r6 = ctx.r6.u32;
+            const uint32_t rd = DrawData(base, rec);
+            reason = HiddenOnPurpose(base, rec, chunk, object, ctx.r5.u32 & 0xFF, r6);
             if (rd) counter_addr = rd + (r6 == 1 ? 12 : r6 == 2 ? 16 : 8);
         }
     }
@@ -1292,6 +1304,7 @@ PPC_FUNC(sub_82129550) {
          (al_noprepass::FarOn() && am.d - am.r > al_noprepass::FarDist()));
     al_noprepass::t_pending = np_mark;
     al_noprepass::t_cat = (census_on && am.ok) ? al_noprepass::CatOf(al, am.ground, am.d) : -1;
+    const uint32_t arg5 = ctx.r5.u32 & 0xFF, arg6 = ctx.r6.u32;
     __imp__sub_82129550(ctx, base);
     al_noprepass::t_pending = false;
     al_noprepass::t_cat = -1;
@@ -1321,7 +1334,10 @@ PPC_FUNC(sub_82129550) {
     // 15 m wide) whose box (x/z, 30 m margin) holds the camera or the player
     // passes the test. Big ground pieces are judged by the distance to their
     // middle, which can be far away while you stand on them (black ground
-    // with trees on it). File "ground_force_off" = off.
+    // with trees on it). Only ground the distance hid: a piece the game hides
+    // on purpose (the outside version while inside, a toggled-off variant)
+    // would lie in the same place as the piece shown instead and flicker with
+    // it. File "ground_force_off" = off.
     static const bool ground_force_off = FileExists("ground_force_off");
     if (!(ctx.r3.u32 & 0xFF) && !ground_force_off) {
         auto f = [&](uint32_t a) { return RdF(base, rec + a); };
@@ -1340,7 +1356,7 @@ PPC_FUNC(sub_82129550) {
                 if (player > 0x10000 && player < 0xF0000000)
                     near = inside(RdF(base, player + 20), RdF(base, player + 28));
             }
-            if (near) {
+            if (near && HiddenOnPurpose(base, rec, chunk, object, arg5, arg6) < 0) {
                 ctx.r3.u64 = 1;
                 g_ground_forced.fetch_add(1, std::memory_order_relaxed);
             }
