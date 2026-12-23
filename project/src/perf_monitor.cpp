@@ -389,7 +389,7 @@ std::atomic<int> g_fps_cap{60};
 
 namespace {
 // 0 = no cap (for measuring; the game may run too fast in places).
-constexpr int kFpsCaps[] = {30, 60, 90, 120, 0};
+constexpr int kFpsCaps[] = {30, 60, 90, 120, 144, 0};
 
 std::filesystem::path FpsCapFile() {
   return AppRoot() / "fps_cap.txt";
