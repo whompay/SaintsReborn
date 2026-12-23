@@ -31,7 +31,7 @@ setup.bat -Clean                           # rebuild the game (step 4) from scra
 ```
 
 To start completely from scratch, delete the `build` and `dist` folders. Note
-that `dist/game` also holds your saves.
+that `dist/user` holds your saves.
 
 ## Online play and the online pack
 

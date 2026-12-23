@@ -73,8 +73,7 @@ list. They are always on.
 
 ### Mac (Apple silicon)
 
-Download **SaintsReborn-Mac-Setup.zip** from the
-[latest release](https://github.com/whompay/SaintsReborn/releases/latest), unpack it,
+Download [this repository as a ZIP](https://github.com/whompay/SaintsReborn/archive/refs/heads/main.zip), unpack it,
 right-click **Install Saints Reborn** and choose **Open**, then choose your `.iso`. It
 installs the free tools it needs (Homebrew, Apple's Game Porting Toolkit, the same
 build tools as on Windows), builds the game in `~/SaintsReborn` and adds a
@@ -142,7 +141,7 @@ arrows show.
 | V | First person view on foot, swimming and in vehicles (switches back by itself in shops, cutscenes and scripted scenes). Settings: `dist\core\FirstPerson\mod.ini` |
 
 Input is ignored while the game window is not focused. Saves and profile data
-are stored in `dist\game`. Setup makes the keyboard button pictures from your
+are stored in `dist\user`. Setup makes the keyboard button pictures from your
 own game files (see [tools/glyphgen](tools/glyphgen/README.md)); if that step
 fails, the game shows controller buttons.
 
