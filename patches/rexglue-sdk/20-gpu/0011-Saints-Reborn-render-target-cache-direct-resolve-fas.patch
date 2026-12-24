@@ -1,0 +1,2464 @@
+From 78a4de9ac132773a5540453a3ab98529997b9e52 Mon Sep 17 00:00:00 2001
+From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:07:04 -0700
+Subject: [PATCH 11/14] Saints Reborn: render target cache: direct resolve,
+ fast path, transfers
+
+Step 4b of the renderer bridge port (stage 4).
+
+- Direct resolve, render-target side: scaled colour resolves are
+  snapshotted for the texture cache (copy CS compiled at first use with
+  d3dcompiler_47); memory skip opt-in ("direct_resolve_skip_memory").
+- Direct depth resolve (D24FS8 1x -> k_24_8_FLOAT, "direct_resolve_depth.off",
+  "direct_resolve_depth_verify") and direct MSAA resolve (one signature:
+  0E93C000 640x384 4x at 2x scale; "direct_resolve_msaa.off", "_verify"),
+  with their texture-cache compare hooks.
+- Render target update fast path ("rt_fast.off", now polled in Update: on
+  v0.10 it was polled in BeginFrame, which no CP calls); the key includes
+  the frame and the epoch moves on v0.15's ReuseRenderTarget.
+- Colour <-> depth transfer skip ("keep_cross_transfers"), the "nothing to
+  do" early-out and the 10 s RT TRANSFERS log.
+- RT dead skip, render-target side (default SKIP unless "rt_dead_skip.off";
+  the CP feeds it the XDK clear rectangle in the command processor commit).
+- Shader::GetVertexBindings for that CP hook; scene_post's trace prints the
+  used depth target again (GetLastUpdateUsedRenderTargets).
+---
+ src/gpu/xenos/d3d12/render_target_cache.cpp   | 1980 ++++++++++++++++-
+ src/gpu/xenos/d3d12/render_target_cache.h     |   69 +
+ src/gpu/xenos/d3d12/texture_cache.cpp         |   40 +-
+ .../xenos/pipeline/render_target/cache.cpp    |   62 +
+ src/gpu/xenos/pipeline/render_target/cache.h  |   38 +
+ src/gpu/xenos/pipeline/shader/shader.h        |    1 +
+ 6 files changed, 2185 insertions(+), 5 deletions(-)
+
+diff --git a/src/gpu/xenos/d3d12/render_target_cache.cpp b/src/gpu/xenos/d3d12/render_target_cache.cpp
+index 035397f8..c59afa4d 100644
+--- a/src/gpu/xenos/d3d12/render_target_cache.cpp
++++ b/src/gpu/xenos/d3d12/render_target_cache.cpp
+@@ -13,15 +13,20 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <cmath>
+ #include <cstdint>
+ #include <cstring>
++#include <format>
+ #include <iterator>
+ #include <memory>
+ #include <string>
+ #include <tuple>
++#include <unordered_map>
+ #include <utility>
++#include <vector>
+ 
+ #include <rex/assert.h>
++#include <rex/chrono.h>
+ #include "gpu/xenos/d3d12/command_processor.h"
+ #include "gpu/xenos/d3d12/deferred_command_list.h"
+ #include "gpu/xenos/d3d12/render_target_cache.h"
+@@ -39,6 +44,7 @@
+ #include "gpu/xenos/host/d3d12/d3d12_provider.h"
+ #include "gpu/xenos/host/d3d12/d3d12_objects.h"
+ #include <rex/platform/perf.h>
++#include "gpu/xenos/d3d12/flag_files.h"  // cached dist switch-file checks
+ 
+ namespace rex::gpu::d3d12 {
+ 
+@@ -141,6 +147,190 @@ const D3D12RenderTargetCache::TransferModeTraits
+          TransferRootSignatureIndex::kDepthStencilAndHostDepth},
+ };
+ 
++// Saints Reborn: the direct depth and MSAA resolves and the RT dead skip keep their state at file
++// scope, where the static members used by the texture cache and the command processor reach it.
++namespace {
++
++// Direct depth resolve, see kDirectDepthCS.
++constexpr u32 kDirectDepthSlots = 16;
++constexpr u32 kDirectDepthVerifyEntries = 4;
++struct DirectDepthVerifyEntry {
++  Microsoft::WRL::ComPtr<ID3D12Resource> texture;
++  D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
++  /** Guest destination. */
++  u32 base = 0, width = 0, height = 0;
++  /** Guest bytes written by the resolve, for the superseded check. */
++  u32 extent_start = 0, extent_length = 0;
++  u32 host_width = 0, host_height = 0;
++  bool pending = false;
++  u64 last_frame = 0;
++};
++struct DirectDepthState {
++  bool init_tried = false, ready = false;
++  bool on = false, verify = false;
++  u64 poll_tick = 0;
++  Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
++  Microsoft::WRL::ComPtr<ID3D12PipelineState> pack, compare;
++  DirectDepthVerifyEntry entries[kDirectDepthVerifyEntries];
++  /** Replaced verify textures {submission, texture}, released when that submission completed. */
++  std::vector<std::pair<u64, Microsoft::WRL::ComPtr<ID3D12Resource>>> retired;
++  Microsoft::WRL::ComPtr<ID3D12Resource> result, readback, zero_upload;
++  D3D12_RESOURCE_STATES result_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
++  // One zeroed 32-byte result slot per compare, harvested once its submission completed.
++  u64 slot_submission[kDirectDepthSlots] = {};
++  u32 slot_base[kDirectDepthSlots] = {}, slot_w[kDirectDepthSlots] = {},
++      slot_h[kDirectDepthSlots] = {};
++  u64 slot_frame[kDirectDepthSlots] = {};
++  bool slot_pending[kDirectDepthSlots] = {};
++  u32 next_slot = 0;
++  u64 direct_writes = 0, verify_resolves = 0, compares = 0, texels = 0, size_differs = 0,
++      not_loaded = 0;
++  u64 compare_attempts = 0, fail_ring = 0, fail_desc = 0, fail_alloc = 0, superseded = 0;
++  u64 harvested = 0, harvested_bad = 0, bad_texels = 0, max_diff = 0;
++  u64 total_harvested = 0, total_harvested_bad = 0, total_bad_texels = 0;
++  std::string first_bad;
++  u64 log_tick = 0;
++};
++DirectDepthState g_dd;
++
++// Direct MSAA color resolve of the 0E93C000 prepass texture, see kDirectMsaaCS.
++constexpr u32 kDirectMsaaSlots = 16;
++struct DirectMsaaVerifyEntry {
++  Microsoft::WRL::ComPtr<ID3D12Resource> texture;
++  D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
++  u32 base = 0, width = 0, height = 0;
++  u32 host_width = 0, host_height = 0;
++  u32 fill_x = 0, fill_y = 0;
++  bool pending = false;
++  u64 last_frame = 0;
++};
++struct DirectMsaaState {
++  bool init_tried = false, ready = false;
++  bool on = false, verify = false;
++  u64 poll_tick = 0, log_tick = 0;
++  Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
++  Microsoft::WRL::ComPtr<ID3D12PipelineState> pack, compare;
++  DirectMsaaVerifyEntry entry;
++  Microsoft::WRL::ComPtr<ID3D12Resource> result, readback, zero_upload;
++  D3D12_RESOURCE_STATES result_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
++  u64 slot_submission[kDirectMsaaSlots] = {};
++  bool slot_pending[kDirectMsaaSlots] = {};
++  u32 next_slot = 0;
++  u64 direct_writes = 0, verify_resolves = 0, compare_attempts = 0, compares = 0;
++  u64 fail_ring = 0, fail_desc = 0, fail_alloc = 0, size_differs = 0, not_loaded = 0;
++  u64 checked = 0, bad = 0, bad_texels = 0, max_diff = 0, border_bad = 0;
++  bool have_first_bad = false;
++  u32 first_x = 0, first_y = 0, first_expected = 0, first_actual = 0;
++};
++DirectMsaaState g_dm;
++
++// RT dead skip, see D3D12RenderTargetCache::IsRtDeadSkipOn.
++/** 0 off, 1 statistics only, 2 skip, 3 skip and fill the skipped area with a sentinel. */
++int g_rt_dead_skip_mode = 0;
++/** Only depth transfers are skipped (m4_skip_dead_main_depth[_poison]). */
++bool g_rt_dead_skip_depth_only = false;
++/** The draw described by RtDeadSkipSetDraw for the next Update. */
++struct RtDeadSkipDraw {
++  bool valid = false, ps_kills = false, ps_writes_depth = false;
++  u32 host_vertex_count = 0;
++  /** Screen space clear rectangle (no viewport transform) of the XDK clear shader. */
++  bool has_rect = false;
++  u32 rect_fail = 0;
++  f32 rect[4] = {};
++};
++RtDeadSkipDraw g_dsd;
++enum RtDeadSkipReason : u32 {
++  kDsOk,
++  kDsDraw,
++  kDsPrim,
++  kDsKill,
++  kDsCull,
++  kDsClip,
++  kDsAa,
++  kDsVte,
++  kDsScissor,
++  kDsViewport,
++  kDsDepth,
++  kDsStencil,
++  kDsColorMask,
++  kDsBlend,
++  kDsAlpha,
++  kDsOrder,
++  kDsUnused,
++  kDsReasons
++};
++const char* const kDsReasonNames[kDsReasons] = {
++    "ok",       "draw",  "prim",    "kill",        "cull",  "clip",  "aa mask", "vte",   "scissor",
++    "viewport", "depth", "stencil", "colour mask", "blend", "alpha", "order",   "unused"};
++struct RtDeadSkipStats {
++  u64 updates = 0, tiles = 0, skipped = 0, skipped_tiles = 0;
++  u64 reasons[kDsReasons] = {};
++};
++/** Keyed by the destination key | the first source key << 32. */
++std::unordered_map<u64, RtDeadSkipStats> g_ds_stats;
++u64 g_ds_poll_tick = 0, g_ds_log_tick = 0;
++/** State of one draw that kept a transfer of at least 256 tiles, per log window. */
++std::string g_ds_sample;
++void RtDeadSkipPoll() {
++  u64 now = rex::Clock::QueryHostUptimeMillis();
++  if (now - g_ds_poll_tick < 500) {
++    return;
++  }
++  g_ds_poll_tick = now;
++  int mode = 0;
++  bool depth_only = false;
++  if (RexFlagExistsW(L"m4_skip_dead_main_depth_poison")) {
++    mode = 3;
++    depth_only = true;
++  } else if (RexFlagExistsW(L"m4_skip_dead_main_depth")) {
++    mode = 2;
++    depth_only = true;
++  } else if (RexFlagExistsW(L"rt_dead_skip_poison")) {
++    mode = 3;
++  } else if (RexFlagExistsW(L"rt_dead_skip")) {
++    mode = 2;
++  } else if (RexFlagExistsW(L"rt_dead_skip_stats")) {
++    mode = 1;
++  } else if (!RexFlagExistsW(L"rt_dead_skip.off")) {
++    // Skipping is the default (poison and depth difference tests clean).
++    mode = 2;
++  }
++  if (mode != g_rt_dead_skip_mode || depth_only != g_rt_dead_skip_depth_only) {
++    static const char* const kModeNames[] = {"off", "stats only", "SKIP", "SKIP + POISON (verify)"};
++    REXGPU_INFO("RT dead transfer skip (NATIVE11): {}{}", kModeNames[mode],
++                depth_only ? " (M4: depth transfers only)" : "");
++    g_ds_stats.clear();
++    g_ds_log_tick = 0;
++  }
++  g_rt_dead_skip_mode = mode;
++  g_rt_dead_skip_depth_only = depth_only;
++}
++
++// Color and depth cross transfer skip, see PerformTransfersAndResolveClears.
++bool g_cross_transfer_skip = true;
++u64 g_cross_transfer_skip_tick = 0;
++/** Transfers and tiles per destination key | source key << 32, logged every 10 s. */
++std::unordered_map<u64, std::array<u64, 2>> g_transfer_stats;
++u64 g_transfer_stats_tick = 0;
++
++}  // namespace
++
++bool D3D12RenderTargetCache::IsRtDeadSkipOn() { return g_rt_dead_skip_mode != 0; }
++
++void D3D12RenderTargetCache::RtDeadSkipSetDraw(bool ps_kills, bool ps_writes_depth,
++                                               u32 host_vertex_count, const f32* rect,
++                                               u32 rect_fail) {
++  g_dsd.valid = true;
++  g_dsd.rect_fail = rect_fail;
++  g_dsd.has_rect = rect != nullptr;
++  if (rect) {
++    std::memcpy(g_dsd.rect, rect, sizeof(g_dsd.rect));
++  }
++  g_dsd.ps_kills = ps_kills;
++  g_dsd.ps_writes_depth = ps_writes_depth;
++  g_dsd.host_vertex_count = host_vertex_count;
++}
++
+ D3D12RenderTargetCache::~D3D12RenderTargetCache() {
+   Shutdown(true);
+ }
+@@ -883,6 +1073,36 @@ void D3D12RenderTargetCache::Shutdown(bool from_destructor) {
+   scene_post_depth_frame_ = UINT64_MAX;
+   scene_post_prev_dest_ = 0;
+   scene_post_rectangles_.clear();
++  // Saints Reborn: direct resolve and RT dead skip resources and state of this device.
++  direct_resolve_copy_pipeline_.Reset();
++  direct_resolve_copy_root_signature_.Reset();
++  direct_resolve_copy_init_tried_ = false;
++  direct_resolve_snapshot_rectangles_.clear();
++  for (DirectDepthVerifyEntry& entry : g_dd.entries) {
++    entry = DirectDepthVerifyEntry();
++  }
++  g_dd.retired.clear();
++  g_dd.result.Reset();
++  g_dd.readback.Reset();
++  g_dd.zero_upload.Reset();
++  std::ranges::fill(g_dd.slot_pending, false);
++  g_dd.pack.Reset();
++  g_dd.compare.Reset();
++  g_dd.root.Reset();
++  g_dd.ready = false;
++  g_dd.init_tried = false;
++  g_dm.entry = DirectMsaaVerifyEntry();
++  g_dm.result.Reset();
++  g_dm.readback.Reset();
++  g_dm.zero_upload.Reset();
++  std::ranges::fill(g_dm.slot_pending, false);
++  g_dm.pack.Reset();
++  g_dm.compare.Reset();
++  g_dm.root.Reset();
++  g_dm.ready = false;
++  g_dm.init_tried = false;
++  g_dsd.valid = false;
++  g_ds_stats.clear();
+ 
+   gpu::d3d12::objects::ReleaseAndNull(resolve_rov_clear_64bpp_pipeline_);
+   gpu::d3d12::objects::ReleaseAndNull(resolve_rov_clear_32bpp_pipeline_);
+@@ -997,8 +1217,16 @@ bool D3D12RenderTargetCache::Update(bool is_rasterization_done,
+   switch (GetPath()) {
+     case Path::kHostRenderTargets: {
+       RenderTarget* const* depth_and_color_render_targets = GetLastUpdateAccumulatedRenderTargets();
++      const std::vector<Transfer>* update_transfers = GetLastUpdateTransfers();
++      // Saints Reborn: RT dead skip.
++      if (g_rt_dead_skip_mode) {
++        update_transfers =
++            RtDeadSkipFilterTransfers(depth_and_color_render_targets, update_transfers,
++                                      is_rasterization_done, normalized_depth_control,
++                                      normalized_color_mask);
++      }
+       PerformTransfersAndResolveClears(1 + xenos::kMaxColorRenderTargets,
+-                                       depth_and_color_render_targets, GetLastUpdateTransfers());
++                                       depth_and_color_render_targets, update_transfers);
+       SetCommandListRenderTargets(depth_and_color_render_targets);
+     } break;
+     case Path::kPixelShaderInterlock: {
+@@ -1106,13 +1334,60 @@ bool D3D12RenderTargetCache::Resolve(IPhysicalMemory& memory, D3D12SharedMemory&
+     return true;
+   }
+ 
++  // Saints Reborn: the RT dead skip switch files are polled here, where it is cold.
++  RtDeadSkipPoll();
++  // Saints Reborn: a pending direct depth verify entry whose guest range another resolve writes can
++  // no longer be compared with a later load.
++  if (g_dd.verify && resolve_info.copy_dest_extent_length) {
++    u32 write_start = resolve_info.copy_dest_extent_start;
++    u32 write_end = write_start + resolve_info.copy_dest_extent_length;
++    for (DirectDepthVerifyEntry& entry : g_dd.entries) {
++      if (!entry.pending) {
++        continue;
++      }
++      if (resolve_info.IsCopyingDepth() && entry.base == resolve_info.copy_dest_base) {
++        // Replaced by this resolve.
++        continue;
++      }
++      if (write_start < entry.extent_start + entry.extent_length &&
++          entry.extent_start < write_end) {
++        entry.pending = false;
++        ++g_dd.superseded;
++      }
++    }
++  }
++
+   // Saints Reborn: the scene post-process modifies the source render target before it is copied.
+   ApplyScenePost(resolve_info);
+ 
+   DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
+ 
+   bool copied = false;
+-  if (resolve_info.copy_dest_extent_length) {
++  // Saints Reborn: direct resolve with the memory write skipped, when the only reader of this
++  // destination takes the render target straight into its texture.
++  bool memory_write_skipped = false;
++  if (resolve_info.copy_dest_extent_length && draw_resolution_scaled &&
++      GetPath() == Path::kHostRenderTargets && texture_cache.IsDirectResolveMemorySkipEnabled() &&
++      texture_cache.CanSkipResolveMemory(resolve_info.copy_dest_base)) {
++    texture_cache.InvalidateDirectResolves(resolve_info.copy_dest_extent_start,
++                                           resolve_info.copy_dest_extent_length, false);
++    if (SnapshotDirectResolve(resolve_info, texture_cache) &&
++        texture_cache.LastDirectResolveWroteConsumer()) {
++      texture_cache.SetDirectResolveMemorySkipped(resolve_info.copy_dest_base, true);
++      texture_cache.MarkRangeAsResolved(resolve_info.copy_dest_extent_start,
++                                        resolve_info.copy_dest_extent_length);
++      written_address_out = resolve_info.copy_dest_extent_start;
++      written_length_out = resolve_info.copy_dest_extent_length;
++      copied = true;
++      memory_write_skipped = true;
++    }
++  }
++  if (resolve_info.copy_dest_extent_length && draw_resolution_scaled) {
++    texture_cache.CountResolveForStats(resolve_info.copy_dest_base,
++                                       resolve_info.coordinate_info.width_div_8 * 8,
++                                       resolve_info.height_div_8 * 8, memory_write_skipped);
++  }
++  if (resolve_info.copy_dest_extent_length && !memory_write_skipped) {
+     draw_state::ResolveCopyShaderConstants copy_shader_constants;
+     u32 copy_group_count_x, copy_group_count_y;
+     draw_state::ResolveCopyShaderIndex copy_shader =
+@@ -1227,6 +1502,17 @@ bool D3D12RenderTargetCache::Resolve(IPhysicalMemory& memory, D3D12SharedMemory&
+             shared_memory.MarkUAVWritesCommitNeeded();
+           }
+ 
++          // Saints Reborn: direct resolve. Older snapshots of this memory are out of date; take a
++          // new one if this resolve qualifies.
++          if (draw_resolution_scaled) {
++            texture_cache.InvalidateDirectResolves(resolve_info.copy_dest_extent_start,
++                                                   resolve_info.copy_dest_extent_length);
++            if (GetPath() == Path::kHostRenderTargets &&
++                SnapshotDirectResolve(resolve_info, texture_cache)) {
++              texture_cache.SetDirectResolveMemorySkipped(resolve_info.copy_dest_base, false);
++            }
++          }
++
+           texture_cache.MarkRangeAsResolved(resolve_info.copy_dest_extent_start,
+                                             resolve_info.copy_dest_extent_length);
+           written_address_out = resolve_info.copy_dest_extent_start;
+@@ -1362,13 +1648,14 @@ void D3D12RenderTargetCache::ApplyScenePost(const draw_state::ResolveRequest& re
+       depth = scene_post_depth_;
+     }
+     if (scene_post::WantsTrace()) {
+-      // The depth of the last draw alone is not visible here ("n/a").
++      RenderTarget* const used_depth = GetLastUpdateUsedRenderTargets()[0];
+       scene_post::Trace(std::format(
+           "frame {} last {} rects {} colour [{}] edram fmt {} msaa {} pitch {} | depth used [{}] "
+           "accumulated [{}] -> [{}] | clear colour {} depth {}",
+           frame, last, scene_post_rectangles_.size(),
+           color ? color->GetKey().GetDebugName() : "-", static_cast<u32>(edram.format),
+-          static_cast<u32>(edram.msaa_samples), static_cast<u32>(edram.pitch_tiles), "n/a",
++          static_cast<u32>(edram.msaa_samples), static_cast<u32>(edram.pitch_tiles),
++          used_depth ? used_depth->GetKey().GetDebugName() : "-",
+           accumulated_depth ? accumulated_depth->GetKey().GetDebugName() : "-",
+           depth ? depth->GetKey().GetDebugName() : "-", resolve_info.IsClearingColor(),
+           resolve_info.IsClearingDepth()));
+@@ -1446,6 +1733,1589 @@ void D3D12RenderTargetCache::ApplyScenePost(const draw_state::ResolveRequest& re
+   }
+ }
+ 
++const std::vector<RenderTargetCache::Transfer>* D3D12RenderTargetCache::RtDeadSkipFilterTransfers(
++    RenderTarget* const* render_targets, const std::vector<Transfer>* transfers,
++    bool is_rasterization_done, xenos::reg::RB_DEPTHCONTROL normalized_depth_control,
++    u32 normalized_color_mask) {
++  // The transfers into a render target are dropped when the draw that triggers them overwrites
++  // every transferred sample of it unconditionally: one Direct3D 9 style clear rectangle
++  // (kRectangleList, 3 vertices), no pixel kill, culling or user clip planes, full AA mask,
++  // scissor and viewport (or the screen space rectangle) covering every transferred rectangle.
++  // Depth: z write with ALWAYS and stencil ALWAYS with REPLACE or ZERO and write mask FF on both
++  // faces. Color: all components written, blend ONE / ZERO / ADD, no alpha test or alpha to
++  // coverage. And no other transfer of the same update reads the render target. In Saints Row,
++  // the 3 big transfers of each frame are each followed by such a clear rectangle.
++  constexpr u32 kRtCount = 1 + xenos::kMaxColorRenderTargets;
++  const std::vector<Transfer>* result = transfers;
++  bool any_transfer = false;
++  for (u32 i = 0; i < kRtCount; ++i) {
++    if (!transfers[i].empty()) {
++      any_transfer = true;
++      break;
++    }
++  }
++  if (any_transfer) {
++    const xenos::RegisterFile& regs = GetRegisterFile();
++    auto draw_initiator = regs.Get<xenos::reg::VGT_DRAW_INITIATOR>();
++    auto sc_mode_cntl = regs.Get<xenos::reg::PA_SU_SC_MODE_CNTL>();
++    auto vte_cntl = regs.Get<xenos::reg::PA_CL_VTE_CNTL>();
++    auto color_control = regs.Get<xenos::reg::RB_COLORCONTROL>();
++    auto stencil_ref_mask = regs.Get<xenos::reg::RB_STENCILREFMASK>();
++    auto stencil_ref_mask_bf =
++        regs.Get<xenos::reg::RB_STENCILREFMASK>(xenos::Register::RB_STENCILREFMASK_BF);
++    draw_state::Scissor scissor;
++    draw_state::GetScissor(regs, scissor);
++    f32 viewport_x_scale = std::abs(regs.Get<f32>(xenos::Register::PA_CL_VPORT_XSCALE));
++    f32 viewport_x_offset = regs.Get<f32>(xenos::Register::PA_CL_VPORT_XOFFSET);
++    f32 viewport_y_scale = std::abs(regs.Get<f32>(xenos::Register::PA_CL_VPORT_YSCALE));
++    f32 viewport_y_offset = regs.Get<f32>(xenos::Register::PA_CL_VPORT_YOFFSET);
++    u32 common_reason = kDsOk;
++    // XDK clears draw a window coordinate rectangle (VTE 0x300, no viewport transform).
++    bool screen_space = false;
++    if (!g_dsd.valid || !is_rasterization_done || !g_dsd.host_vertex_count) {
++      common_reason = kDsDraw;
++    } else if (draw_initiator.prim_type != xenos::PrimitiveType::kRectangleList ||
++               draw_initiator.num_indices != 3) {
++      common_reason = kDsPrim;
++    } else if (g_dsd.ps_kills) {
++      common_reason = kDsKill;
++    } else if (sc_mode_cntl.cull_front || sc_mode_cntl.cull_back ||
++               static_cast<u32>(sc_mode_cntl.poly_mode) != 0) {
++      common_reason = kDsCull;
++    } else if (regs[xenos::Register::PA_CL_CLIP_CNTL] & 0x3F) {
++      common_reason = kDsClip;
++    } else if ((regs[xenos::Register::PA_SC_AA_MASK] & 0xF) != 0xF) {
++      common_reason = kDsAa;
++    } else if (sc_mode_cntl.vtx_window_offset_enable &&
++               regs[xenos::Register::PA_SC_WINDOW_OFFSET]) {
++      common_reason = kDsVte;
++    } else if (!(vte_cntl.vport_x_scale_ena && vte_cntl.vport_x_offset_ena &&
++                 vte_cntl.vport_y_scale_ena && vte_cntl.vport_y_offset_ena)) {
++      if ((vte_cntl.value & 0x3F) == 0 && g_dsd.has_rect) {
++        screen_space = true;
++      } else {
++        common_reason = kDsVte;
++      }
++    }
++    auto is_full_stencil = [](xenos::CompareFunction func, xenos::StencilOp zpass,
++                              u32 write_mask) {
++      return func == xenos::CompareFunction::kAlways &&
++             (zpass == xenos::StencilOp::kReplace || zpass == xenos::StencilOp::kZero) &&
++             write_mask == 0xFF;
++    };
++    // Direct3D 9 clear rectangles carry pixel center coordinates (-0.5 to W-0.5), and the host
++    // viewport adds 0.5 with the half pixel offset and Direct3D pixel centers, so the rectangle is
++    // compared in that space.
++    f32 half_pixel_offset = (GetXenosSettings().half_pixel_offset.Get() &&
++                             regs.Get<xenos::reg::PA_SU_VTX_CNTL>().pix_center ==
++                                 xenos::PixelCenter::kD3DZero)
++                                ? 0.5f
++                                : 0.0f;
++    RenderTarget* const* used_render_targets = GetLastUpdateUsedRenderTargets();
++    for (u32 i = 0; i < kRtCount; ++i) {
++      std::vector<Transfer>& kept_transfers = rt_dead_skip_kept_transfers_[i];
++      kept_transfers.clear();
++      const std::vector<Transfer>& rt_transfers = transfers[i];
++      if (rt_transfers.empty()) {
++        continue;
++      }
++      RenderTarget* const rt = render_targets[i];
++      const RenderTargetKey rt_key = rt ? rt->GetKey() : RenderTargetKey();
++      u32 tiles = 0;
++      for (const Transfer& transfer : rt_transfers) {
++        tiles += transfer.end_tiles - transfer.start_tiles;
++      }
++      RtDeadSkipStats& stats =
++          g_ds_stats[u64{rt_key.key} |
++                     (u64{rt_transfers[0].source ? rt_transfers[0].source->GetKey().key : 0}
++                      << 32)];
++      ++stats.updates;
++      stats.tiles += tiles;
++      u32 reason = common_reason;
++      if (reason == kDsOk && (!rt || !used_render_targets[i])) {
++        reason = kDsUnused;
++      }
++      if (reason == kDsOk && i != 0 && g_rt_dead_skip_depth_only) {
++        reason = kDsColorMask;
++      }
++      if (reason == kDsOk) {
++        if (i == 0) {
++          const xenos::reg::RB_DEPTHCONTROL dc = normalized_depth_control;
++          if (!dc.z_enable || !dc.z_write_enable ||
++              dc.zfunc != xenos::CompareFunction::kAlways) {
++            reason = kDsDepth;
++          } else if (!dc.stencil_enable ||
++                     !is_full_stencil(dc.stencilfunc, dc.stencilzpass,
++                                      stencil_ref_mask.stencilwritemask) ||
++                     (dc.backface_enable &&
++                      !is_full_stencil(dc.stencilfunc_bf, dc.stencilzpass_bf,
++                                       stencil_ref_mask_bf.stencilwritemask))) {
++            reason = kDsStencil;
++          }
++        } else {
++          u32 color_index = i - 1;
++          if (((normalized_color_mask >> (4 * color_index)) & 0xF) != 0xF) {
++            reason = kDsColorMask;
++          } else if ((regs[xenos::reg::RB_BLENDCONTROL::kRTRegisterIndices[color_index]] &
++                      0x1FFF1FFF) != 0x00010001) {
++            reason = kDsBlend;
++          } else if ((color_control.alpha_test_enable &&
++                      color_control.alpha_func != xenos::CompareFunction::kAlways) ||
++                     color_control.alpha_to_mask_enable) {
++            reason = kDsAlpha;
++          }
++        }
++      }
++      if (reason == kDsOk) {
++        u32 scissor_x0 = scissor.offset[0], scissor_y0 = scissor.offset[1];
++        u32 scissor_x1 = scissor_x0 + scissor.extent[0];
++        u32 scissor_y1 = scissor_y0 + scissor.extent[1];
++        for (const Transfer& transfer : rt_transfers) {
++          Transfer::Rectangle rectangles[Transfer::kMaxRectanglesWithCutout];
++          u32 rectangle_count =
++              transfer.GetRectangles(rt_key.base_tiles, rt_key.GetPitchTiles(),
++                                     rt_key.msaa_samples, rt_key.Is64bpp(), rectangles);
++          for (u32 j = 0; j < rectangle_count && reason == kDsOk; ++j) {
++            const Transfer::Rectangle& rectangle = rectangles[j];
++            u32 x0 = rectangle.x_pixels, y0 = rectangle.y_pixels;
++            u32 x1 = x0 + rectangle.width_pixels, y1 = y0 + rectangle.height_pixels;
++            if (x0 < scissor_x0 || y0 < scissor_y0 || x1 > scissor_x1 || y1 > scissor_y1) {
++              reason = kDsScissor;
++            } else if (screen_space
++                           ? (static_cast<f32>(x0) < g_dsd.rect[0] + half_pixel_offset ||
++                              static_cast<f32>(x1) > g_dsd.rect[2] + half_pixel_offset ||
++                              static_cast<f32>(y0) < g_dsd.rect[1] + half_pixel_offset ||
++                              static_cast<f32>(y1) > g_dsd.rect[3] + half_pixel_offset)
++                           : (static_cast<f32>(x0) < viewport_x_offset - viewport_x_scale ||
++                              static_cast<f32>(x1) > viewport_x_offset + viewport_x_scale ||
++                              static_cast<f32>(y0) < viewport_y_offset - viewport_y_scale ||
++                              static_cast<f32>(y1) > viewport_y_offset + viewport_y_scale)) {
++              reason = kDsViewport;
++            }
++          }
++          if (reason != kDsOk) {
++            break;
++          }
++        }
++      }
++      if (reason == kDsOk) {
++        for (u32 j = 0; j < kRtCount && reason == kDsOk; ++j) {
++          // The render target's own transfers may name it as their host depth source (the host
++          // depth of the tiles it held before); all of them are dropped together, so only the
++          // other render targets matter.
++          if (j == i) {
++            continue;
++          }
++          for (const Transfer& other_transfer : transfers[j]) {
++            if (other_transfer.source == rt || other_transfer.host_depth_source == rt) {
++              reason = kDsOrder;
++              break;
++            }
++          }
++        }
++      }
++      if (reason != kDsOk) {
++        ++stats.reasons[reason];
++        kept_transfers = rt_transfers;
++        if (tiles >= 256 && g_ds_sample.empty()) {
++          g_ds_sample = std::format(
++              " | sample kept: rt {} {} tiles reason {} | dc {:08X} srm {:08X} bf {:08X} sc {:08X} "
++              "vte {:08X} clip {:08X} aa {:08X} cc {:08X} blend {:08X} cmask {:04X} prim {} n {} "
++              "scissor {},{} {}x{} vp {} {} {} {} kill {} verts {} rect fail {} {} "
++              "{:.1f},{:.1f}-{:.1f},{:.1f}",
++              i, tiles, kDsReasonNames[reason], normalized_depth_control.value,
++              regs[xenos::Register::RB_STENCILREFMASK], regs[xenos::Register::RB_STENCILREFMASK_BF],
++              sc_mode_cntl.value, vte_cntl.value, regs[xenos::Register::PA_CL_CLIP_CNTL],
++              regs[xenos::Register::PA_SC_AA_MASK], color_control.value,
++              regs[xenos::reg::RB_BLENDCONTROL::kRTRegisterIndices[i ? i - 1 : 0]],
++              normalized_color_mask, static_cast<u32>(draw_initiator.prim_type),
++              static_cast<u32>(draw_initiator.num_indices), scissor.offset[0], scissor.offset[1],
++              scissor.extent[0], scissor.extent[1], viewport_x_scale, viewport_x_offset,
++              viewport_y_scale, viewport_y_offset, g_dsd.ps_kills ? 1 : 0, g_dsd.host_vertex_count,
++              g_dsd.rect_fail, g_dsd.has_rect ? 1 : 0, g_dsd.rect[0], g_dsd.rect[1], g_dsd.rect[2],
++              g_dsd.rect[3]);
++        }
++        continue;
++      }
++      ++stats.skipped;
++      stats.skipped_tiles += tiles;
++      if (g_rt_dead_skip_mode < 2) {
++        // Statistics only.
++        kept_transfers = rt_transfers;
++        continue;
++      }
++      if (g_rt_dead_skip_mode == 3) {
++        // Poison: the draw must overwrite the whole sentinel, otherwise it shows in the frame.
++        auto& d3d12_rt = *static_cast<D3D12RenderTarget*>(rt);
++        DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
++        for (const Transfer& transfer : rt_transfers) {
++          Transfer::Rectangle rectangles[Transfer::kMaxRectanglesWithCutout];
++          u32 rectangle_count =
++              transfer.GetRectangles(rt_key.base_tiles, rt_key.GetPitchTiles(),
++                                     rt_key.msaa_samples, rt_key.Is64bpp(), rectangles);
++          if (!rectangle_count) {
++            continue;
++          }
++          D3D12_RECT d3d_rects[Transfer::kMaxRectanglesWithCutout];
++          for (u32 j = 0; j < rectangle_count; ++j) {
++            d3d_rects[j].left =
++                static_cast<LONG>(rectangles[j].x_pixels * GetDrawResolutionScaleX());
++            d3d_rects[j].top =
++                static_cast<LONG>(rectangles[j].y_pixels * GetDrawResolutionScaleY());
++            d3d_rects[j].right =
++                static_cast<LONG>((rectangles[j].x_pixels + rectangles[j].width_pixels) *
++                                  GetDrawResolutionScaleX());
++            d3d_rects[j].bottom =
++                static_cast<LONG>((rectangles[j].y_pixels + rectangles[j].height_pixels) *
++                                  GetDrawResolutionScaleY());
++          }
++          if (rt_key.is_depth) {
++            command_processor_.PushTransitionBarrier(
++                d3d12_rt.GetResource(),
++                d3d12_rt.SetResourceState(D3D12_RESOURCE_STATE_DEPTH_WRITE),
++                D3D12_RESOURCE_STATE_DEPTH_WRITE);
++            command_processor_.SubmitBarriers();
++            command_list.D3DClearDepthStencilView(
++                d3d12_rt.GetDescriptorDraw().GetHandle(),
++                D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 0.123f, 0xA5, rectangle_count,
++                d3d_rects);
++          } else {
++            static const f32 kPoison[4] = {1.0f, 0.0f, 1.0f, 0.5f};
++            command_processor_.PushTransitionBarrier(
++                d3d12_rt.GetResource(),
++                d3d12_rt.SetResourceState(D3D12_RESOURCE_STATE_RENDER_TARGET),
++                D3D12_RESOURCE_STATE_RENDER_TARGET);
++            command_processor_.SubmitBarriers();
++            command_list.D3DClearRenderTargetView(
++                d3d12_rt.GetDescriptorLoadSeparate().IsValid()
++                    ? d3d12_rt.GetDescriptorLoadSeparate().GetHandle()
++                    : d3d12_rt.GetDescriptorDraw().GetHandle(),
++                kPoison, rectangle_count, d3d_rects);
++          }
++        }
++      }
++    }
++    result = rt_dead_skip_kept_transfers_;
++    u64 now = rex::Clock::QueryHostUptimeMillis();
++    if (!g_ds_log_tick) {
++      g_ds_log_tick = now;
++    }
++    if (now - g_ds_log_tick >= 10000) {
++      f64 seconds = static_cast<f64>(now - g_ds_log_tick) / 1000.0;
++      g_ds_log_tick = now;
++      auto describe = [](u32 key_value) {
++        RenderTargetKey key;
++        key.key = key_value;
++        return std::format("{}@{} p{} x{} f{}", key.is_depth ? "D" : "C",
++                           static_cast<u32>(key.base_tiles),
++                           static_cast<u32>(key.pitch_tiles_at_32bpp) * 80,
++                           static_cast<u32>(1) << static_cast<u32>(key.msaa_samples),
++                           static_cast<u32>(key.resource_format));
++      };
++      std::string out;
++      for (const auto& [pair_key, pair_stats] : g_ds_stats) {
++        out += std::format(" [{} <- {}: {:.1f}/s {:.0f} tiles/s | dead {:.1f}/s {:.0f} tiles/s",
++                           describe(static_cast<u32>(pair_key)),
++                           describe(static_cast<u32>(pair_key >> 32)),
++                           static_cast<f64>(pair_stats.updates) / seconds,
++                           static_cast<f64>(pair_stats.tiles) / seconds,
++                           static_cast<f64>(pair_stats.skipped) / seconds,
++                           static_cast<f64>(pair_stats.skipped_tiles) / seconds);
++        for (u32 r = 1; r < kDsReasons; ++r) {
++          if (pair_stats.reasons[r]) {
++            out += std::format(" | {} {:.1f}/s", kDsReasonNames[r],
++                               static_cast<f64>(pair_stats.reasons[r]) / seconds);
++          }
++        }
++        out += "]";
++      }
++      static const char* const kModeNames[] = {"off", "stats only", "SKIP", "SKIP + POISON"};
++      REXGPU_INFO("RT DEAD SKIP (NATIVE11{}, {}, {:.0f} s):{}{}",
++                  g_rt_dead_skip_depth_only ? " M4 depth only" : "",
++                  kModeNames[g_rt_dead_skip_mode], seconds, out, g_ds_sample);
++      g_ds_stats.clear();
++      g_ds_sample.clear();
++    }
++  }
++  g_dsd.valid = false;
++  return result;
++}
++
++// Saints Reborn: direct resolve. For a resolve of a whole plain 8888 color render target into an
++// 8888 texture, the host render target region is also copied into the texture that loads the
++// destination (or a snapshot owned by the texture cache), so loading that texture later is a
++// copy or nothing instead of an untile from the scaled resolve buffer. The normal resolve still
++// runs unless its memory write may be skipped (see Resolve).
++namespace {
++
++const char kDirectResolveCopyCS[] = R"(
++Texture2D<float4> source : register(t0);
++RWTexture2D<unorm float4> dest : register(u0);
++cbuffer constants : register(b0) {
++  uint2 origin;
++  uint2 size;
++  uint swap_red_blue;
++  float scale;
++};
++[numthreads(8, 8, 1)]
++void main(uint3 id : SV_DispatchThreadID) {
++  if (id.x >= size.x || id.y >= size.y) return;
++  float4 color = source.Load(int3(origin + id.xy, 0));
++  if (swap_red_blue) color = color.bgra;
++  dest[id.xy] = saturate(color * scale);
++}
++)";
++
++// Direct depth resolve: float24 depth resolves of a whole 1x D24FS8 render target are written
++// straight into the texture that reads them, like the 8888 color direct resolve. The host depth is
++// packed exactly like the EDRAM dump (PreClampedDepthTo20e4 from [0, 0.5), same rounding) and
++// decoded exactly like the k_24_8_FLOAT texture load, so the texel bits are the ones the emulated
++// path produces. On unless the dist file direct_resolve_depth.off exists;
++// direct_resolve_depth_verify instead keeps the normal resolve and load and compares the direct
++// result, written into a private texture, with the loaded texture bit for bit.
++const char kDirectDepthCS[] = R"(
++Texture2D<float> source : register(t0);
++Texture2D<float> loaded : register(t1);
++RWTexture2D<float> dest : register(u0);
++RWByteAddressBuffer result : register(u1);
++cbuffer constants : register(b0) {
++  uint2 origin;
++  uint2 size;
++  // Bit 0: round; bits 8-15 / 16-23: first covered host pixel x / y (half-pixel offset fill).
++  uint round_to_nearest_even;
++};
++uint PackFloat20e4(uint f32) {
++  uint f24;
++  if (f32 < 0x38000000u) {
++    uint shift = min(112u - (f32 >> 23), 24u);
++    f24 = ((f32 & 0x7FFFFFu) | 0x800000u) >> shift;
++  } else {
++    f24 = f32 + 0xC8800000u;
++  }
++  if ((round_to_nearest_even & 1u) != 0u) {
++    f24 = f24 + 3u + ((f24 >> 3) & 1u);
++  }
++  return (f24 >> 3) & 0xFFFFFFu;
++}
++uint DecodeFloat20e4(uint f24) {
++  if (f24 == 0u) return 0u;
++  uint mantissa = f24 & 0xFFFFFu;
++  uint exponent = f24 >> 20;
++  if (exponent == 0u) {
++    uint shift = (31u - firstbithigh(mantissa)) - 11u;
++    exponent = 1u - shift;
++    mantissa = (mantissa << shift) & 0xFFFFFu;
++  }
++  return (exponent << 23) + 0x38000000u + (mantissa << 3);
++}
++[numthreads(8, 8, 1)]
++void pack_main(uint3 id : SV_DispatchThreadID) {
++  if (id.x >= size.x || id.y >= size.y) return;
++  // Resolution scale + half-pixel offset: the resolve stretches the first surely covered host
++  // pixel over the left and top sides of the area
++  // (resolve_resolution_scale_fill_half_pixel_offset), same here.
++  uint2 fill_first = uint2((round_to_nearest_even >> 8) & 0xFFu,
++                           (round_to_nearest_even >> 16) & 0xFFu);
++  uint f32 = asuint(source.Load(int3(origin + max(id.xy, fill_first), 0)));
++  dest[id.xy] = asfloat(DecodeFloat20e4(PackFloat20e4(f32)));
++}
++[numthreads(8, 8, 1)]
++void compare_main(uint3 id : SV_DispatchThreadID) {
++  if (id.x >= size.x || id.y >= size.y) return;
++  uint direct = asuint(source.Load(int3(id.xy, 0)));
++  uint expected = asuint(loaded.Load(int3(id.xy, 0)));
++  if (expected != direct) {
++    uint previous;
++    result.InterlockedAdd(0, 1u, previous);
++    if (previous == 0u) result.Store3(8, uint3(id.x | (id.y << 16), expected, direct));
++    result.InterlockedMax(4, expected > direct ? expected - direct : direct - expected);
++  }
++}
++)";
++
++// Direct MSAA color resolve: a dedicated bit exact 4x to 1x resolve for the observed 0E93C000
++// prepass texture (640x384 at 2x resolution scale only). The normal resolve sources used to
++// generate the SDK bytecode are resolve.xesli (MSAA accumulation and bias order) and
++// pixel_formats.xesli XePackR8G8B8A8UNorm (saturate * 255 + 0.5, then float to uint truncation).
++// On unless the dist file direct_resolve_msaa.off exists; direct_resolve_msaa_verify compares
++// instead, like the depth one.
++const char kDirectMsaaCS[] = R"(
++Texture2DMS<float4, 4> source_msaa : register(t0);
++Texture2D<uint4> direct_texture : register(t1);
++Texture2D<uint4> loaded_texture : register(t2);
++RWTexture2D<uint4> dest : register(u0);
++RWByteAddressBuffer result : register(u1);
++cbuffer constants : register(b0) {
++  uint2 origin;
++  uint2 size;
++  uint2 fill_first;
++};
++uint PackRGBA8(uint4 value) {
++  return value.x | (value.y << 8) | (value.z << 16) | (value.w << 24);
++}
++[numthreads(8, 8, 1)]
++void pack_main(uint3 id : SV_DispatchThreadID) {
++  if (id.x >= size.x || id.y >= size.y) return;
++  uint2 source_coord = origin + max(id.xy, fill_first);
++  // Match XeResolveLoad*RGBAColors: accumulate selected samples, halve the
++  // exponent factor at each averaging level, multiply once, then swap R/B.
++  precise float4 color = source_msaa.Load(source_coord, 0);
++  precise float exp_bias = 1.0f;
++  exp_bias *= 0.5f;
++  color += source_msaa.Load(source_coord, 1);
++  exp_bias *= 0.5f;
++  color += source_msaa.Load(source_coord, 2);
++  color += source_msaa.Load(source_coord, 3);
++  color *= exp_bias;
++  color = color.bgra;
++  // XePackR8G8B8A8UNorm: round half up via +0.5 followed by truncation.
++  dest[id.xy] = uint4(saturate(color) * 255.0f + 0.5f);
++}
++[numthreads(8, 8, 1)]
++void compare_main(uint3 id : SV_DispatchThreadID) {
++  if (id.x >= size.x || id.y >= size.y) return;
++  uint4 expected = loaded_texture.Load(int3(id.xy, 0));
++  uint4 actual = direct_texture.Load(int3(id.xy, 0));
++  if (any(expected != actual)) {
++    uint previous;
++    result.InterlockedAdd(0, 1u, previous);
++    uint4 difference = uint4(abs(int4(expected) - int4(actual)));
++    uint maximum = max(max(difference.x, difference.y), max(difference.z, difference.w));
++    result.InterlockedMax(4, maximum);
++    if (previous == 0u) {
++      result.Store3(8, uint3(id.x | (id.y << 16), PackRGBA8(expected), PackRGBA8(actual)));
++    }
++    if (id.x < fill_first.x || id.y < fill_first.y) {
++      result.InterlockedAdd(20, 1u, previous);
++    }
++  }
++}
++)";
++
++/**
++ * Compiles one compute shader entry point of the direct resolves with d3dcompiler_47.dll, which
++ * stays loaded. Failures are logged with the prefix; what names the shader in the messages.
++ */
++Microsoft::WRL::ComPtr<ID3DBlob> CompileDirectResolveShader(const char* log_prefix,
++                                                           const char* source, size_t source_size,
++                                                           const char* source_name,
++                                                           const char* entry_point,
++                                                           const char* what) {
++  static const pD3DCompile compile = []() -> pD3DCompile {
++    HMODULE compiler = LoadLibraryW(L"d3dcompiler_47.dll");
++    return compiler ? reinterpret_cast<pD3DCompile>(GetProcAddress(compiler, "D3DCompile"))
++                    : nullptr;
++  }();
++  if (!compile) {
++    REXGPU_ERROR("{}: D3DCompile not available", log_prefix);
++    return nullptr;
++  }
++  Microsoft::WRL::ComPtr<ID3DBlob> code;
++  Microsoft::WRL::ComPtr<ID3DBlob> errors;
++  HRESULT hr = compile(source, source_size, source_name, nullptr, nullptr, entry_point, "cs_5_1",
++                       D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors);
++  if (errors) {
++    REXGPU_ERROR("{}: shader compiler output: {}", log_prefix,
++                 std::string(static_cast<const char*>(errors->GetBufferPointer()),
++                             errors->GetBufferSize()));
++  }
++  if (FAILED(hr) || !code) {
++    REXGPU_ERROR("{}: failed to compile {} (0x{:08X})", log_prefix, what, static_cast<u32>(hr));
++    return nullptr;
++  }
++  return code;
++}
++
++/**
++ * Creates the root signature and the pack and compare pipelines of the direct depth or MSAA
++ * resolve: root constants, one descriptor table per SRV and UAV range, and the result buffer UAV
++ * (u1) last.
++ */
++bool CreateDirectResolveVerifyPipelines(const gpu::d3d12::D3D12Provider& provider,
++                                        const char* log_prefix, const char* source,
++                                        size_t source_size, const char* source_name,
++                                        u32 constant_count, u32 srv_count,
++                                        Microsoft::WRL::ComPtr<ID3D12RootSignature>& root,
++                                        Microsoft::WRL::ComPtr<ID3D12PipelineState>& pack,
++                                        Microsoft::WRL::ComPtr<ID3D12PipelineState>& compare) {
++  D3D12_DESCRIPTOR_RANGE ranges[4] = {};
++  u32 range_count = srv_count + 1;
++  for (u32 i = 0; i < range_count; ++i) {
++    bool is_srv = i < srv_count;
++    ranges[i].RangeType =
++        is_srv ? D3D12_DESCRIPTOR_RANGE_TYPE_SRV : D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
++    ranges[i].NumDescriptors = 1;
++    ranges[i].BaseShaderRegister = is_srv ? i : 0;
++  }
++  D3D12_ROOT_PARAMETER parameters[6] = {};
++  parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
++  parameters[0].Constants.Num32BitValues = constant_count;
++  parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
++  for (u32 i = 0; i < range_count; ++i) {
++    parameters[1 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
++    parameters[1 + i].DescriptorTable.NumDescriptorRanges = 1;
++    parameters[1 + i].DescriptorTable.pDescriptorRanges = &ranges[i];
++    parameters[1 + i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
++  }
++  D3D12_ROOT_PARAMETER& result_parameter = parameters[1 + range_count];
++  result_parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
++  result_parameter.Descriptor.ShaderRegister = 1;
++  result_parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
++  D3D12_ROOT_SIGNATURE_DESC desc = {};
++  desc.NumParameters = 2 + range_count;
++  desc.pParameters = parameters;
++  root.Attach(gpu::d3d12::objects::CreateRootSignature(provider, desc));
++  if (!root) {
++    REXGPU_ERROR("{}: failed to create the root signature", log_prefix);
++    return false;
++  }
++  const char* const entry_points[2] = {"pack_main", "compare_main"};
++  for (u32 i = 0; i < 2; ++i) {
++    Microsoft::WRL::ComPtr<ID3DBlob> code = CompileDirectResolveShader(
++        log_prefix, source, source_size, source_name, entry_points[i], entry_points[i]);
++    if (!code) {
++      return false;
++    }
++    D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline_desc = {};
++    pipeline_desc.pRootSignature = root.Get();
++    pipeline_desc.CS.pShaderBytecode = code->GetBufferPointer();
++    pipeline_desc.CS.BytecodeLength = code->GetBufferSize();
++    Microsoft::WRL::ComPtr<ID3D12PipelineState>& pipeline = i ? compare : pack;
++    HRESULT hr = provider.GetDevice()->CreateComputePipelineState(&pipeline_desc,
++                                                                  IID_PPV_ARGS(&pipeline));
++    if (FAILED(hr)) {
++      REXGPU_ERROR("{}: failed to create the {} pipeline (0x{:08X})", log_prefix, entry_points[i],
++                   static_cast<u32>(hr));
++      return false;
++    }
++  }
++  return true;
++}
++
++/**
++ * Creates the result buffer, its readback copy and a zeroed upload buffer for the compares of a
++ * verify mode, all with slot_count slots of 32 bytes.
++ */
++bool CreateDirectResolveVerifyBuffers(ID3D12Device* device, u32 slot_count,
++                                      Microsoft::WRL::ComPtr<ID3D12Resource>& result,
++                                      Microsoft::WRL::ComPtr<ID3D12Resource>& readback,
++                                      Microsoft::WRL::ComPtr<ID3D12Resource>& zero_upload) {
++  D3D12_RESOURCE_DESC desc = {};
++  desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
++  desc.Width = u64{slot_count} * 32;
++  desc.Height = 1;
++  desc.DepthOrArraySize = 1;
++  desc.MipLevels = 1;
++  desc.SampleDesc.Count = 1;
++  desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++  desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
++  if (FAILED(device->CreateCommittedResource(
++          &gpu::d3d12::objects::kHeapPropertiesDefault, D3D12_HEAP_FLAG_NONE, &desc,
++          D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&result)))) {
++    return false;
++  }
++  desc.Flags = D3D12_RESOURCE_FLAG_NONE;
++  if (FAILED(device->CreateCommittedResource(
++          &gpu::d3d12::objects::kHeapPropertiesReadback, D3D12_HEAP_FLAG_NONE, &desc,
++          D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback)))) {
++    result.Reset();
++    return false;
++  }
++  // The zero source of the per-compare result slot, as default heap contents are undefined.
++  desc.Width = 256;
++  if (FAILED(device->CreateCommittedResource(
++          &gpu::d3d12::objects::kHeapPropertiesUpload, D3D12_HEAP_FLAG_NONE, &desc,
++          D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&zero_upload)))) {
++    result.Reset();
++    readback.Reset();
++    return false;
++  }
++  void* zero_mapping = nullptr;
++  D3D12_RANGE zero_read_range = {0, 0};
++  if (FAILED(zero_upload->Map(0, &zero_read_range, &zero_mapping))) {
++    result.Reset();
++    readback.Reset();
++    zero_upload.Reset();
++    return false;
++  }
++  std::memset(zero_mapping, 0, 256);
++  zero_upload->Unmap(0, nullptr);
++  return true;
++}
++
++/**
++ * Records one compare of a verify mode: zeroes the result slot, dispatches the compare shader
++ * over the direct texture (SRV table root_srv_direct) and the loaded texture (the next table) and
++ * copies the slot to the readback buffer. The caller has checked the slot is free.
++ */
++bool RecordDirectResolveVerifyCompare(
++    D3D12CommandProcessor& command_processor, ID3D12RootSignature* root,
++    ID3D12PipelineState* compare, const u32* constants, u32 constant_count, u32 root_srv_direct,
++    u32 root_result, DXGI_FORMAT srv_format, ID3D12Resource* direct_texture,
++    D3D12_RESOURCE_STATES& direct_texture_state, ID3D12Resource* loaded, ID3D12Resource* result,
++    D3D12_RESOURCE_STATES& result_state, ID3D12Resource* readback, ID3D12Resource* zero_upload,
++    u32 slot, u32 copied_bytes, u32 host_width, u32 host_height) {
++  gpu::d3d12::objects::DescriptorCPUGPUHandlePair descriptors[2];
++  if (!command_processor.RequestOneUseSingleViewDescriptors(2, descriptors)) {
++    return false;
++  }
++  ID3D12Device* device = command_processor.GetD3D12Provider().GetDevice();
++  D3D12_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
++  srv_desc.Format = srv_format;
++  srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
++  srv_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
++  srv_desc.Texture2D.MipLevels = 1;
++  device->CreateShaderResourceView(direct_texture, &srv_desc, descriptors[0].first);
++  device->CreateShaderResourceView(loaded, &srv_desc, descriptors[1].first);
++  if (direct_texture_state != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) {
++    command_processor.PushTransitionBarrier(direct_texture, direct_texture_state,
++                                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++    direct_texture_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
++  }
++  DeferredCommandList& command_list = command_processor.GetDeferredCommandList();
++  if (result_state != D3D12_RESOURCE_STATE_COPY_DEST) {
++    command_processor.PushTransitionBarrier(result, result_state, D3D12_RESOURCE_STATE_COPY_DEST);
++    result_state = D3D12_RESOURCE_STATE_COPY_DEST;
++  }
++  command_processor.SubmitBarriers();
++  command_list.D3DCopyBufferRegion(result, u64{slot} * 32, zero_upload, 0, 32);
++  command_processor.PushTransitionBarrier(result, D3D12_RESOURCE_STATE_COPY_DEST,
++                                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++  result_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
++  command_processor.SetExternalPipeline(compare);
++  command_list.D3DSetComputeRootSignature(root);
++  command_list.D3DSetComputeRoot32BitConstants(0, constant_count, constants, 0);
++  command_list.D3DSetComputeRootDescriptorTable(root_srv_direct, descriptors[0].second);
++  command_list.D3DSetComputeRootDescriptorTable(root_srv_direct + 1, descriptors[1].second);
++  command_list.D3DSetComputeRootUnorderedAccessView(
++      root_result, result->GetGPUVirtualAddress() + u64{slot} * 32);
++  command_processor.SubmitBarriers();
++  command_list.D3DDispatch((host_width + 7) / 8, (host_height + 7) / 8, 1);
++  command_processor.PushTransitionBarrier(result, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                                          D3D12_RESOURCE_STATE_COPY_SOURCE);
++  result_state = D3D12_RESOURCE_STATE_COPY_SOURCE;
++  command_processor.SubmitBarriers();
++  command_list.D3DCopyBufferRegion(readback, u64{slot} * 32, result, u64{slot} * 32,
++                                   copied_bytes);
++  return true;
++}
++
++void DirectDepthPoll() {
++  u64 now = rex::Clock::QueryHostUptimeMillis();
++  if (now - g_dd.poll_tick < 500) {
++    return;
++  }
++  g_dd.poll_tick = now;
++  bool verify = RexFlagExistsW(L"direct_resolve_depth_verify");
++  // On by default (verify clean); direct_resolve_depth.off restores the normal path.
++  bool on = !verify && !RexFlagExistsW(L"direct_resolve_depth.off");
++  if (on != g_dd.on || verify != g_dd.verify) {
++    REXGPU_INFO("Direct depth resolve: {}", verify ? "VERIFY (compare only)" : on ? "ON" : "off");
++  }
++  g_dd.on = on;
++  g_dd.verify = verify;
++  if (!verify) {
++    for (DirectDepthVerifyEntry& entry : g_dd.entries) {
++      entry.pending = false;
++    }
++  }
++}
++
++bool DirectDepthEnsure(const gpu::d3d12::D3D12Provider& provider) {
++  if (g_dd.ready) {
++    return true;
++  }
++  if (g_dd.init_tried) {
++    return false;
++  }
++  g_dd.init_tried = true;
++  if (!CreateDirectResolveVerifyPipelines(provider, "Direct depth resolve", kDirectDepthCS,
++                                          sizeof(kDirectDepthCS) - 1, "direct_depth", 5, 2,
++                                          g_dd.root, g_dd.pack, g_dd.compare)) {
++    return false;
++  }
++  g_dd.ready = true;
++  REXGPU_INFO("Direct depth resolve: shaders ready");
++  return true;
++}
++
++/** Reads every finished per-compare result slot and releases retired verify textures. */
++void DirectDepthHarvest(D3D12CommandProcessor& command_processor) {
++  u64 completed = command_processor.GetCompletedSubmission();
++  std::erase_if(g_dd.retired, [completed](const auto& retired_texture) {
++    return retired_texture.first <= completed;
++  });
++  if (!g_dd.readback) {
++    return;
++  }
++  bool any = false;
++  for (u32 i = 0; i < kDirectDepthSlots; ++i) {
++    if (g_dd.slot_pending[i] && g_dd.slot_submission[i] <= completed) {
++      any = true;
++    }
++  }
++  if (!any) {
++    return;
++  }
++  D3D12_RANGE read_range = {0, size_t{kDirectDepthSlots} * 32};
++  void* mapping = nullptr;
++  if (FAILED(g_dd.readback->Map(0, &read_range, &mapping))) {
++    return;
++  }
++  for (u32 i = 0; i < kDirectDepthSlots; ++i) {
++    if (!g_dd.slot_pending[i] || g_dd.slot_submission[i] > completed) {
++      continue;
++    }
++    g_dd.slot_pending[i] = false;
++    u32 r[5];
++    std::memcpy(r, static_cast<const u8*>(mapping) + size_t{i} * 32, sizeof(r));
++    ++g_dd.harvested;
++    ++g_dd.total_harvested;
++    if (r[0]) {
++      ++g_dd.harvested_bad;
++      ++g_dd.total_harvested_bad;
++      g_dd.bad_texels += r[0];
++      g_dd.total_bad_texels += r[0];
++      g_dd.max_diff = std::max<u64>(g_dd.max_diff, r[1]);
++      if (g_dd.first_bad.empty()) {
++        g_dd.first_bad = std::format(
++            " | first bad compare: {:08X} {}x{} frame {} texels {} at {},{} loaded {:08X} "
++            "direct {:08X}",
++            g_dd.slot_base[i], g_dd.slot_w[i], g_dd.slot_h[i], g_dd.slot_frame[i], r[0],
++            r[2] & 0xFFFF, r[2] >> 16, r[3], r[4]);
++      }
++    }
++  }
++  D3D12_RANGE written_range = {0, 0};
++  g_dd.readback->Unmap(0, &written_range);
++}
++
++/** Logs every 10 s (window counters; since start = all harvested compares). */
++void DirectDepthMaybeLog(D3D12CommandProcessor& command_processor) {
++  DirectDepthHarvest(command_processor);
++  u64 now = rex::Clock::QueryHostUptimeMillis();
++  if (!g_dd.log_tick) {
++    g_dd.log_tick = now;
++  }
++  if (now - g_dd.log_tick < 10000) {
++    return;
++  }
++  f64 seconds = static_cast<f64>(now - g_dd.log_tick) / 1000.0;
++  g_dd.log_tick = now;
++  if (!g_dd.on && !g_dd.verify && !g_dd.direct_writes && !g_dd.verify_resolves) {
++    return;
++  }
++  REXGPU_INFO(
++      "DIRECT DEPTH RESOLVE ({}, {:.0f} s): direct writes {:.1f}/s | verify resolves {:.1f}/s "
++      "compares attempted {:.1f}/s dispatched {:.1f}/s (failed: ring {} descriptors {} alloc {} "
++      "size {}) texels {:.0f}/s, resolved but not loaded before the next one {}, superseded by "
++      "another resolve {} | window: compares checked {} BAD {} mismatching texels {} max |bits "
++      "diff| {}{} | since start: checked {} BAD {} mismatching texels {}",
++      g_dd.verify ? "VERIFY" : g_dd.on ? "ON" : "off", seconds,
++      static_cast<f64>(g_dd.direct_writes) / seconds,
++      static_cast<f64>(g_dd.verify_resolves) / seconds,
++      static_cast<f64>(g_dd.compare_attempts) / seconds,
++      static_cast<f64>(g_dd.compares) / seconds, g_dd.fail_ring, g_dd.fail_desc, g_dd.fail_alloc,
++      g_dd.size_differs, static_cast<f64>(g_dd.texels) / seconds, g_dd.not_loaded,
++      g_dd.superseded, g_dd.harvested, g_dd.harvested_bad, g_dd.bad_texels, g_dd.max_diff,
++      g_dd.first_bad, g_dd.total_harvested, g_dd.total_harvested_bad, g_dd.total_bad_texels);
++  g_dd.direct_writes = 0;
++  g_dd.verify_resolves = 0;
++  g_dd.compares = 0;
++  g_dd.texels = 0;
++  g_dd.compare_attempts = 0;
++  g_dd.fail_ring = 0;
++  g_dd.fail_desc = 0;
++  g_dd.fail_alloc = 0;
++  g_dd.size_differs = 0;
++  g_dd.not_loaded = 0;
++  g_dd.superseded = 0;
++  g_dd.harvested = 0;
++  g_dd.harvested_bad = 0;
++  g_dd.bad_texels = 0;
++  g_dd.max_diff = 0;
++  g_dd.first_bad.clear();
++}
++
++void DirectMsaaPoll() {
++  u64 now = rex::Clock::QueryHostUptimeMillis();
++  if (now - g_dm.poll_tick < 500) {
++    return;
++  }
++  g_dm.poll_tick = now;
++  bool verify = RexFlagExistsW(L"direct_resolve_msaa_verify");
++  // On by default (verify clean); direct_resolve_msaa.off restores the normal path.
++  bool on = !verify && !RexFlagExistsW(L"direct_resolve_msaa.off");
++  if (on != g_dm.on || verify != g_dm.verify) {
++    REXGPU_INFO("Direct MSAA resolve: {}", verify ? "VERIFY (compare only)" : on ? "ON" : "off");
++  }
++  g_dm.on = on;
++  g_dm.verify = verify;
++  if (!verify) {
++    g_dm.entry.pending = false;
++  }
++}
++
++bool DirectMsaaEnsure(const gpu::d3d12::D3D12Provider& provider) {
++  if (g_dm.ready) {
++    return true;
++  }
++  if (g_dm.init_tried) {
++    return false;
++  }
++  g_dm.init_tried = true;
++  if (!CreateDirectResolveVerifyPipelines(provider, "Direct MSAA resolve", kDirectMsaaCS,
++                                          sizeof(kDirectMsaaCS) - 1, "direct_msaa", 6, 3,
++                                          g_dm.root, g_dm.pack, g_dm.compare)) {
++    return false;
++  }
++  g_dm.ready = true;
++  REXGPU_INFO("Direct MSAA resolve: shaders ready");
++  return true;
++}
++
++void DirectMsaaHarvest(D3D12CommandProcessor& command_processor) {
++  if (!g_dm.readback) {
++    return;
++  }
++  u64 completed = command_processor.GetCompletedSubmission();
++  bool any = false;
++  for (u32 i = 0; i < kDirectMsaaSlots; ++i) {
++    if (g_dm.slot_pending[i] && g_dm.slot_submission[i] <= completed) {
++      any = true;
++    }
++  }
++  if (!any) {
++    return;
++  }
++  D3D12_RANGE read_range = {0, size_t{kDirectMsaaSlots} * 32};
++  void* mapping = nullptr;
++  if (FAILED(g_dm.readback->Map(0, &read_range, &mapping))) {
++    return;
++  }
++  for (u32 i = 0; i < kDirectMsaaSlots; ++i) {
++    if (!g_dm.slot_pending[i] || g_dm.slot_submission[i] > completed) {
++      continue;
++    }
++    g_dm.slot_pending[i] = false;
++    u32 r[6];
++    std::memcpy(r, static_cast<const u8*>(mapping) + size_t{i} * 32, sizeof(r));
++    ++g_dm.checked;
++    if (r[0]) {
++      ++g_dm.bad;
++      g_dm.bad_texels += r[0];
++      g_dm.max_diff = std::max<u64>(g_dm.max_diff, r[1]);
++      g_dm.border_bad += r[5];
++      if (!g_dm.have_first_bad) {
++        g_dm.have_first_bad = true;
++        g_dm.first_x = r[2] & 0xFFFFu;
++        g_dm.first_y = r[2] >> 16;
++        g_dm.first_expected = r[3];
++        g_dm.first_actual = r[4];
++      }
++    }
++  }
++  D3D12_RANGE written_range = {0, 0};
++  g_dm.readback->Unmap(0, &written_range);
++}
++
++void DirectMsaaMaybeLog(D3D12CommandProcessor& command_processor) {
++  DirectMsaaHarvest(command_processor);
++  u64 now = rex::Clock::QueryHostUptimeMillis();
++  if (!g_dm.log_tick) {
++    g_dm.log_tick = now;
++  }
++  if (now - g_dm.log_tick < 10000) {
++    return;
++  }
++  g_dm.log_tick = now;
++  if (g_dm.verify) {
++    u32 e = g_dm.first_expected, a = g_dm.first_actual;
++    REXGPU_INFO(
++        "DIRECT MSAA RESOLVE (VERIFY, 10 s): compares checked {} BAD {} mismatching texels {} max "
++        "|byte diff| {} first bad {},{} exp {},{},{},{} act {},{},{},{} | border mismatches {}",
++        g_dm.checked, g_dm.bad, g_dm.bad_texels, g_dm.max_diff,
++        g_dm.have_first_bad ? g_dm.first_x : 0u, g_dm.have_first_bad ? g_dm.first_y : 0u,
++        e & 0xFFu, (e >> 8) & 0xFFu, (e >> 16) & 0xFFu, e >> 24, a & 0xFFu, (a >> 8) & 0xFFu,
++        (a >> 16) & 0xFFu, a >> 24, g_dm.border_bad);
++  }
++  g_dm.checked = g_dm.bad = g_dm.bad_texels = g_dm.max_diff = g_dm.border_bad = 0;
++  g_dm.have_first_bad = false;
++}
++
++}  // namespace
++
++bool D3D12RenderTargetCache::IsDirectDepthVerifyOn() { return g_dd.verify; }
++
++int D3D12RenderTargetCache::DirectDepthVerifyWanted(u32 base, u32 width, u32 height) {
++  if (!g_dd.verify) {
++    return -1;
++  }
++  for (u32 i = 0; i < kDirectDepthVerifyEntries; ++i) {
++    const DirectDepthVerifyEntry& entry = g_dd.entries[i];
++    if (entry.pending && entry.base == base && entry.width == width && entry.height == height) {
++      return static_cast<int>(i);
++    }
++  }
++  return -1;
++}
++
++void D3D12RenderTargetCache::DirectDepthVerifyCompare(D3D12CommandProcessor& command_processor,
++                                                      int entry_index, ID3D12Resource* loaded) {
++  if (entry_index < 0 || entry_index >= static_cast<int>(kDirectDepthVerifyEntries)) {
++    return;
++  }
++  DirectDepthVerifyEntry& entry = g_dd.entries[entry_index];
++  // Every outcome below is counted.
++  entry.pending = false;
++  ++g_dd.compare_attempts;
++  if (!g_dd.ready || !entry.texture) {
++    ++g_dd.fail_alloc;
++    return;
++  }
++  const D3D12_RESOURCE_DESC loaded_desc = loaded->GetDesc();
++  if (loaded_desc.Width < entry.host_width || loaded_desc.Height < entry.host_height ||
++      loaded_desc.Format != DXGI_FORMAT_R32_FLOAT) {
++    ++g_dd.size_differs;
++    return;
++  }
++  if (!g_dd.result) {
++    if (!CreateDirectResolveVerifyBuffers(command_processor.GetD3D12Provider().GetDevice(),
++                                          kDirectDepthSlots, g_dd.result, g_dd.readback,
++                                          g_dd.zero_upload)) {
++      ++g_dd.fail_alloc;
++      return;
++    }
++    g_dd.result_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
++  }
++  u32 slot = g_dd.next_slot;
++  if (g_dd.slot_pending[slot]) {
++    DirectDepthHarvest(command_processor);
++  }
++  if (g_dd.slot_pending[slot]) {
++    ++g_dd.fail_ring;
++    return;
++  }
++  const u32 constants[5] = {0, 0, entry.host_width, entry.host_height, 0};
++  if (!RecordDirectResolveVerifyCompare(
++          command_processor, g_dd.root.Get(), g_dd.compare.Get(), constants, 5, 1, 4,
++          DXGI_FORMAT_R32_FLOAT, entry.texture.Get(), entry.state, loaded, g_dd.result.Get(),
++          g_dd.result_state, g_dd.readback.Get(), g_dd.zero_upload.Get(), slot, 20,
++          entry.host_width, entry.host_height)) {
++    ++g_dd.fail_desc;
++    return;
++  }
++  g_dd.next_slot = (slot + 1) % kDirectDepthSlots;
++  g_dd.slot_submission[slot] = command_processor.GetCurrentSubmission();
++  g_dd.slot_pending[slot] = true;
++  g_dd.slot_base[slot] = entry.base;
++  g_dd.slot_w[slot] = entry.width;
++  g_dd.slot_h[slot] = entry.height;
++  g_dd.slot_frame[slot] = entry.last_frame;
++  ++g_dd.compares;
++  g_dd.texels += u64{entry.host_width} * entry.host_height;
++}
++
++bool D3D12RenderTargetCache::IsDirectMsaaVerifyOn() { return g_dm.verify; }
++
++int D3D12RenderTargetCache::DirectMsaaVerifyWanted(u32 base, u32 width, u32 height) {
++  if (!g_dm.verify || !g_dm.entry.pending) {
++    return -1;
++  }
++  return g_dm.entry.base == base && g_dm.entry.width == width && g_dm.entry.height == height ? 0
++                                                                                           : -1;
++}
++
++void D3D12RenderTargetCache::DirectMsaaVerifyCompare(D3D12CommandProcessor& command_processor,
++                                                     int entry_index, ID3D12Resource* loaded) {
++  if (entry_index != 0) {
++    return;
++  }
++  DirectMsaaVerifyEntry& entry = g_dm.entry;
++  entry.pending = false;
++  ++g_dm.compare_attempts;
++  if (!g_dm.ready || !entry.texture) {
++    ++g_dm.fail_alloc;
++    return;
++  }
++  const D3D12_RESOURCE_DESC loaded_desc = loaded->GetDesc();
++  if (loaded_desc.Width < entry.host_width || loaded_desc.Height < entry.host_height ||
++      loaded_desc.Format != DXGI_FORMAT_R8G8B8A8_TYPELESS) {
++    ++g_dm.size_differs;
++    return;
++  }
++  if (!g_dm.result) {
++    if (!CreateDirectResolveVerifyBuffers(command_processor.GetD3D12Provider().GetDevice(),
++                                          kDirectMsaaSlots, g_dm.result, g_dm.readback,
++                                          g_dm.zero_upload)) {
++      ++g_dm.fail_alloc;
++      return;
++    }
++    g_dm.result_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
++  }
++  u32 slot = g_dm.next_slot;
++  if (g_dm.slot_pending[slot]) {
++    DirectMsaaHarvest(command_processor);
++  }
++  if (g_dm.slot_pending[slot]) {
++    ++g_dm.fail_ring;
++    return;
++  }
++  const u32 constants[6] = {0, 0, entry.host_width, entry.host_height, entry.fill_x, entry.fill_y};
++  if (!RecordDirectResolveVerifyCompare(
++          command_processor, g_dm.root.Get(), g_dm.compare.Get(), constants, 6, 2, 5,
++          DXGI_FORMAT_R8G8B8A8_UINT, entry.texture.Get(), entry.state, loaded, g_dm.result.Get(),
++          g_dm.result_state, g_dm.readback.Get(), g_dm.zero_upload.Get(), slot, 24,
++          entry.host_width, entry.host_height)) {
++    ++g_dm.fail_desc;
++    return;
++  }
++  g_dm.next_slot = (slot + 1) % kDirectMsaaSlots;
++  g_dm.slot_submission[slot] = command_processor.GetCurrentSubmission();
++  g_dm.slot_pending[slot] = true;
++  ++g_dm.compares;
++}
++
++bool D3D12RenderTargetCache::EnsureDirectResolveCopyPipeline() {
++  if (direct_resolve_copy_pipeline_) {
++    return true;
++  }
++  if (direct_resolve_copy_init_tried_) {
++    return false;
++  }
++  direct_resolve_copy_init_tried_ = true;
++  Microsoft::WRL::ComPtr<ID3DBlob> code = CompileDirectResolveShader(
++      "Direct resolve", kDirectResolveCopyCS, sizeof(kDirectResolveCopyCS) - 1,
++      "direct_resolve_copy", "main", "the copy shader");
++  if (!code) {
++    return false;
++  }
++  D3D12_DESCRIPTOR_RANGE ranges[2] = {};
++  ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
++  ranges[0].NumDescriptors = 1;
++  ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
++  ranges[1].NumDescriptors = 1;
++  D3D12_ROOT_PARAMETER parameters[3] = {};
++  parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
++  parameters[0].Constants.Num32BitValues = 6;
++  parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
++  for (u32 i = 0; i < 2; ++i) {
++    parameters[1 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
++    parameters[1 + i].DescriptorTable.NumDescriptorRanges = 1;
++    parameters[1 + i].DescriptorTable.pDescriptorRanges = &ranges[i];
++    parameters[1 + i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
++  }
++  D3D12_ROOT_SIGNATURE_DESC desc = {};
++  desc.NumParameters = 3;
++  desc.pParameters = parameters;
++  const gpu::d3d12::D3D12Provider& provider = command_processor_.GetD3D12Provider();
++  direct_resolve_copy_root_signature_.Attach(
++      gpu::d3d12::objects::CreateRootSignature(provider, desc));
++  if (!direct_resolve_copy_root_signature_) {
++    REXGPU_ERROR("Direct resolve: failed to create the copy root signature");
++    return false;
++  }
++  D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline_desc = {};
++  pipeline_desc.pRootSignature = direct_resolve_copy_root_signature_.Get();
++  pipeline_desc.CS.pShaderBytecode = code->GetBufferPointer();
++  pipeline_desc.CS.BytecodeLength = code->GetBufferSize();
++  HRESULT hr = provider.GetDevice()->CreateComputePipelineState(
++      &pipeline_desc, IID_PPV_ARGS(&direct_resolve_copy_pipeline_));
++  if (FAILED(hr)) {
++    REXGPU_ERROR("Direct resolve: failed to create the copy pipeline (0x{:08X})",
++                 static_cast<u32>(hr));
++    return false;
++  }
++  REXGPU_INFO("Direct resolve: copy shader ready");
++  return true;
++}
++
++bool D3D12RenderTargetCache::SnapshotDirectResolve(const draw_state::ResolveRequest& resolve_info,
++                                                   D3D12TextureCache& texture_cache) {
++  if (!texture_cache.IsDirectResolveEnabled()) {
++    return false;
++  }
++  auto skip = [&](const char* reason) {
++    texture_cache.CountDirectResolveSkip(resolve_info.copy_dest_base, reason);
++    return false;
++  };
++  const gpu::d3d12::D3D12Provider& provider = command_processor_.GetD3D12Provider();
++  ID3D12Device* device = provider.GetDevice();
++  u32 scale_x = GetDrawResolutionScaleX(), scale_y = GetDrawResolutionScaleY();
++  const xenos::reg::RB_COPY_DEST_INFO dest_info = resolve_info.copy_dest_info;
++  const draw_state::ResolveCopyDestCoordinates dest_coords =
++      resolve_info.copy_dest_coordinate_info;
++  u32 width = resolve_info.coordinate_info.width_div_8 * 8;
++  u32 height = resolve_info.height_div_8 * 8;
++  u32 host_width = width * scale_x, host_height = height * scale_y;
++
++  if (resolve_info.IsCopyingDepth()) {
++    DirectDepthPoll();
++    if (!g_dd.on && !g_dd.verify) {
++      return skip("depth");
++    }
++    const draw_state::ResolveEDRAMLayout edram = resolve_info.depth_edram_info;
++    if (edram.msaa_samples != xenos::MSAASamples::k1X) {
++      return skip("depth msaa");
++    }
++    // The half pixel offset fill is reproduced in the pack shader (first covered host pixel).
++    if (static_cast<xenos::DepthRenderTargetFormat>(edram.format) !=
++        xenos::DepthRenderTargetFormat::kD24FS8) {
++      return skip("depth not float24");
++    }
++    if (dest_info.copy_dest_array || dest_info.copy_dest_layer) {
++      return skip("3d dest");
++    }
++    if (static_cast<u32>(dest_info.copy_dest_endian) > 3) {
++      return skip("128-bit endian");
++    }
++    if (dest_coords.offset_x_div_8 || dest_coords.offset_y_div_8) {
++      return skip("dest offset");
++    }
++    if (resolve_info.copy_dest_base & 0xFFF) {
++      return skip("dest not page aligned");
++    }
++    u32 dump_base, dump_row_length_used, dump_rows, dump_pitch;
++    resolve_info.GetCopyEDRAMTileSpan(dump_base, dump_row_length_used, dump_rows, dump_pitch);
++    GetResolveCopyRectanglesToDump(dump_base, dump_row_length_used, dump_rows, dump_pitch,
++                                   direct_resolve_snapshot_rectangles_);
++    if (direct_resolve_snapshot_rectangles_.size() != 1) {
++      return skip(direct_resolve_snapshot_rectangles_.empty() ? "no render target"
++                                                              : "several render targets");
++    }
++    auto& depth_rt =
++        *static_cast<D3D12RenderTarget*>(direct_resolve_snapshot_rectangles_[0].render_target);
++    const RenderTargetKey depth_rt_key = depth_rt.GetKey();
++    if (!depth_rt_key.is_depth || depth_rt_key.msaa_samples != xenos::MSAASamples::k1X ||
++        depth_rt_key.GetDepthFormat() != xenos::DepthRenderTargetFormat::kD24FS8) {
++      return skip("render target not 1x float24 depth");
++    }
++    if (depth_rt_key.pitch_tiles_at_32bpp != edram.pitch_tiles) {
++      return skip("pitch differs");
++    }
++    u32 pitch = edram.pitch_tiles;
++    u32 delta = (edram.base_tiles - depth_rt_key.base_tiles) & (xenos::kEDRAMTileCount - 1);
++    u32 x0 = ((delta % pitch) * xenos::kEDRAMTileWidthSamples +
++              resolve_info.coordinate_info.edram_offset_x_div_8 * 8) *
++             scale_x;
++    u32 y0 = ((delta / pitch) * xenos::kEDRAMTileHeightSamples +
++              resolve_info.coordinate_info.edram_offset_y_div_8 * 8) *
++             scale_y;
++    const D3D12_RESOURCE_DESC depth_rt_desc = depth_rt.GetResource()->GetDesc();
++    if (x0 + host_width > depth_rt_desc.Width || y0 + host_height > depth_rt_desc.Height) {
++      return skip("outside the render target");
++    }
++    if (!DirectDepthEnsure(provider)) {
++      return skip("no depth shader");
++    }
++    DirectDepthMaybeLog(command_processor_);
++    ID3D12Resource* target = nullptr;
++    DirectDepthVerifyEntry* verify_entry = nullptr;
++    if (g_dd.verify) {
++      // One private texture per destination, the least recently used one replaced.
++      for (DirectDepthVerifyEntry& entry : g_dd.entries) {
++        if (entry.texture && entry.base == resolve_info.copy_dest_base) {
++          verify_entry = &entry;
++        }
++      }
++      if (!verify_entry) {
++        verify_entry = &g_dd.entries[0];
++        for (DirectDepthVerifyEntry& entry : g_dd.entries) {
++          if (!entry.texture || entry.last_frame < verify_entry->last_frame) {
++            verify_entry = &entry;
++          }
++          if (!entry.texture) {
++            break;
++          }
++        }
++      }
++      if (verify_entry->pending) {
++        ++g_dd.not_loaded;
++      }
++      verify_entry->pending = false;
++      if (!verify_entry->texture || verify_entry->host_width != host_width ||
++          verify_entry->host_height != host_height) {
++        if (verify_entry->texture) {
++          g_dd.retired.emplace_back(command_processor_.GetCurrentSubmission(),
++                                    std::move(verify_entry->texture));
++        }
++        D3D12_RESOURCE_DESC desc = {};
++        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
++        desc.Width = host_width;
++        desc.Height = host_height;
++        desc.DepthOrArraySize = 1;
++        desc.MipLevels = 1;
++        desc.Format = DXGI_FORMAT_R32_FLOAT;
++        desc.SampleDesc.Count = 1;
++        desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
++        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
++        if (FAILED(device->CreateCommittedResource(
++                &gpu::d3d12::objects::kHeapPropertiesDefault, D3D12_HEAP_FLAG_NONE, &desc,
++                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
++                IID_PPV_ARGS(&verify_entry->texture)))) {
++          return skip("no verify texture");
++        }
++        verify_entry->state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
++        verify_entry->host_width = host_width;
++        verify_entry->host_height = host_height;
++      }
++      if (verify_entry->state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
++        command_processor_.PushTransitionBarrier(verify_entry->texture.Get(), verify_entry->state,
++                                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++        verify_entry->state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
++      } else {
++        // Write after write between dispatches.
++        command_processor_.PushUAVBarrier(verify_entry->texture.Get());
++      }
++      target = verify_entry->texture.Get();
++    } else {
++      target = texture_cache.BeginDirectResolve(
++          resolve_info.copy_dest_base, resolve_info.copy_dest_extent_start,
++          resolve_info.copy_dest_extent_length, width, height, dest_coords.pitch_aligned_div_32,
++          xenos::TextureFormat::k_24_8_FLOAT,
++          static_cast<xenos::Endian>(static_cast<u32>(dest_info.copy_dest_endian)),
++          D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++      if (!target) {
++        return skip("no snapshot texture");
++      }
++    }
++    gpu::d3d12::objects::DescriptorCPUGPUHandlePair descriptors[2];
++    if (!command_processor_.RequestOneUseSingleViewDescriptors(2, descriptors)) {
++      if (!g_dd.verify) {
++        texture_cache.InvalidateDirectResolves(resolve_info.copy_dest_extent_start,
++                                               resolve_info.copy_dest_extent_length);
++      }
++      return skip("no descriptors");
++    }
++    device->CopyDescriptorsSimple(1, descriptors[0].first,
++                                  depth_rt.GetDescriptorSRV().GetHandle(),
++                                  D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++    D3D12_UNORDERED_ACCESS_VIEW_DESC uav_desc = {};
++    uav_desc.Format = DXGI_FORMAT_R32_FLOAT;
++    uav_desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
++    device->CreateUnorderedAccessView(target, nullptr, &uav_desc, descriptors[1].first);
++    command_processor_.PushTransitionBarrier(
++        depth_rt.GetResource(),
++        depth_rt.SetResourceState(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
++        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++    u32 fill = edram.fill_half_pixel_offset
++                   ? (((scale_x >> 1) & 0xFFu) << 8) | (((scale_y >> 1) & 0xFFu) << 16)
++                   : 0u;
++    const u32 constants[5] = {
++        x0, y0, host_width, host_height,
++        static_cast<u32>(!depth_float24_convert_in_pixel_shader_ && depth_float24_round_) | fill};
++    DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
++    command_processor_.SetExternalPipeline(g_dd.pack.Get());
++    command_list.D3DSetComputeRootSignature(g_dd.root.Get());
++    command_list.D3DSetComputeRoot32BitConstants(0, 5, constants, 0);
++    command_list.D3DSetComputeRootDescriptorTable(1, descriptors[0].second);
++    command_list.D3DSetComputeRootDescriptorTable(3, descriptors[1].second);
++    command_processor_.SubmitBarriers();
++    command_list.D3DDispatch((host_width + 7) / 8, (host_height + 7) / 8, 1);
++    if (verify_entry) {
++      verify_entry->pending = true;
++      verify_entry->base = resolve_info.copy_dest_base;
++      verify_entry->extent_start = resolve_info.copy_dest_extent_start;
++      verify_entry->extent_length = resolve_info.copy_dest_extent_length;
++      verify_entry->width = width;
++      verify_entry->height = height;
++      verify_entry->last_frame = command_processor_.GetCurrentFrame();
++      ++g_dd.verify_resolves;
++      // Not a snapshot: the normal path stays authoritative.
++      return false;
++    }
++    ++g_dd.direct_writes;
++    return true;
++  }
++
++  // The dedicated MSAA case precedes the 1x MSAA check of the generic color path.
++  DirectMsaaPoll();
++  if ((g_dm.on || g_dm.verify) && resolve_info.copy_dest_base == 0x0E93C000u) {
++    const draw_state::ResolveEDRAMLayout edram = resolve_info.color_edram_info;
++    const char* mismatch = nullptr;
++    if (resolve_info.copy_dest_extent_start != 0x0E93C000u ||
++        resolve_info.copy_dest_extent_length != 0x000F0000u) {
++      mismatch = "0E93C000 sig extent";
++    } else if (width != 640 || height != 384 || scale_x != 2 || scale_y != 2) {
++      mismatch = "0E93C000 sig size";
++    } else if (edram.base_tiles != 0 || edram.msaa_samples != xenos::MSAASamples::k4X) {
++      mismatch = "0E93C000 sig edram base/msaa";
++    } else if (static_cast<xenos::ColorRenderTargetFormat>(edram.format) !=
++               xenos::ColorRenderTargetFormat::k_8_8_8_8) {
++      mismatch = "0E93C000 sig rt format";
++    } else if (static_cast<u32>(dest_coords.copy_sample_select) != 6) {
++      mismatch = "0E93C000 sig sample select";
++    } else if (dest_info.copy_dest_format != xenos::ColorFormat::k_8_8_8_8 ||
++               static_cast<u32>(dest_info.copy_dest_number) != 0 ||
++               static_cast<u32>(dest_info.copy_dest_endian) != 2 || !dest_info.copy_dest_swap ||
++               dest_info.copy_dest_exp_bias != 0) {
++      mismatch = "0E93C000 sig dest format";
++    } else if (dest_info.copy_dest_array || dest_info.copy_dest_layer ||
++               dest_coords.offset_x_div_8 || dest_coords.offset_y_div_8) {
++      mismatch = "0E93C000 sig dest offset";
++    } else if (dest_coords.pitch_aligned_div_32 != 20) {
++      mismatch = "0E93C000 sig dest pitch";
++    } else if (resolve_info.IsClearingColor() || resolve_info.IsClearingDepth()) {
++      mismatch = "0E93C000 sig clear";
++    }
++    if (mismatch) {
++      return skip(mismatch);
++    }
++    u32 dump_base, dump_row_length_used, dump_rows, dump_pitch;
++    resolve_info.GetCopyEDRAMTileSpan(dump_base, dump_row_length_used, dump_rows, dump_pitch);
++    GetResolveCopyRectanglesToDump(dump_base, dump_row_length_used, dump_rows, dump_pitch,
++                                   direct_resolve_snapshot_rectangles_);
++    if (direct_resolve_snapshot_rectangles_.size() != 1) {
++      return skip(direct_resolve_snapshot_rectangles_.empty() ? "0E93C000 no render target"
++                                                              : "0E93C000 several render targets");
++    }
++    auto& msaa_rt =
++        *static_cast<D3D12RenderTarget*>(direct_resolve_snapshot_rectangles_[0].render_target);
++    const RenderTargetKey msaa_rt_key = msaa_rt.GetKey();
++    if (msaa_rt_key.is_depth || msaa_rt_key.base_tiles != 0 ||
++        msaa_rt_key.msaa_samples != xenos::MSAASamples::k4X ||
++        static_cast<xenos::ColorRenderTargetFormat>(msaa_rt_key.resource_format) !=
++            xenos::ColorRenderTargetFormat::k_8_8_8_8 ||
++        msaa_rt_key.pitch_tiles_at_32bpp != edram.pitch_tiles) {
++      return skip("0E93C000 render target");
++    }
++    u32 pitch = edram.pitch_tiles;
++    u32 delta = (edram.base_tiles - msaa_rt_key.base_tiles) & (xenos::kEDRAMTileCount - 1);
++    u32 x0 = ((delta % pitch) * (xenos::kEDRAMTileWidthSamples >> 1) +
++              resolve_info.coordinate_info.edram_offset_x_div_8 * 8) *
++             scale_x;
++    u32 y0 = ((delta / pitch) * (xenos::kEDRAMTileHeightSamples >> 1) +
++              resolve_info.coordinate_info.edram_offset_y_div_8 * 8) *
++             scale_y;
++    const D3D12_RESOURCE_DESC msaa_rt_desc = msaa_rt.GetResource()->GetDesc();
++    if (msaa_rt_desc.SampleDesc.Count != 4 || x0 + host_width > msaa_rt_desc.Width ||
++        y0 + host_height > msaa_rt_desc.Height) {
++      return skip("0E93C000 outside render target");
++    }
++    if (!DirectMsaaEnsure(provider)) {
++      return skip("0E93C000 no shader");
++    }
++    DirectMsaaMaybeLog(command_processor_);
++    u32 fill_x = edram.fill_half_pixel_offset ? scale_x >> 1 : 0;
++    u32 fill_y = edram.fill_half_pixel_offset ? scale_y >> 1 : 0;
++    ID3D12Resource* target = nullptr;
++    DirectMsaaVerifyEntry* verify_entry = nullptr;
++    if (g_dm.verify) {
++      verify_entry = &g_dm.entry;
++      if (verify_entry->pending) {
++        ++g_dm.not_loaded;
++      }
++      verify_entry->pending = false;
++      if (!verify_entry->texture) {
++        D3D12_RESOURCE_DESC desc = {};
++        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
++        desc.Width = host_width;
++        desc.Height = host_height;
++        desc.DepthOrArraySize = 1;
++        desc.MipLevels = 1;
++        desc.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
++        desc.SampleDesc.Count = 1;
++        desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
++        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
++        if (FAILED(device->CreateCommittedResource(
++                &gpu::d3d12::objects::kHeapPropertiesDefault, D3D12_HEAP_FLAG_NONE, &desc,
++                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
++                IID_PPV_ARGS(&verify_entry->texture)))) {
++          return skip("0E93C000 no verify texture");
++        }
++        verify_entry->state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
++      }
++      if (verify_entry->state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
++        command_processor_.PushTransitionBarrier(verify_entry->texture.Get(), verify_entry->state,
++                                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++        verify_entry->state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
++      } else {
++        command_processor_.PushUAVBarrier(verify_entry->texture.Get());
++      }
++      target = verify_entry->texture.Get();
++    } else {
++      target = texture_cache.BeginDirectResolve(
++          resolve_info.copy_dest_base, resolve_info.copy_dest_extent_start,
++          resolve_info.copy_dest_extent_length, width, height, dest_coords.pitch_aligned_div_32,
++          xenos::TextureFormat::k_8_8_8_8,
++          static_cast<xenos::Endian>(static_cast<u32>(dest_info.copy_dest_endian)),
++          D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++      if (!target) {
++        return skip("0E93C000 no snapshot texture");
++      }
++    }
++    gpu::d3d12::objects::DescriptorCPUGPUHandlePair descriptors[2];
++    if (!command_processor_.RequestOneUseSingleViewDescriptors(2, descriptors)) {
++      if (!g_dm.verify) {
++        texture_cache.InvalidateDirectResolves(resolve_info.copy_dest_extent_start,
++                                               resolve_info.copy_dest_extent_length);
++      }
++      return skip("0E93C000 no descriptors");
++    }
++    device->CopyDescriptorsSimple(1, descriptors[0].first, msaa_rt.GetDescriptorSRV().GetHandle(),
++                                  D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++    D3D12_UNORDERED_ACCESS_VIEW_DESC uav_desc = {};
++    uav_desc.Format = DXGI_FORMAT_R8G8B8A8_UINT;
++    uav_desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
++    device->CreateUnorderedAccessView(target, nullptr, &uav_desc, descriptors[1].first);
++    command_processor_.PushTransitionBarrier(
++        msaa_rt.GetResource(),
++        msaa_rt.SetResourceState(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
++        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++    const u32 constants[6] = {x0, y0, host_width, host_height, fill_x, fill_y};
++    DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
++    command_processor_.SetExternalPipeline(g_dm.pack.Get());
++    command_list.D3DSetComputeRootSignature(g_dm.root.Get());
++    command_list.D3DSetComputeRoot32BitConstants(0, 6, constants, 0);
++    command_list.D3DSetComputeRootDescriptorTable(1, descriptors[0].second);
++    command_list.D3DSetComputeRootDescriptorTable(4, descriptors[1].second);
++    command_processor_.SubmitBarriers();
++    command_list.D3DDispatch((host_width + 7) / 8, (host_height + 7) / 8, 1);
++    if (verify_entry) {
++      verify_entry->pending = true;
++      verify_entry->base = resolve_info.copy_dest_base;
++      verify_entry->width = width;
++      verify_entry->height = height;
++      verify_entry->host_width = host_width;
++      verify_entry->host_height = host_height;
++      verify_entry->fill_x = fill_x;
++      verify_entry->fill_y = fill_y;
++      verify_entry->last_frame = command_processor_.GetCurrentFrame();
++      ++g_dm.verify_resolves;
++      return false;
++    }
++    ++g_dm.direct_writes;
++    return true;
++  }
++
++  const draw_state::ResolveEDRAMLayout edram = resolve_info.color_edram_info;
++  if (edram.msaa_samples != xenos::MSAASamples::k1X) {
++    return skip("msaa");
++  }
++  if (static_cast<xenos::ColorRenderTargetFormat>(edram.format) !=
++      xenos::ColorRenderTargetFormat::k_8_8_8_8) {
++    return skip("rt format not 8888");
++  }
++  if (dest_info.copy_dest_format != xenos::ColorFormat::k_8_8_8_8) {
++    return skip("dest format not 8888");
++  }
++  if (static_cast<u32>(dest_info.copy_dest_number) != 0) {
++    return skip("dest number format");
++  }
++  if (dest_info.copy_dest_array || dest_info.copy_dest_layer) {
++    return skip("3d dest");
++  }
++  if (static_cast<u32>(dest_info.copy_dest_endian) > 3) {
++    return skip("128-bit endian");
++  }
++  if (dest_coords.offset_x_div_8 || dest_coords.offset_y_div_8) {
++    return skip("dest offset");
++  }
++  if (resolve_info.copy_dest_base & 0xFFF) {
++    return skip("dest not page aligned");
++  }
++  u32 dump_base, dump_row_length_used, dump_rows, dump_pitch;
++  resolve_info.GetCopyEDRAMTileSpan(dump_base, dump_row_length_used, dump_rows, dump_pitch);
++  GetResolveCopyRectanglesToDump(dump_base, dump_row_length_used, dump_rows, dump_pitch,
++                                 direct_resolve_snapshot_rectangles_);
++  if (direct_resolve_snapshot_rectangles_.size() != 1) {
++    return skip(direct_resolve_snapshot_rectangles_.empty() ? "no render target"
++                                                            : "several render targets");
++  }
++  auto& rt = *static_cast<D3D12RenderTarget*>(direct_resolve_snapshot_rectangles_[0].render_target);
++  const RenderTargetKey rt_key = rt.GetKey();
++  if (rt_key.is_depth || rt_key.msaa_samples != xenos::MSAASamples::k1X ||
++      static_cast<xenos::ColorRenderTargetFormat>(rt_key.resource_format) !=
++          xenos::ColorRenderTargetFormat::k_8_8_8_8) {
++    return skip("render target not plain 8888");
++  }
++  if (rt_key.pitch_tiles_at_32bpp != edram.pitch_tiles) {
++    return skip("pitch differs");
++  }
++  u32 pitch = edram.pitch_tiles;
++  u32 delta = (edram.base_tiles - rt_key.base_tiles) & (xenos::kEDRAMTileCount - 1);
++  u32 x0 = ((delta % pitch) * xenos::kEDRAMTileWidthSamples +
++            resolve_info.coordinate_info.edram_offset_x_div_8 * 8) *
++           scale_x;
++  u32 y0 = ((delta / pitch) * xenos::kEDRAMTileHeightSamples +
++            resolve_info.coordinate_info.edram_offset_y_div_8 * 8) *
++           scale_y;
++  const D3D12_RESOURCE_DESC rt_desc = rt.GetResource()->GetDesc();
++  if (x0 + host_width > rt_desc.Width || y0 + host_height > rt_desc.Height) {
++    return skip("outside the render target");
++  }
++  bool needs_shader = dest_info.copy_dest_swap || dest_info.copy_dest_exp_bias;
++  if (needs_shader && !EnsureDirectResolveCopyPipeline()) {
++    return skip("no copy shader");
++  }
++  ID3D12Resource* snapshot = texture_cache.BeginDirectResolve(
++      resolve_info.copy_dest_base, resolve_info.copy_dest_extent_start,
++      resolve_info.copy_dest_extent_length, width, height, dest_coords.pitch_aligned_div_32,
++      xenos::TextureFormat::k_8_8_8_8,
++      static_cast<xenos::Endian>(static_cast<u32>(dest_info.copy_dest_endian)),
++      needs_shader ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_COPY_DEST);
++  if (!snapshot) {
++    return skip("no snapshot texture");
++  }
++  if (needs_shader) {
++    // Swaps red and blue and applies 2^exp_bias like the resolve copy shader.
++    gpu::d3d12::objects::DescriptorCPUGPUHandlePair descriptors[2];
++    if (!command_processor_.RequestOneUseSingleViewDescriptors(2, descriptors)) {
++      texture_cache.InvalidateDirectResolves(resolve_info.copy_dest_extent_start,
++                                             resolve_info.copy_dest_extent_length);
++      return skip("no descriptors");
++    }
++    device->CopyDescriptorsSimple(1, descriptors[0].first, rt.GetDescriptorSRV().GetHandle(),
++                                  D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++    D3D12_UNORDERED_ACCESS_VIEW_DESC uav_desc = {};
++    uav_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
++    uav_desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
++    device->CreateUnorderedAccessView(snapshot, nullptr, &uav_desc, descriptors[1].first);
++    command_processor_.PushTransitionBarrier(
++        rt.GetResource(), rt.SetResourceState(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
++        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++    struct {
++      u32 origin_x, origin_y, size_x, size_y, swap;
++      f32 scale;
++    } constants = {x0,
++                   y0,
++                   host_width,
++                   host_height,
++                   static_cast<u32>(dest_info.copy_dest_swap),
++                   std::ldexp(1.0f, static_cast<int>(dest_info.copy_dest_exp_bias))};
++    DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
++    command_processor_.SetExternalPipeline(direct_resolve_copy_pipeline_.Get());
++    command_list.D3DSetComputeRootSignature(direct_resolve_copy_root_signature_.Get());
++    command_list.D3DSetComputeRoot32BitConstants(0, 6, &constants, 0);
++    command_list.D3DSetComputeRootDescriptorTable(1, descriptors[0].second);
++    command_list.D3DSetComputeRootDescriptorTable(2, descriptors[1].second);
++    command_processor_.SubmitBarriers();
++    command_list.D3DDispatch((host_width + 7) / 8, (host_height + 7) / 8, 1);
++    return true;
++  }
++  command_processor_.PushTransitionBarrier(
++      rt.GetResource(), rt.SetResourceState(D3D12_RESOURCE_STATE_COPY_SOURCE),
++      D3D12_RESOURCE_STATE_COPY_SOURCE);
++  command_processor_.SubmitBarriers();
++  D3D12_TEXTURE_COPY_LOCATION location_source, location_dest;
++  location_source.pResource = rt.GetResource();
++  location_source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++  location_source.SubresourceIndex = 0;
++  location_dest.pResource = snapshot;
++  location_dest.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++  location_dest.SubresourceIndex = 0;
++  D3D12_BOX box;
++  box.left = x0;
++  box.top = y0;
++  box.front = 0;
++  box.right = x0 + host_width;
++  box.bottom = y0 + host_height;
++  box.back = 1;
++  command_processor_.GetDeferredCommandList().D3DCopyTextureRegion(&location_dest, 0, 0, 0,
++                                                                   &location_source, &box);
++  return true;
++}
++
+ DXGI_FORMAT D3D12RenderTargetCache::GetColorResourceDXGIFormat(
+     xenos::ColorRenderTargetFormat format) const {
+   // Typed is preferred over typeless for more compression opportunities.
+@@ -3499,9 +5369,111 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
+     const std::vector<Transfer>* render_target_transfers,
+     const u64* render_target_resolve_clear_values,
+     const Transfer::Rectangle* resolve_clear_rectangle) {
++  // Saints Reborn: nothing to do for almost every draw, so return before the bookkeeping below.
++  if (!render_target_resolve_clear_values || !resolve_clear_rectangle) {
++    bool any_transfers = false;
++    if (render_target_transfers) {
++      for (u32 i = 0; i < render_target_count; ++i) {
++        if (!render_target_transfers[i].empty()) {
++          any_transfers = true;
++          break;
++        }
++      }
++    }
++    if (!any_transfers) {
++      return;
++    }
++  }
+   REX_PROFILE_SCOPE("gpu");
+   REX_ASSERT(GetPath() == Path::kHostRenderTargets);
+ 
++  // Saints Reborn: transfers that reinterpret color as depth or depth as color are dropped. Saints
++  // Row reuses EDRAM base 0 for the main color buffer and the shadow map every frame and overwrites
++  // the result anyway; this saves about 0.6 ms of GPU time per frame at 2x resolution. The dist
++  // file keep_cross_transfers, checked twice a second, restores them.
++  {
++    u64 now = rex::Clock::QueryHostUptimeMillis();
++    if (now - g_cross_transfer_skip_tick >= 500) {
++      g_cross_transfer_skip_tick = now;
++      bool skip = !RexFlagExistsW(L"keep_cross_transfers");
++      if (skip != g_cross_transfer_skip) {
++        g_cross_transfer_skip = skip;
++        REXGPU_INFO("RT transfers between colour and depth: {}",
++                    skip ? "skipped (default)" : "normal (keep_cross_transfers file)");
++      }
++    }
++    if (g_cross_transfer_skip && render_target_transfers &&
++        render_target_count <= 1 + xenos::kMaxColorRenderTargets) {
++      for (u32 i = 0; i < render_target_count; ++i) {
++        std::vector<Transfer>& kept_transfers = cross_transfer_kept_transfers_[i];
++        kept_transfers.clear();
++        if (!render_targets[i]) {
++          continue;
++        }
++        bool dest_is_depth = render_targets[i]->GetKey().is_depth != 0;
++        for (const Transfer& transfer : render_target_transfers[i]) {
++          if (transfer.source && (transfer.source->GetKey().is_depth != 0) != dest_is_depth) {
++            continue;
++          }
++          kept_transfers.push_back(transfer);
++        }
++      }
++      render_target_transfers = cross_transfer_kept_transfers_;
++    }
++  }
++  // Saints Reborn: how often which render target pairs get EDRAM ownership transfers, logged every
++  // 10 s as "RT TRANSFERS".
++  {
++    if (render_target_transfers) {
++      for (u32 i = 0; i < render_target_count; ++i) {
++        if (!render_targets[i]) {
++          continue;
++        }
++        for (const Transfer& transfer : render_target_transfers[i]) {
++          u64 pair_key =
++              u64{render_targets[i]->GetKey().key} |
++              (u64{transfer.source ? transfer.source->GetKey().key : 0} << 32);
++          std::array<u64, 2>& pair_stats = g_transfer_stats[pair_key];
++          ++pair_stats[0];
++          pair_stats[1] += transfer.end_tiles - transfer.start_tiles;
++        }
++      }
++    }
++    u64 now = rex::Clock::QueryHostUptimeMillis();
++    if (!g_transfer_stats_tick) {
++      g_transfer_stats_tick = now;
++    }
++    if (now - g_transfer_stats_tick >= 10000) {
++      f64 seconds = static_cast<f64>(now - g_transfer_stats_tick) / 1000.0;
++      std::vector<std::pair<u64, std::array<u64, 2>>> sorted_stats(g_transfer_stats.begin(),
++                                                                   g_transfer_stats.end());
++      std::sort(sorted_stats.begin(), sorted_stats.end(),
++                [](const auto& a, const auto& b) { return a.second[1] > b.second[1]; });
++      auto describe = [](u32 key_value) {
++        RenderTargetKey key;
++        key.key = key_value;
++        return std::format("{}@{} pitch{} msaa{} fmt{}", key.is_depth ? "depth" : "colour",
++                           static_cast<u32>(key.base_tiles),
++                           static_cast<u32>(key.pitch_tiles_at_32bpp) * 80,
++                           static_cast<u32>(1) << static_cast<u32>(key.msaa_samples),
++                           static_cast<u32>(key.resource_format));
++      };
++      std::string out;
++      for (size_t i = 0; i < sorted_stats.size() && i < 8; ++i) {
++        out += std::format(" [{} <- {}: {:.1f}/s, {:.0f} tiles/s]",
++                           describe(static_cast<u32>(sorted_stats[i].first)),
++                           describe(static_cast<u32>(sorted_stats[i].first >> 32)),
++                           static_cast<f64>(sorted_stats[i].second[0]) / seconds,
++                           static_cast<f64>(sorted_stats[i].second[1]) / seconds);
++      }
++      if (!sorted_stats.empty()) {
++        REXGPU_INFO("RT TRANSFERS (destination <- source):{}", out);
++      }
++      g_transfer_stats.clear();
++      g_transfer_stats_tick = now;
++    }
++  }
++
+   const gpu::d3d12::D3D12Provider& provider = command_processor_.GetD3D12Provider();
+   ID3D12Device* device = provider.GetDevice();
+   u64 current_submission = command_processor_.GetCurrentSubmission();
+diff --git a/src/gpu/xenos/d3d12/render_target_cache.h b/src/gpu/xenos/d3d12/render_target_cache.h
+index 9d1909a2..4a146213 100644
+--- a/src/gpu/xenos/d3d12/render_target_cache.h
++++ b/src/gpu/xenos/d3d12/render_target_cache.h
+@@ -92,6 +92,46 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
+   bool Resolve(IPhysicalMemory& memory, D3D12SharedMemory& shared_memory,
+                D3D12TextureCache& texture_cache, u32& written_address_out, u32& written_length_out);
+ 
++  /**
++   * Saints Reborn: RT dead skip. Drops the EDRAM ownership transfers into a render target when the
++   * draw that triggers them overwrites every transferred sample unconditionally (a Direct3D 9
++   * clear rectangle). On unless the dist file rt_dead_skip.off exists; rt_dead_skip_stats only
++   * counts, rt_dead_skip_poison also fills the skipped area with a sentinel to check exactness,
++   * m4_skip_dead_main_depth[_poison] limits it to depth. Polled at resolves.
++   */
++  static bool IsRtDeadSkipOn();
++  /**
++   * Saints Reborn: describes the draw whose Update follows, only needed while IsRtDeadSkipOn.
++   * Without it, no transfer is skipped.
++   *
++   * @param ps_kills The pixel shader may kill pixels.
++   * @param ps_writes_depth The pixel shader writes depth.
++   * @param host_vertex_count Host vertex count of the draw.
++   * @param rect Screen space rectangle {left, top, right, bottom} in guest pixels read from the
++   *             vertices of the XDK clear vertex shader, or null.
++   * @param rect_fail Why the rectangle is missing, for the statistics, 0 when it is present.
++   */
++  static void RtDeadSkipSetDraw(bool ps_kills, bool ps_writes_depth, u32 host_vertex_count,
++                                const f32* rect, u32 rect_fail);
++
++  /**
++   * Saints Reborn: exactness tests of the direct depth and MSAA resolves (dist files
++   * direct_resolve_depth_verify and direct_resolve_msaa_verify). The resolve writes its direct
++   * result into a private texture; the texture cache loads the destination normally (no direct
++   * load while the test is on) and then hands the loaded texture, in
++   * NON_PIXEL_SHADER_RESOURCE state, to the comparison.
++   */
++  static bool IsDirectDepthVerifyOn();
++  /** Returns the verify entry for a normally loaded k_24_8_FLOAT texture, or -1. */
++  static int DirectDepthVerifyWanted(u32 base, u32 width, u32 height);
++  static void DirectDepthVerifyCompare(D3D12CommandProcessor& command_processor, int entry_index,
++                                       ID3D12Resource* loaded);
++  static bool IsDirectMsaaVerifyOn();
++  /** Returns the verify entry for the normally loaded 0E93C000 k_8_8_8_8 texture, or -1. */
++  static int DirectMsaaVerifyWanted(u32 base, u32 width, u32 height);
++  static void DirectMsaaVerifyCompare(D3D12CommandProcessor& command_processor, int entry_index,
++                                      ID3D12Resource* loaded);
++
+   bool IsGammaRenderTargetAsUnorm16() const { return gamma_render_target_as_unorm16_; }
+ 
+   /**
+@@ -643,6 +683,35 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
+    */
+   bool DumpRenderTargets(u32 dump_base, u32 dump_row_length_used, u32 dump_rows, u32 dump_pitch);
+ 
++  /**
++   * Saints Reborn: direct resolve snapshot (see D3D12TextureCache::BeginDirectResolve). With
++   * resolution scaling, a resolve of a whole plain 1x 8888 color render target, a 1x float24
++   * depth render target, or the known 4x MSAA 0E93C000 resolve also writes the host render target
++   * region into the texture that reads the destination, or a snapshot of it. Returns true if a
++   * snapshot or a direct write into the consumer texture was recorded.
++   */
++  bool SnapshotDirectResolve(const draw_state::ResolveRequest& resolve_info,
++                             D3D12TextureCache& texture_cache);
++  /** Compute copy for color snapshots that need red and blue swapped or an exponent bias. */
++  bool EnsureDirectResolveCopyPipeline();
++  bool direct_resolve_copy_init_tried_ = false;
++  Microsoft::WRL::ComPtr<ID3D12RootSignature> direct_resolve_copy_root_signature_;
++  Microsoft::WRL::ComPtr<ID3D12PipelineState> direct_resolve_copy_pipeline_;
++  /** Temporary storage for SnapshotDirectResolve, as dump_rectangles_ is DumpRenderTargets'. */
++  std::vector<ResolveCopyDumpRectangle> direct_resolve_snapshot_rectangles_;
++
++  /**
++   * Saints Reborn: RT dead skip (see IsRtDeadSkipOn) for the transfers of the last update.
++   * Returns the transfers to perform: the given ones, or a filtered copy.
++   */
++  const std::vector<Transfer>* RtDeadSkipFilterTransfers(
++      RenderTarget* const* render_targets, const std::vector<Transfer>* transfers,
++      bool is_rasterization_done, xenos::reg::RB_DEPTHCONTROL normalized_depth_control,
++      u32 normalized_color_mask);
++  std::vector<Transfer> rt_dead_skip_kept_transfers_[1 + xenos::kMaxColorRenderTargets];
++  /** Saints Reborn: transfers left by the color and depth cross transfer skip. */
++  std::vector<Transfer> cross_transfer_kept_transfers_[1 + xenos::kMaxColorRenderTargets];
++
+   /**
+    * Saints Reborn: scene post-process (scene_post.h, off by default). Before the resolve that
+    * finishes the main scene, post-processes its host color render target in place, reading the
+diff --git a/src/gpu/xenos/d3d12/texture_cache.cpp b/src/gpu/xenos/d3d12/texture_cache.cpp
+index 1d3d99a9..db5ad8cb 100644
+--- a/src/gpu/xenos/d3d12/texture_cache.cpp
++++ b/src/gpu/xenos/d3d12/texture_cache.cpp
+@@ -1551,7 +1551,16 @@ bool D3D12TextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
+ 
+   // Saints Reborn: a texture written by its last resolve directly, or snapshotted by it, needs no
+   // untiling.
+-  if (texture_key.scaled_resolve && TryLoadFromDirectResolve(texture, load_base, load_mips)) {
++  // In the direct depth and MSAA resolve verify modes the tested loads always take the normal path
++  // (never an older direct snapshot), so the comparison really tests it.
++  bool direct_verify_forces_normal_load =
++      (texture_key.format == xenos::TextureFormat::k_24_8_FLOAT &&
++       D3D12RenderTargetCache::IsDirectDepthVerifyOn()) ||
++      (texture_key.format == xenos::TextureFormat::k_8_8_8_8 &&
++       (static_cast<u32>(texture_key.base_page) << 12) == 0x0E93C000u &&
++       D3D12RenderTargetCache::IsDirectMsaaVerifyOn());
++  if (texture_key.scaled_resolve && !direct_verify_forces_normal_load &&
++      TryLoadFromDirectResolve(texture, load_base, load_mips)) {
+     return true;
+   }
+ 
+@@ -1888,6 +1897,35 @@ bool D3D12TextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
+ 
+   command_processor_.ReleaseScratchGPUBuffer(copy_buffer, copy_buffer_state);
+ 
++  // Saints Reborn: direct depth and MSAA resolve exactness tests compare the normally loaded
++  // texture with the private direct result.
++  if (texture_key.scaled_resolve && load_base) {
++    u32 direct_base = static_cast<u32>(texture_key.base_page) << 12;
++    int direct_verify_entry = -1;
++    bool direct_verify_msaa = false;
++    if (texture_key.format == xenos::TextureFormat::k_24_8_FLOAT) {
++      direct_verify_entry = D3D12RenderTargetCache::DirectDepthVerifyWanted(
++          direct_base, texture_key.GetWidth(), texture_key.GetHeight());
++    } else if (texture_key.format == xenos::TextureFormat::k_8_8_8_8 &&
++               direct_base == 0x0E93C000u) {
++      direct_verify_entry = D3D12RenderTargetCache::DirectMsaaVerifyWanted(
++          direct_base, texture_key.GetWidth(), texture_key.GetHeight());
++      direct_verify_msaa = direct_verify_entry >= 0;
++    }
++    if (direct_verify_entry >= 0) {
++      command_processor_.PushTransitionBarrier(
++          texture_resource,
++          d3d12_texture.SetResourceState(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
++          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++      if (direct_verify_msaa) {
++        D3D12RenderTargetCache::DirectMsaaVerifyCompare(command_processor_, direct_verify_entry,
++                                                        texture_resource);
++      } else {
++        D3D12RenderTargetCache::DirectDepthVerifyCompare(command_processor_, direct_verify_entry,
++                                                         texture_resource);
++      }
++    }
++  }
+   return true;
+ }
+ 
+diff --git a/src/gpu/xenos/pipeline/render_target/cache.cpp b/src/gpu/xenos/pipeline/render_target/cache.cpp
+index 3dd26308..3343251e 100644
+--- a/src/gpu/xenos/pipeline/render_target/cache.cpp
++++ b/src/gpu/xenos/pipeline/render_target/cache.cpp
+@@ -12,7 +12,9 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstring>
++#include <filesystem>
+ #include <iterator>
++#include <system_error>
+ #include <tuple>
+ #include <unordered_set>
+ #include <utility>
+@@ -297,6 +299,7 @@ void RenderTargetCache::InitializeCommon() {
+ }
+ 
+ void RenderTargetCache::DestroyAllRenderTargets() noexcept {
++  ++ownership_epoch_;  // Saints Reborn: update fast path.
+   ownership_ranges_.clear();
+   render_targets_.clear();
+   render_targets_host_memory_usage_ = 0;
+@@ -309,6 +312,7 @@ void RenderTargetCache::ShutdownCommon() noexcept {
+ }
+ 
+ void RenderTargetCache::ClearCache() {
++  ++ownership_epoch_;  // Saints Reborn: update fast path.
+   if (!render_targets_.empty()) {
+     std::unordered_set<RenderTargetKey, RenderTargetKey::Hasher> used_render_targets;
+     ForEachEDRAMOwner([&](RenderTargetKey owner) { used_render_targets.emplace(owner); });
+@@ -445,6 +449,7 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
+   }
+ 
+   if (!depth_and_color_rts_used_bits) {
++    update_fast_valid_ = false;  // Saints Reborn: update fast path.
+     std::ranges::fill(last_update_used_render_targets_, nullptr);
+     if (are_accumulated_render_targets_valid_) {
+       for (const RenderTarget* render_target : last_update_accumulated_render_targets_) {
+@@ -473,6 +478,52 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
+                        : true,
+                    vertex_shader));
+ 
++  // Saints Reborn: update fast path (see UpdateFastKey).
++  if (++update_fast_check_ >= kUpdateFastCheckInterval) {
++    update_fast_check_ = 0;
++    std::error_code fast_off_error;
++    bool fast_enabled = !std::filesystem::exists("rt_fast.off", fast_off_error);
++    if (fast_enabled != update_fast_enabled_) {
++      update_fast_enabled_ = fast_enabled;
++      update_fast_valid_ = false;
++      REXGPU_INFO("Render target update fast path {}", fast_enabled ? "on" : "OFF (rt_fast.off)");
++    }
++  }
++  UpdateFastKey fast_key = {};
++  u64 fast_frame = 0;
++  bool fast_possible = !interlock_barrier_only && update_fast_enabled_;
++  if (fast_possible) {
++    fast_key.used_bits = depth_and_color_rts_used_bits;
++    fast_key.pitch_tiles_at_32bpp = pitch_tiles_at_32bpp;
++    fast_key.msaa_samples = static_cast<u32>(msaa_samples);
++    fast_key.rts_are_64bpp = rts_are_64bpp & depth_and_color_rts_used_bits;
++    fast_key.height_used = height_used;
++    for (u32 i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
++      if (depth_and_color_rts_used_bits & (static_cast<u32>(1) << i)) {
++        fast_key.edram_bases[i] = edram_bases[i];
++        fast_key.resource_formats[i] = resource_formats[i];
++      }
++    }
++    // A new frame takes the full path once, which records the last use frame of the render
++    // targets for reuse.
++    fast_frame = GetRenderTargetUseFrame();
++    if (update_fast_valid_ && update_fast_epoch_ == ownership_epoch_ &&
++        update_fast_frame_ == fast_frame &&
++        !std::memcmp(&fast_key, &update_fast_key_, sizeof(fast_key))) {
++      // The ownership change would be a no-op without transfers and the used render targets are
++      // the same. The accumulated ones stay valid unless they were reset.
++      ++stat_update_fast_;
++      if (!are_accumulated_render_targets_valid_) {
++        std::ranges::copy(last_update_used_render_targets_,
++                          std::begin(last_update_accumulated_render_targets_));
++        are_accumulated_render_targets_valid_ = true;
++      }
++      return true;
++    }
++  }
++  update_fast_valid_ = false;
++  ++stat_update_full_;
++
+   std::pair<u32, u32> edram_bases_sorted[1 + xenos::kMaxColorRenderTargets];
+   u32 edram_bases_sorted_count = 0;
+   rts_remaining = depth_and_color_rts_used_bits;
+@@ -612,6 +663,13 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
+     are_accumulated_render_targets_valid_ = true;
+   }
+ 
++  // Saints Reborn: update fast path.
++  if (fast_possible) {
++    update_fast_key_ = fast_key;
++    update_fast_epoch_ = ownership_epoch_;
++    update_fast_frame_ = fast_frame;
++    update_fast_valid_ = true;
++  }
+   return true;
+ }
+ 
+@@ -949,6 +1007,7 @@ bool RenderTargetCache::PrepareHostRenderTargetsResolveClear(
+ 
+ void RenderTargetCache::PixelShaderInterlockFullEDRAMBarrierPlaced() {
+   REX_ASSERT(GetPath() == Path::kPixelShaderInterlock);
++  ++ownership_epoch_;  // Saints Reborn: update fast path.
+   OwnershipRange empty_range(xenos::kEDRAMTileCount, RenderTargetKey(), RenderTargetKey(),
+                              RenderTargetKey());
+   if (ownership_ranges_.size() == 1) {
+@@ -1055,6 +1114,8 @@ RenderTargetCache::RenderTarget* RenderTargetCache::ReuseRenderTarget(RenderTarg
+   RenderTarget* render_target = node.mapped().get();
+   render_target->SetKey(key);
+   render_targets_.insert(std::move(node));
++  // Saints Reborn: the update fast path must not keep a pointer under its old key.
++  ++ownership_epoch_;
+   REXGPU_DEBUG("Reusing render target {} as {}", old_key.GetDebugName(), key.GetDebugName());
+   REX_PERF_INC("render_targets_reused");
+   RenderTargetReused(*render_target, old_key);
+@@ -1121,6 +1182,7 @@ void RenderTargetCache::ChangeOwnership(RenderTargetKey dest, u32 start_tiles_ba
+   if (length_tiles == 0) {
+     return;
+   }
++  ++ownership_epoch_;  // Saints Reborn: update fast path.
+   u32 dest_pitch_tiles = dest.GetPitchTiles();
+   bool dest_is_64bpp = dest.Is64bpp();
+   bool host_depth_encoding_different = dest.is_depth && GetPath() == Path::kHostRenderTargets &&
+diff --git a/src/gpu/xenos/pipeline/render_target/cache.h b/src/gpu/xenos/pipeline/render_target/cache.h
+index a40e816c..bc7caf1f 100644
+--- a/src/gpu/xenos/pipeline/render_target/cache.h
++++ b/src/gpu/xenos/pipeline/render_target/cache.h
+@@ -145,6 +145,13 @@ class REX_GPU_XENOS_API RenderTargetCache : public rex::NonCopyable {
+    */
+   u32 GetLastUpdateBoundRenderTargets(u32* depth_and_color_formats_out = nullptr) const;
+ 
++  /**
++   * Saints Reborn: updates since the last reset that took the fast path (same render targets and
++   * no ownership change since the previous update) and the full path. The owner resets them.
++   */
++  u64 stat_update_fast_ = 0;
++  u64 stat_update_full_ = 0;
++
+  protected:
+   RenderTargetCache(const xenos::RegisterFile& register_file, const XenosSettings& settings,
+                     IPhysicalMemory& memory, u32 draw_resolution_scale_x,
+@@ -449,6 +456,10 @@ class REX_GPU_XENOS_API RenderTargetCache : public rex::NonCopyable {
+   virtual bool IsHostDepthEncodingDifferent(xenos::DepthRenderTargetFormat format) const = 0;
+ 
+   void ResetAccumulatedRenderTargets() { are_accumulated_render_targets_valid_ = false; }
++  /** Saints Reborn: the render targets used by the draw of the last successful update. */
++  RenderTarget* const* GetLastUpdateUsedRenderTargets() const {
++    return last_update_used_render_targets_;
++  }
+   RenderTarget* const* GetLastUpdateAccumulatedRenderTargets() const {
+     REX_ASSERT(GetPath() == Path::kHostRenderTargets);
+     return last_update_accumulated_render_targets_;
+@@ -646,6 +657,33 @@ class REX_GPU_XENOS_API RenderTargetCache : public rex::NonCopyable {
+    */
+   std::map<u32, OwnershipRange> ownership_ranges_;
+ 
++  /**
++   * Saints Reborn: Update fast path. Consecutive draws with the same render target setup and
++   * estimated height, in the same frame and with no ownership change in between, would repeat
++   * identical lookups and no-op ownership changes, so Update returns early for them.
++   * ownership_epoch_ is bumped by everything that modifies ownership_ranges_, deletes render
++   * targets or gives one a new key. The rt_fast.off file next to the executable turns it off.
++   */
++  struct UpdateFastKey {
++    u32 used_bits;
++    u32 pitch_tiles_at_32bpp;
++    u32 msaa_samples;
++    u32 rts_are_64bpp;
++    u32 height_used;
++    u32 edram_bases[1 + xenos::kMaxColorRenderTargets];
++    u32 resource_formats[1 + xenos::kMaxColorRenderTargets];
++  };
++  /** Updates between checks of the rt_fast.off file. */
++  static constexpr u32 kUpdateFastCheckInterval = static_cast<u32>(1) << 16;
++  u64 ownership_epoch_ = 0;
++  u64 update_fast_epoch_ = UINT64_MAX;
++  u64 update_fast_frame_ = UINT64_MAX;
++  bool update_fast_valid_ = false;
++  bool update_fast_enabled_ = true;
++  /** Starts at the interval minus 1, so the first update checks the file. */
++  u32 update_fast_check_ = kUpdateFastCheckInterval - 1;
++  UpdateFastKey update_fast_key_ = {};
++
+   /**
+    * Render targets of the last successful update draw. Index 0 is depth, colors start from 1.
+    * Valid only off the pixel shader interlock path.
+diff --git a/src/gpu/xenos/pipeline/shader/shader.h b/src/gpu/xenos/pipeline/shader/shader.h
+index 7eb4553b..776dc634 100644
+--- a/src/gpu/xenos/pipeline/shader/shader.h
++++ b/src/gpu/xenos/pipeline/shader/shader.h
+@@ -711,6 +711,7 @@ class REX_GPU_XENOS_API Shader : public rex::NonCopyable {
+   const std::string& GetUcodeDisassembly() const { return ucode_disassembly_; }
+ 
+   const std::vector<TextureBinding>& GetTextureBindings() const { return texture_bindings_; }
++  const std::vector<VertexBinding>& GetVertexBindings() const { return vertex_bindings_; }
+ 
+   const ConstantRegisterMap& GetConstantRegisterMap() const { return constant_register_map_; }
+ 
+-- 
+2.55.0.windows.5
+

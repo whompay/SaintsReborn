@@ -924,7 +924,9 @@ inline uint8_t HandPick(HandHyst& h, float d_own, const HandView* v, int n, cons
   for (int i = 0; i < n; ++i) if (v[i].ok && v[i].d <= r.keep && (best < 0 || v[i].d < v[best].d || (v[i].d == v[best].d && v[i].slot < v[best].slot))) best = i;
   if (best < 0) { h.slot = 0xFF; h.since = 0; return 0xFF; }
   const uint8_t s = v[best].slot;
-  if (d_own > kHandUrgentPart * r.ring) { if (urgent) *urgent = true; return s; }
+  // (Urgent only to a game that is nearer and not past that part of its own ring: two players standing
+  // together passed an object 72-75 m from both back and forth without end, each urgent for the other.)
+  if (d_own > kHandUrgentPart * r.ring && v[best].d < d_own && v[best].d <= kHandUrgentPart * r.ring) { if (urgent) *urgent = true; return s; }
   if (v[best].d + r.margin > d_own) { h.slot = 0xFF; h.since = 0; return 0xFF; }
   if (h.slot != s) { h.slot = s; h.since = now; return 0xFF; }
   if (now - h.since < kHandHoldMs || (h.last && now - h.last < kHandEveryMs)) return 0xFF;

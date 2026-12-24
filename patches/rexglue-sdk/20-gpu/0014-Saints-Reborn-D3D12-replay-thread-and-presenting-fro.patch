@@ -1,0 +1,622 @@
+From c40d973b11e4d30628faeb97031b87adf28dea16 Mon Sep 17 00:00:00 2001
+From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:32:30 -0700
+Subject: [PATCH 14/14] Saints Reborn: D3D12 replay thread and presenting from
+ it
+
+Step 4c of the renderer bridge port (stage 4). Recorded deferred command
+lists are replayed and submitted on a "GPU Replay" thread (on unless the
+dist file "replay_thread.off"); with gpu.d3d12.submit_on_primary_buffer_end
+off a submission ends every 400 draws at a primary-buffer end (never with an
+occlusion query open). The GPU timestamp writes and ExecuteCommandLists of
+upstream's EndSubmission move into the replay job; the replay thread signals
+the fence. The presenter's guest-output finish (mailbox publish, overlay
+paint pacer, paint, GPU-loss callback) runs as a closure on the replay
+thread ("swap_drain" = wait at the swap instead); the next refresh waits for
+the pending one, and the D3D12 presenter waits for it before a resize.
+DeferredCommandList::SwapContents hands a finished list over (stream and
+upload batches). The thread stops / starts with the context (also on the
+live resolution-scale rebuild); its fence values reset with it.
+---
+ src/gpu/xenos/d3d12/command_processor.cpp    | 233 +++++++++++++++++--
+ src/gpu/xenos/d3d12/command_processor.h      |  56 +++++
+ src/gpu/xenos/d3d12/deferred_command_list.h  |  11 +
+ src/gpu/xenos/host/d3d12/d3d12_presenter.cpp |   8 +-
+ src/gpu/xenos/host/presenter.cpp             |  39 +++-
+ src/gpu/xenos/host/presenter.h               |  25 ++
+ 6 files changed, 344 insertions(+), 28 deletions(-)
+
+diff --git a/src/gpu/xenos/d3d12/command_processor.cpp b/src/gpu/xenos/d3d12/command_processor.cpp
+index 5c018d85..ec75974c 100644
+--- a/src/gpu/xenos/d3d12/command_processor.cpp
++++ b/src/gpu/xenos/d3d12/command_processor.cpp
+@@ -20,6 +20,7 @@
+ #include <rex/math.h>
+ #include <rex/assert.h>
+ #include <rex/platform/perf.h>
++#include <rex/platform/thread.h>
+ #include "gpu/xenos/d3d12/command_processor.h"
+ #include "gpu/xenos/physical_memory.h"
+ #include "gpu/xenos/xenos_counters.h"
+@@ -239,6 +240,12 @@ void D3D12CommandProcessor::MaybeLogDrawStats() {
+       stat_pipeline_binds_ / frames, stat_submissions_ / frames, frames / seconds,
+       stat_fence_wait_us_ / 1000.0 / frames, stat_fence_waits_ / frames,
+       stat_end_submission_us_ / 1000.0 / frames);
++  REXGPU_INFO(
++      "REPLAY thread {}: {:.2f} ms/frame translating + submitting, command thread waited {:.2f} "
++      "ms/frame for it at swaps",
++      replay_thread_enabled_ ? "on" : "off",
++      stat_replay_us_.exchange(0, std::memory_order_relaxed) / 1000.0 / frames,
++      stat_replay_drain_us_ / 1000.0 / frames);
+   std::vector<std::pair<u64, std::array<u64, 2>>> passes(stat_passes_.begin(), stat_passes_.end());
+   std::sort(passes.begin(), passes.end(),
+             [](const auto& a, const auto& b) { return a.second[0] > b.second[0]; });
+@@ -270,6 +277,7 @@ void D3D12CommandProcessor::MaybeLogDrawStats() {
+   stat_fence_waits_ = 0;
+   stat_fence_wait_us_ = 0;
+   stat_end_submission_us_ = 0;
++  stat_replay_drain_us_ = 0;
+   for (u32 i = 0; i < 3; ++i) {
+     constant_range_writes_[i] = 0;
+     constant_range_writes_unchanged_[i] = 0;
+@@ -1714,11 +1722,15 @@ bool D3D12CommandProcessor::SetupContext() {
+   }
+   shared_memory_index_buffer_view_.valid = false;
+ 
++  StartReplayThread();  // Saints Reborn
++
+   return true;
+ }
+ 
+ void D3D12CommandProcessor::ShutdownContext() {
+   window_title_state_.store(0, std::memory_order_release);
++  // Saints Reborn: everything queued goes to the GPU first; submissions are synchronous from here.
++  StopReplayThread();
+   AwaitAllQueueOperationsCompletion();
+   InvalidateAllVertexBufferResidency();
+   ShutdownOcclusionQueryResources();
+@@ -2071,6 +2083,26 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+     return;
+   }
+ 
++  // Saints Reborn: with the replay thread, the presenter's end of the refresh (publishing and
++  // painting the image) runs on the replay thread once the refresh's commands are submitted,
++  // instead of this thread waiting for the replay at every swap (dist file swap_drain: wait).
++  if (replay_thread_enabled_ && !replay_presents_) {
++    static const bool swap_drain = RexFlagExistsW(L"swap_drain");
++    if (!swap_drain) {
++      presenter->SetGuestOutputFinishExecutor([this](rex::MoveOnlyFunction<void()> finish) {
++        {
++          std::lock_guard<std::mutex> lock(replay_mutex_);
++          ReplayJob job;
++          job.closure = std::move(finish);
++          replay_queue_.push_back(std::move(job));
++        }
++        replay_cv_.notify_one();
++      });
++      replay_presents_ = true;
++      REXGPU_INFO("Swap: presenting from the replay thread (no wait at each swap)");
++    }
++  }
++
+   if (!BeginSubmission(true)) {
+     REXGPU_ERROR("IssueSwap: BeginSubmission failed");
+     return;
+@@ -2146,10 +2178,14 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+   u32 display_height = std::max(static_cast<u32>(1), video_mode.height);
+   TryParsePresentAspect(GetXenosSettings().present_aspect.Get(), display_width, display_height);
+ 
++  // Saints Reborn: true while the refresher has run but not submitted its commands (it failed).
++  bool refresh_unsubmitted = false;
+   presenter->RefreshGuestOutput(
+       guest_output_width, guest_output_height, display_width, display_height,
+       [this, &swap_texture_srv_desc, frontbuffer_format, swap_texture_resource, guest_output_width,
+-       guest_output_height](gpu::Presenter::GuestOutputRefreshContext& context) -> bool {
++       guest_output_height,
++       &refresh_unsubmitted](gpu::Presenter::GuestOutputRefreshContext& context) -> bool {
++        refresh_unsubmitted = true;
+         const gpu::d3d12::D3D12Provider& provider = GetD3D12Provider();
+         ID3D12Device* device = provider.GetDevice();
+ 
+@@ -2399,11 +2435,17 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+         // Submit all commands before returning the image, as the presenter submits its own after.
+         SubmitBarriers();
+         EndSubmission(true);
++        refresh_unsubmitted = false;
+         return true;
+       });
+ 
+   // End the frame even without presenting, to prevent leaking per frame resources.
+   EndSubmission(true);
++  // Saints Reborn: a failed refresh hands no end to the replay thread, so put its commands on the
++  // queue now, before the presenter's resize wait of the next refresh of the same image can run.
++  if (refresh_unsubmitted && replay_presents_) {
++    DrainReplay();
++  }
+ 
+   ApplyRequestedDrawResolutionScale();  // Saints Reborn: options menu, between frames
+ }
+@@ -2449,9 +2491,11 @@ void D3D12CommandProcessor::ApplyRequestedDrawResolutionScale() {
+ 
+ void D3D12CommandProcessor::OnPrimaryBufferEnd() {
+   // Saints Reborn: an occlusion query spanning command buffers stays in one submission, as a host
+-  // query cannot span submissions.
+-  if (GetD3D12Settings().submit_on_primary_buffer_end.Get() && submission_open_ &&
+-      !active_occlusion_query_.valid && CanEndSubmissionImmediately()) {
++  // query cannot span submissions. With the replay thread, a submission also ends here once it has
++  // kReplayChunkDraws draws, so the replay thread works on it while this thread goes on.
++  if ((GetD3D12Settings().submit_on_primary_buffer_end.Get() ||
++       (replay_thread_enabled_ && draws_in_submission_ >= kReplayChunkDraws)) &&
++      submission_open_ && !active_occlusion_query_.valid && CanEndSubmissionImmediately()) {
+     EndSubmission(false);
+   }
+   PollOcclusionQueries();
+@@ -2498,6 +2542,7 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+   NativeMetaOnDraw(regs);  // EXEC9: draw metadata v1 lookup + counters (one TLS load when unused)
+   ++stat_draws_;           // Saints Reborn: DRAWSTATS
+   ++stat_pass_draws_;
++  ++draws_in_submission_;  // Saints Reborn: replay thread chunks
+ 
+   xenos::EDRAMMode edram_mode = regs.Get<xenos::reg::RB_MODECONTROL>().edram_mode;
+   if (edram_mode == xenos::EDRAMMode::kCopy) {
+@@ -3420,6 +3465,8 @@ void D3D12CommandProcessor::CheckSubmissionFence(u64 await_submission) {
+     }
+     // Queue operations done outside a submission, or after a failed end, must be awaited here.
+     if (queue_operations_done_since_submission_signal_) {
++      // Saints Reborn: the signal must follow the lists still with the replay thread.
++      DrainReplay();
+       UINT64 fence_value = ++queue_operations_since_submission_fence_last_;
+       ID3D12CommandQueue* direct_queue = GetD3D12Provider().GetDirectQueue();
+       if (SUCCEEDED(direct_queue->Signal(queue_operations_since_submission_fence_, fence_value) &&
+@@ -3557,6 +3604,120 @@ void D3D12CommandProcessor::LogDeviceRemovalDiagnostics(ID3D12Device* device, HR
+   }
+ }
+ 
++void D3D12CommandProcessor::SubmitDeferredCommandList(DeferredCommandList& list,
++                                                      ID3D12CommandAllocator* command_allocator,
++                                                      [[maybe_unused]] u32 timestamp_slot) {
++  command_allocator->Reset();
++  command_list_->Reset(command_allocator, nullptr);
++#ifdef REXGLUE_ENABLE_PERF_COUNTERS
++  static_assert(GPUTimestampRing::kNoSlot == UINT32_MAX);
++  if (timestamp_slot != GPUTimestampRing::kNoSlot) {
++    command_list_->EndQuery(gpu_timestamp_heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
++                            2 * timestamp_slot);
++  }
++#endif
++  list.Execute(command_list_, command_list_1_);
++#ifdef REXGLUE_ENABLE_PERF_COUNTERS
++  if (timestamp_slot != GPUTimestampRing::kNoSlot) {
++    command_list_->EndQuery(gpu_timestamp_heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
++                            2 * timestamp_slot + 1);
++    command_list_->ResolveQueryData(gpu_timestamp_heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
++                                    2 * timestamp_slot, 2, gpu_timestamp_readback_.Get(),
++                                    2 * sizeof(u64) * timestamp_slot);
++  }
++#endif
++  command_list_->Close();
++  ID3D12CommandList* execute_command_lists[] = {command_list_};
++  GetD3D12Provider().GetDirectQueue()->ExecuteCommandLists(1, execute_command_lists);
++}
++
++void D3D12CommandProcessor::StartReplayThread() {
++  replay_thread_enabled_ = !RexFlagExistsW(L"replay_thread.off");
++  REXGPU_INFO("D3D12 replay thread {}", replay_thread_enabled_ ? "on" : "off");
++  if (!replay_thread_enabled_) {
++    return;
++  }
++  replay_thread_exit_ = false;
++  // Submission numbers start again with a new context.
++  replay_enqueued_ = 0;
++  replay_done_ = 0;
++  replay_thread_ = std::thread([this]() { ReplayThreadMain(); });
++}
++
++void D3D12CommandProcessor::StopReplayThread() {
++  if (!replay_thread_.joinable()) {
++    return;
++  }
++  if (replay_presents_) {
++    replay_presents_ = false;
++    // Waits for a refresh end still queued, which the replay thread runs.
++    gpu::Presenter* presenter = graphics_system_ ? graphics_system_->GetHostPresenter() : nullptr;
++    if (presenter) {
++      presenter->SetGuestOutputFinishExecutor(nullptr);
++    }
++  }
++  DrainReplay();
++  {
++    std::lock_guard<std::mutex> lock(replay_mutex_);
++    replay_thread_exit_ = true;
++  }
++  replay_cv_.notify_all();
++  replay_thread_.join();
++  replay_thread_enabled_ = false;
++  replay_free_lists_.clear();
++}
++
++void D3D12CommandProcessor::DrainReplay() {
++  if (!replay_thread_enabled_) {
++    return;
++  }
++  const auto start = std::chrono::steady_clock::now();
++  {
++    std::unique_lock<std::mutex> lock(replay_mutex_);
++    replay_done_cv_.wait(lock, [this]() { return replay_done_ >= replay_enqueued_; });
++  }
++  stat_replay_drain_us_ += static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
++                                                std::chrono::steady_clock::now() - start)
++                                                .count());
++}
++
++void D3D12CommandProcessor::ReplayThreadMain() {
++  rex::platform::SetCurrentThreadName("GPU Replay");
++  ID3D12CommandQueue* direct_queue = GetD3D12Provider().GetDirectQueue();
++  for (;;) {
++    ReplayJob job;
++    {
++      std::unique_lock<std::mutex> lock(replay_mutex_);
++      replay_cv_.wait(lock, [this]() { return replay_thread_exit_ || !replay_queue_.empty(); });
++      if (replay_queue_.empty()) {
++        return;
++      }
++      job = std::move(replay_queue_.front());
++      replay_queue_.pop_front();
++    }
++    if (!job.list) {
++      if (job.closure) {
++        job.closure();
++      }
++      continue;
++    }
++    const auto start = std::chrono::steady_clock::now();
++    SubmitDeferredCommandList(*job.list, job.command_allocator, job.timestamp_slot);
++    direct_queue->Signal(submission_fence_, job.fence_value);
++    const u64 replay_us = static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
++                                               std::chrono::steady_clock::now() - start)
++                                               .count());
++    stat_replay_us_.fetch_add(replay_us, std::memory_order_relaxed);
++    job.list->Reset();
++    {
++      std::lock_guard<std::mutex> lock(replay_mutex_);
++      replay_free_lists_.push_back(std::move(job.list));
++      replay_done_ = job.fence_value;
++    }
++    replay_done_cv_.notify_all();
++  }
++}
++
+ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
+   REX_PROFILE_SCOPE("gpu");
+ 
+@@ -3596,6 +3757,7 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
+   if (!submission_open_) {
+     submission_open_ = true;
+     ++stat_submissions_;  // Saints Reborn: DRAWSTATS
++    draws_in_submission_ = 0;
+ 
+     deferred_command_list_.Reset();
+     // Saints Reborn: the new command list has no index buffer bound.
+@@ -3713,30 +3875,47 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
+     const auto stat_record_start = std::chrono::steady_clock::now();  // Saints Reborn: DRAWSTATS
+     ID3D12CommandAllocator* command_allocator =
+         command_allocator_writable_first_->command_allocator;
+-    command_allocator->Reset();
+-    command_list_->Reset(command_allocator, nullptr);
++    u32 timestamp_slot = UINT32_MAX;
+ #ifdef REXGLUE_ENABLE_PERF_COUNTERS
+-    const u32 timestamp_slot = gpu_timing_
+-                                   ? gpu_timestamp_ring_.BeginSubmission(submission_current_)
+-                                   : GPUTimestampRing::kNoSlot;
+-    if (timestamp_slot != GPUTimestampRing::kNoSlot) {
+-      command_list_->EndQuery(gpu_timestamp_heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
+-                              2 * timestamp_slot);
++    if (gpu_timing_) {
++      timestamp_slot = gpu_timestamp_ring_.BeginSubmission(submission_current_);
+     }
+ #endif
+-    deferred_command_list_.Execute(command_list_, command_list_1_);
+-#ifdef REXGLUE_ENABLE_PERF_COUNTERS
+-    if (timestamp_slot != GPUTimestampRing::kNoSlot) {
+-      command_list_->EndQuery(gpu_timestamp_heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
+-                              2 * timestamp_slot + 1);
+-      command_list_->ResolveQueryData(gpu_timestamp_heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
+-                                      2 * timestamp_slot, 2, gpu_timestamp_readback_.Get(),
+-                                      2 * sizeof(u64) * timestamp_slot);
++    if (replay_thread_enabled_) {
++      // Saints Reborn: hand the recorded list to the replay thread, which resets the allocator,
++      // records the list with the GPU timestamps, submits it and signals the submission fence.
++      std::unique_ptr<DeferredCommandList> job_list;
++      {
++        std::lock_guard<std::mutex> lock(replay_mutex_);
++        if (!replay_free_lists_.empty()) {
++          job_list = std::move(replay_free_lists_.back());
++          replay_free_lists_.pop_back();
++        }
++      }
++      if (!job_list) {
++        job_list = std::make_unique<DeferredCommandList>(*this);
++      }
++      job_list->Reset();
++      job_list->SwapContents(deferred_command_list_);
++      {
++        std::lock_guard<std::mutex> lock(replay_mutex_);
++        ReplayJob job;
++        job.list = std::move(job_list);
++        job.command_allocator = command_allocator;
++        job.fence_value = submission_current_;
++        job.timestamp_slot = timestamp_slot;
++        replay_queue_.push_back(std::move(job));
++        replay_enqueued_ = submission_current_;
++      }
++      replay_cv_.notify_one();
++      if (is_swap && !replay_presents_) {
++        // The presenter submits its own work right after the refresher, so everything recorded so
++        // far must be on the queue first.
++        DrainReplay();
++      }
++    } else {
++      SubmitDeferredCommandList(deferred_command_list_, command_allocator, timestamp_slot);
+     }
+-#endif
+-    command_list_->Close();
+-    ID3D12CommandList* execute_command_lists[] = {command_list_};
+-    direct_queue->ExecuteCommandLists(1, execute_command_lists);
+     stat_end_submission_us_ +=
+         static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
+                              std::chrono::steady_clock::now() - stat_record_start)
+@@ -3755,7 +3934,11 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
+       command_allocator_writable_last_ = nullptr;
+     }
+ 
+-    direct_queue->Signal(submission_fence_, submission_current_++);
++    // Saints Reborn: the replay thread signals after submitting the list.
++    if (!replay_thread_enabled_) {
++      direct_queue->Signal(submission_fence_, submission_current_);
++    }
++    ++submission_current_;
+ 
+     submission_open_ = false;
+ 
+diff --git a/src/gpu/xenos/d3d12/command_processor.h b/src/gpu/xenos/d3d12/command_processor.h
+index 2dab8bd5..b79fec71 100644
+--- a/src/gpu/xenos/d3d12/command_processor.h
++++ b/src/gpu/xenos/d3d12/command_processor.h
+@@ -14,15 +14,19 @@
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
++#include <condition_variable>
+ #include <deque>
+ #include <memory>
++#include <mutex>
+ #include <optional>
+ #include <string>
++#include <thread>
+ #include <unordered_map>
+ #include <utility>
+ #include <vector>
+ 
+ #include <rex/assert.h>
++#include <rex/utility.h>
+ #include "gpu/xenos/command_processor.h"
+ #include "gpu/xenos/d3d12/deferred_command_list.h"
+ #include "gpu/xenos/d3d12/d3d12_xenos_graphics_driver.h"
+@@ -475,6 +479,58 @@ class D3D12CommandProcessor : public CommandProcessor {
+   ID3D12GraphicsCommandList1* command_list_1_ = nullptr;
+   DeferredCommandList deferred_command_list_;
+ 
++  /**
++   * Records a deferred command list into command_list_ and executes it on the direct queue. Called
++   * by this thread while the replay thread is off, otherwise only by the replay thread.
++   *
++   * @param timestamp_slot The perf.gpu_timing timestamp slot, or UINT32_MAX for none.
++   */
++  void SubmitDeferredCommandList(DeferredCommandList& list,
++                                 ID3D12CommandAllocator* command_allocator, u32 timestamp_slot);
++
++  // Saints Reborn: replay thread. The deferred command lists of ended submissions are recorded into
++  // command_list_ and submitted on their own thread, "GPU Replay", while this thread goes on with
++  // the next commands. Submissions also end every kReplayChunkDraws draws at a primary buffer end,
++  // so the work overlaps within a frame, and the presenter's end of a guest output refresh runs on
++  // the replay thread too (IssueSwap). Off with the dist file replay_thread.off.
++  struct ReplayJob {
++    std::unique_ptr<DeferredCommandList> list;
++    ID3D12CommandAllocator* command_allocator = nullptr;
++    /** The submission_fence_ value signalled after the list. */
++    u64 fence_value = 0;
++    /** The perf.gpu_timing timestamp slot, or UINT32_MAX for none. */
++    u32 timestamp_slot = UINT32_MAX;
++    /** Set instead of list: runs on the replay thread in queue order. */
++    rex::MoveOnlyFunction<void()> closure;
++  };
++  static constexpr u32 kReplayChunkDraws = 400;
++  /** Starts the replay thread unless the dist file replay_thread.off exists. */
++  void StartReplayThread();
++  /** Runs every queued job and ends the thread; submissions are synchronous afterwards. */
++  void StopReplayThread();
++  /** Waits until the lists of every ended submission are on the queue. */
++  void DrainReplay();
++  void ReplayThreadMain();
++  bool replay_thread_enabled_ = false;
++  /** The presenter's guest output finish executor is the replay thread (not with swap_drain). */
++  bool replay_presents_ = false;
++  std::thread replay_thread_;
++  /** Protects the queue, the free lists, replay_thread_exit_ and the fence values below. */
++  std::mutex replay_mutex_;
++  std::condition_variable replay_cv_;
++  std::condition_variable replay_done_cv_;
++  std::deque<ReplayJob> replay_queue_;
++  /** Replayed lists kept for reuse, with their memory. */
++  std::vector<std::unique_ptr<DeferredCommandList>> replay_free_lists_;
++  bool replay_thread_exit_ = false;
++  /** Fence values of the last list queued and of the last list submitted. */
++  u64 replay_enqueued_ = 0;
++  u64 replay_done_ = 0;
++  u32 draws_in_submission_ = 0;
++  /** For DRAWSTATS: time the replay thread spent on lists, and this thread waited for it. */
++  std::atomic<u64> stat_replay_us_{0};
++  u64 stat_replay_drain_us_ = 0;
++
+   bool debug_markers_enabled_ = false;
+ 
+   draw_state::HostViewportCache host_viewport_cache_;
+diff --git a/src/gpu/xenos/d3d12/deferred_command_list.h b/src/gpu/xenos/d3d12/deferred_command_list.h
+index 41f131e6..e6a3cdaa 100644
+--- a/src/gpu/xenos/d3d12/deferred_command_list.h
++++ b/src/gpu/xenos/d3d12/deferred_command_list.h
+@@ -14,6 +14,7 @@
+ #include <algorithm>
+ #include <cstdint>
+ #include <cstring>
++#include <utility>
+ #include <vector>
+ 
+ #include <rex/assert.h>
+@@ -34,6 +35,16 @@ class DeferredCommandList {
+   void Reset();
+   void Execute(ID3D12GraphicsCommandList* command_list, ID3D12GraphicsCommandList1* command_list_1);
+ 
++  /**
++   * Saints Reborn: exchanges the recorded commands and upload batches with another list in O(1),
++   * to hand a finished list to the replay thread.
++   */
++  void SwapContents(DeferredCommandList& other) {
++    std::swap(command_stream_, other.command_stream_);
++    upload_batches_.swap(other.upload_batches_);
++    std::swap(upload_batch_count_, other.upload_batch_count_);
++  }
++
+   /**
+    * Saints Reborn: starts a batch of buffer uploads at this point of the list, executed inside one
+    * transition of the destination to the copy destination state and back, instead of a transition
+diff --git a/src/gpu/xenos/host/d3d12/d3d12_presenter.cpp b/src/gpu/xenos/host/d3d12/d3d12_presenter.cpp
+index 7be20116..ad805871 100644
+--- a/src/gpu/xenos/host/d3d12/d3d12_presenter.cpp
++++ b/src/gpu/xenos/host/d3d12/d3d12_presenter.cpp
+@@ -217,8 +217,14 @@ bool D3D12Presenter::DriverRefreshGuestOutput(
+         guest_output_resource_ref.second->GetDesc();
+     if (guest_output_resource_current_desc.Width != frontbuffer_width ||
+         guest_output_resource_current_desc.Height != frontbuffer_height) {
++      // Saints Reborn: with a finish executor (Presenter::SetGuestOutputFinishExecutor), the
++      // refresher's signal may be queued before the refresh's own GPU work, so signal again now,
++      // after everything submitted so far, and await that instead.
++      const UINT64 flush_submission =
++          guest_output_resource_refresher_submission_tracker_.GetCurrentSubmission();
++      guest_output_resource_refresher_submission_tracker_.NextSubmission();
+       guest_output_resource_refresher_submission_tracker_.AwaitSubmissionCompletion(
+-          guest_output_resource_ref.first);
++          std::max(flush_submission, guest_output_resource_ref.first));
+       guest_output_resource_ref.second.Reset();
+     }
+   }
+diff --git a/src/gpu/xenos/host/presenter.cpp b/src/gpu/xenos/host/presenter.cpp
+index bbe01cfc..6c478aa7 100644
+--- a/src/gpu/xenos/host/presenter.cpp
++++ b/src/gpu/xenos/host/presenter.cpp
+@@ -222,6 +222,12 @@ bool Presenter::RefreshGuestOutput(
+     u32 frontbuffer_width, u32 frontbuffer_height, u32 display_aspect_ratio_x,
+     u32 display_aspect_ratio_y,
+     rex::MoveOnlyFunction<bool(GuestOutputRefreshContext& context)> refresher) {
++  // Saints Reborn: the previous refresh must be published (SetGuestOutputFinishExecutor) before the
++  // writable image is chosen again.
++  {
++    std::unique_lock<std::mutex> lock(guest_output_finish_mutex_);
++    guest_output_finish_cv_.wait(lock, [this]() { return guest_output_finish_pending_ == 0; });
++  }
+   GuestOutputProperties& writable_properties =
+       guest_output_properties_[guest_output_mailbox_writable_];
+   writable_properties.frontbuffer_width = frontbuffer_width;
+@@ -244,6 +250,37 @@ bool Presenter::RefreshGuestOutput(
+     guest_output_active_last_refresh_ = false;
+   }
+ 
++  // Saints Reborn: with an executor, publishing and painting run there, after the refresh's
++  // commands have been submitted.
++  if (guest_output_finish_executor_) {
++    {
++      std::lock_guard<std::mutex> lock(guest_output_finish_mutex_);
++      ++guest_output_finish_pending_;
++    }
++    guest_output_finish_executor_([this]() {
++      FinishGuestOutputRefresh();
++      {
++        std::lock_guard<std::mutex> lock(guest_output_finish_mutex_);
++        --guest_output_finish_pending_;
++      }
++      guest_output_finish_cv_.notify_all();
++    });
++    return is_active;
++  }
++  FinishGuestOutputRefresh();
++  return is_active;
++}
++
++void Presenter::SetGuestOutputFinishExecutor(GuestOutputFinishExecutor executor) {
++  // An end already handed to the old executor runs first.
++  {
++    std::unique_lock<std::mutex> lock(guest_output_finish_mutex_);
++    guest_output_finish_cv_.wait(lock, [this]() { return guest_output_finish_pending_ == 0; });
++  }
++  guest_output_finish_executor_ = std::move(executor);
++}
++
++void Presenter::FinishGuestOutputRefresh() {
+   // Replaces the pending ready image rather than queueing behind it, for the lowest latency.
+   u32 last_acquired_and_ready =
+       guest_output_mailbox_acquired_and_ready_.load(std::memory_order_relaxed);
+@@ -286,8 +323,6 @@ bool Presenter::RefreshGuestOutput(
+       host_gpu_loss_callback_(false, false);
+     }
+   }
+-
+-  return is_active;
+ }
+ 
+ void Presenter::AddOverlayLayer(gpu::IOverlayLayer* layer, size_t z_order) {
+diff --git a/src/gpu/xenos/host/presenter.h b/src/gpu/xenos/host/presenter.h
+index b7474260..3b83a651 100644
+--- a/src/gpu/xenos/host/presenter.h
++++ b/src/gpu/xenos/host/presenter.h
+@@ -149,6 +149,19 @@ class REX_GPU_XENOS_API Presenter : public gpu::IPresenter {
+       u32 display_aspect_ratio_y,
+       rex::MoveOnlyFunction<bool(GuestOutputRefreshContext& context)> refresher);
+ 
++  /** Runs each closure given to it on another thread, in the order given. */
++  using GuestOutputFinishExecutor = rex::MoveOnlyFunction<void(rex::MoveOnlyFunction<void()>)>;
++  /**
++   * Saints Reborn: sets an executor for the end of RefreshGuestOutput, which makes the new image
++   * the one to present and paints it when the guest output thread paints. A driver that submits
++   * its recorded work from another thread sets it, so the image is published only once its
++   * commands are on the queue, without the refreshing thread waiting for that. The next
++   * RefreshGuestOutput waits until the previous end has run. Call from the refreshing thread.
++   *
++   * @param executor The executor, or nullptr to finish in RefreshGuestOutput (the default).
++   */
++  void SetGuestOutputFinishExecutor(GuestOutputFinishExecutor executor);
++
+   void AddOverlayLayer(gpu::IOverlayLayer* layer, size_t z_order) override;
+   void RemoveOverlayLayer(gpu::IOverlayLayer* layer) override;
+ 
+@@ -595,6 +608,18 @@ class REX_GPU_XENOS_API Presenter : public gpu::IPresenter {
+   /** Accessed only by refreshing, true when the last refresh contained an image. */
+   bool guest_output_active_last_refresh_ = false;
+ 
++  /**
++   * Saints Reborn: the end of RefreshGuestOutput, publishing the refreshed image and painting it,
++   * run directly or through the finish executor (SetGuestOutputFinishExecutor).
++   */
++  void FinishGuestOutputRefresh();
++  /** Accessed only by refreshing. */
++  GuestOutputFinishExecutor guest_output_finish_executor_;
++  std::mutex guest_output_finish_mutex_;
++  std::condition_variable guest_output_finish_cv_;
++  /** Ends handed to the executor that have not run yet, under guest_output_finish_mutex_. */
++  u32 guest_output_finish_pending_ = 0;
++
+   /**
+    * Ordered by Z order, then by time of addition.
+    *
+-- 
+2.55.0.windows.5
+

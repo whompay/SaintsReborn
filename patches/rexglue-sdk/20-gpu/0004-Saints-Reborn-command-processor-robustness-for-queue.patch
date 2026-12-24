@@ -1,0 +1,121 @@
+From 53858753a174a2643ba4ab92e40bc7e5a1ff5152 Mon Sep 17 00:00:00 2001
+From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:38:16 -0700
+Subject: [PATCH 04/14] Saints Reborn: command processor robustness for queued
+ streams
+
+Step 3b of the renderer bridge port (stage 4).
+
+- WAIT_REG_MEM: after 200 us of waiting the command processor runs its
+  queued work (a queued command stream may be what writes the awaited
+  value) and it gives up after 3 s instead of hanging; upstream's back-off
+  is kept.
+- An indirect buffer whose first packets are not plausible PM4 (command
+  memory the game reused while the stream was queued) is skipped.
+- A stream run from inside another one (the WAIT_REG_MEM drain) restores
+  the outer stream's snapshot tables instead of clearing them (v0.10
+  cleared them).
+---
+ src/gpu/xenos/command_processor.cpp | 58 ++++++++++++++++++++++++++++-
+ 1 file changed, 56 insertions(+), 2 deletions(-)
+
+diff --git a/src/gpu/xenos/command_processor.cpp b/src/gpu/xenos/command_processor.cpp
+index 0e0610f8..683122ff 100644
+--- a/src/gpu/xenos/command_processor.cpp
++++ b/src/gpu/xenos/command_processor.cpp
+@@ -654,6 +654,10 @@ bool CommandProcessor::SubmitCommandStream(const u8* data, u32 size_bytes, u32 g
+     const u64 exec_start = NowUs();
+     memory::RingBuffer reader(reinterpret_cast<u8*>(bytes.get()), stream_dwords * sizeof(u32));
+     reader.SetWriteOffset(size_bytes);
++    // A stream can run inside another one (queued work drained by a WAIT_REG_MEM): keep the
++    // outer stream's state for when this one returns.
++    const IbSnapshots* outer_snapshots = ib_snapshots;
++    const AluSourceHashes* outer_alu_hashes = ib_alu_hashes;
+     ib_snapshots = snapshots.get();
+     ib_alu_hashes = alu_hashes.get();
+     const u32 outer_stream_base = ib_stream_base;
+@@ -663,8 +667,8 @@ bool CommandProcessor::SubmitCommandStream(const u8* data, u32 size_bytes, u32 g
+     ExecutePacketsResync(&reader);
+     g_native_meta_active = outer_meta;
+     ib_stream_base = outer_stream_base;
+-    ib_snapshots = nullptr;
+-    ib_alu_hashes = nullptr;
++    ib_snapshots = outer_snapshots;
++    ib_alu_hashes = outer_alu_hashes;
+     OnPrimaryBufferEnd();
+     stat_exec_us.fetch_add(NowUs() - exec_start, std::memory_order_relaxed);
+     MarkDone(seq);
+@@ -1192,6 +1196,41 @@ void CommandProcessor::ExecuteIndirectBuffer(u32 ptr, u32 count) {
+   } source_guard;
+   ib_cur_ptr = ptr;
+   ++indirect_buffer_depth;
++  // Skip the buffer if its first packets are not plausible PM4 (an indirect buffer pointing at
++  // command memory the game has reused for other data since the stream was queued).
++  {
++    const u32* dwords = reinterpret_cast<const u32*>(indirect_buffer);
++    u32 i = 0, checked = 0;
++    bool plausible = true;
++    while (plausible && i < count && checked < 8) {
++      const u32 header = rex::byte_swap(dwords[i]);
++      const u32 type = header >> 30;
++      if (type == 0) {
++        const u32 base_index = header & 0x7FFFu;
++        const u32 n = ((header >> 16) & 0x3FFFu) + 1u;
++        plausible = base_index + n <= 0x6000u && n <= 0x1000u;
++        i += n + 1u;
++      } else if (type == 1) {
++        i += 3u;
++      } else if (type == 2) {
++        i += 1u;
++      } else {
++        const u32 opcode = (header >> 8) & 0x7Fu;
++        const u32 n = ((header >> 16) & 0x3FFFu) + 1u;
++        plausible = opcode >= 0x10u && n <= 0x2000u && (header & 0xFEu) == 0;
++        i += n + 1u;
++      }
++      ++checked;
++    }
++    if (!plausible) {
++      static std::atomic<u32> skipped{0};
++      if (skipped.fetch_add(1, std::memory_order_relaxed) < 20) {
++        REXGPU_WARN("Skipped an indirect buffer that is not plausible PM4: {:08X} len {:X}", ptr,
++                    count);
++      }
++      return;
++    }
++  }
+   memory::RingBuffer reader(indirect_buffer, count * sizeof(u32));
+   reader.SetWriteOffset(count * sizeof(u32));
+   do {
+@@ -1661,6 +1700,7 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
+ 
+   bool matched = false;
+   u32 attempts = 0;
++  const auto wait_start = std::chrono::steady_clock::now();
+   const auto back_off = [&attempts] {
+     constexpr u32 kYields = 16;
+     constexpr u32 kLongestSleepMicroseconds = 1000;
+@@ -1723,6 +1763,20 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
+                                ? static_cast<u32>(reader->GetReadOffset() / sizeof(u32))
+                                : primary_packet_start_);
+       }
++      // With queued command streams (SubmitCommandStream) the value may be written by work queued
++      // behind this stream: run it while waiting. Give up after 3 s rather than hang the title.
++      const auto waited = std::chrono::steady_clock::now() - wait_start;
++      if (waited > std::chrono::microseconds(200)) {
++        RunPendingFns();
++      }
++      if (waited > std::chrono::seconds(3)) {
++        static std::atomic<u32> gave_up{0};
++        if (gave_up.fetch_add(1, std::memory_order_relaxed) < 20) {
++          REXGPU_WARN("WAIT_REG_MEM on {} {:08X} gave up after 3 s", is_memory ? "memory" : "register",
++                      poll_reg_addr);
++        }
++        break;
++      }
+       PrepareForWait(is_memory, poll_reg_addr, attempts);
+       back_off();
+       if (wait >= 0x100) {
+-- 
+2.55.0.windows.5
+

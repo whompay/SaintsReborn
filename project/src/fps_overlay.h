@@ -1,4 +1,4 @@
-// On-screen frame rate counter (F1).
+// On-screen frame rate counter (F1) and the port's other text over the game.
 #pragma once
 
 #include <atomic>
@@ -6,9 +6,7 @@
 #include <memory>
 
 namespace rex::ui {
-class GraphicsProvider;
-class Presenter;
-class Window;
+class IUISystem;
 }  // namespace rex::ui
 
 namespace sr {
@@ -21,9 +19,8 @@ class FpsOverlay {
   FpsOverlay();
   ~FpsOverlay();
 
-  // Call on the UI thread once the presenter exists.
-  bool Initialize(rex::ui::Window* window, rex::ui::GraphicsProvider* provider,
-                  rex::ui::Presenter* presenter);
+  // Call on the UI thread once the window is open (App::OnInit).
+  bool Initialize(rex::ui::IUISystem& ui);
   // Shows or hides the counter. UI thread only.
   void Toggle();
   // True while the counter is shown. UI thread only.
@@ -36,7 +33,7 @@ class FpsOverlay {
   void SetStudioGizmoVisible(bool visible);
   // Shows or hides beams from native mods (WML overlay_beams). UI thread only.
   void SetBeamsVisible(bool visible);
-  // Call on the UI thread before the presenter goes away.
+  // Call on the UI thread before the UI system goes away.
   void Shutdown();
 
  private:

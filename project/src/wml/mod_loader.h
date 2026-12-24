@@ -8,17 +8,25 @@
 #include <utility>
 #include <vector>
 
-namespace rex::filesystem {
-class VirtualFileSystem;
-}
-
 namespace wml {
 
-// Reads mods/modlist.ini, runs patch scripts and registers the file
-// replacements of enabled mods. Call after the runtime has mounted the game
-// folder, before the XEX loads.
-void Initialize(const std::filesystem::path& exe_dir, const std::filesystem::path& game_dir,
-                rex::filesystem::VirtualFileSystem* vfs, const std::string& game_mount_path);
+// Reads mods/modlist.ini and runs patch scripts. Returns the host folders
+// whose files replace game files, first folder on top (they go over game: as
+// VFS overlays: rex::kernel::TitleRuntime::SetVFSOverlays). Call before the
+// game is loaded.
+std::vector<std::filesystem::path> Initialize(const std::filesystem::path& exe_dir,
+                                              const std::filesystem::path& game_dir);
+
+// The folders actually laid over the game files, top first (the host passes
+// them once the overlays are set: title.game_vfs_overlay, then the folders
+// Initialize returned). ModdedGameFile looks in these.
+void SetGameFileOverlays(std::vector<std::filesystem::path> folders);
+
+// The file the game reads instead of its own for a path relative to the game
+// folder (e.g. "packfiles/pegfiles.vpp_xbox2"): from a folder laid over the
+// game files (a mod's files folder, the packfiles changed by patch scripts).
+// Empty when none of them has it.
+std::filesystem::path ModdedGameFile(const std::string& relative);
 
 // Loads code (DLL) and script (Lua) mods and runs their initialisation.
 // Call after the XEX has been loaded, before the game starts running.

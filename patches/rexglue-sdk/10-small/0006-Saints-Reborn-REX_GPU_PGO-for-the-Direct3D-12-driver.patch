@@ -1,0 +1,162 @@
+From 4491cd7bed43cb452068e5257f10cc90545ec54e Mon Sep 17 00:00:00 2001
+From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 20:28:25 -0700
+Subject: [PATCH 6/6] Saints Reborn: REX_GPU_PGO for the Direct3D 12 driver
+
+Port of the v0.10 patch's REX_GPU_PGO option (src/graphics/CMakeLists.txt,
+plus the profile writer from d3d12/command_processor.cpp). Same cache
+variables as before, so setup.ps1 and the installer pass them unchanged:
+REX_GPU_PGO = gen | use, REX_GPU_PGO_PROFILE = merged .profdata for use.
+
+v0.10 had one GPU plugin; on v0.15 the D3D12 driver's code is in
+rexgpu-xenos-base (static) and rexgpu-xenos-d3d12, so both get the flags,
+and whatever links the instrumented base (the three drivers, unit_tests)
+links the profile runtime through an INTERFACE link option. The instrumented driver writes pgo_rexgpu.profraw every 30 s and
+at shutdown, from its own thread (v0.10 did it on the GPU thread).
+
+The gen build writes its libraries to out/<platform>-pgo-gen: v0.15 sends
+every build folder's output to out/<platform>/<Config>, so an instrumented
+build in a second build folder overwrote the normal rexgpu-xenos-*.dll
+(seen while testing). v0.10's REX_OUT_DIR did this job.
+
+Not ported: WINDOWS_EXPORT_ALL_SYMBOLS (a profiling aid) and the two
+/EXPORT: lines for the cvars saintsrow.exe imported from the plugin;
+v0.15 has no cvars, settings go through the registry.
+---
+ CMakeLists.txt                                |  6 +++
+ src/gpu/xenos/CMakeLists.txt                  | 22 ++++++++
+ .../d3d12/d3d12_xenos_graphics_driver.cpp     | 51 +++++++++++++++++++
+ 3 files changed, 79 insertions(+)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 7cb5de8f..e3d28314 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -276,6 +276,12 @@ set(REX_OUTPUT_DIR "${REXGLUE_ROOT}/out/${REX_PLATFORM}")
+ if (REXGLUE_ENABLE_TSAN)
+   string(APPEND REX_OUTPUT_DIR "-tsan")
+ endif ()
++# Saints Reborn (v0.10 patch, REX_OUT_DIR): an instrumented GPU driver build
++# (REX_GPU_PGO=gen, src/gpu/xenos/CMakeLists.txt) gets its own output folder,
++# so it never overwrites the libraries of the normal build.
++if (REX_GPU_PGO STREQUAL "gen")
++  string(APPEND REX_OUTPUT_DIR "-pgo-gen")
++endif ()
+ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${REX_OUTPUT_DIR}")
+ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${REX_OUTPUT_DIR}")
+ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${REX_OUTPUT_DIR}")
+diff --git a/src/gpu/xenos/CMakeLists.txt b/src/gpu/xenos/CMakeLists.txt
+index 958fff92..7e294564 100644
+--- a/src/gpu/xenos/CMakeLists.txt
++++ b/src/gpu/xenos/CMakeLists.txt
+@@ -221,3 +221,25 @@ if (REXGLUE_GPU_D3D12)
+     )
+   endif ()
+ endif ()
++
++# Saints Reborn (v0.10 patch, src/graphics/CMakeLists.txt): profile-guided
++# optimisation of the Direct3D 12 driver (REX_GPU_PGO = gen | use,
++# REX_GPU_PGO_PROFILE = merged .profdata for "use"). The driver's code is in
++# rexgpu-xenos-base and rexgpu-xenos-d3d12. Whatever links the instrumented
++# base (the three drivers, unit_tests) links the profile runtime too.
++if (REXGLUE_GPU_D3D12 AND REX_GPU_PGO STREQUAL "gen")
++  foreach (target rexgpu-xenos-base rexgpu-xenos-d3d12)
++    target_compile_options(${target} PRIVATE -fprofile-instr-generate)
++    target_compile_definitions(${target} PRIVATE REX_GPU_PGO_GEN)
++  endforeach ()
++  target_link_options(rexgpu-xenos-base INTERFACE -fprofile-instr-generate)
++elseif (REXGLUE_GPU_D3D12 AND REX_GPU_PGO STREQUAL "use")
++  foreach (target rexgpu-xenos-base rexgpu-xenos-d3d12)
++    target_compile_options(
++      ${target} PRIVATE "-fprofile-instr-use=${REX_GPU_PGO_PROFILE}" -Wno-profile-instr-unprofiled
++                        -Wno-profile-instr-out-of-date -Wno-backend-plugin
++    )
++  endforeach ()
++elseif (REX_GPU_PGO)
++  message(FATAL_ERROR "REX_GPU_PGO must be gen or use with the Direct3D 12 driver, not '${REX_GPU_PGO}'")
++endif ()
+diff --git a/src/gpu/xenos/d3d12/d3d12_xenos_graphics_driver.cpp b/src/gpu/xenos/d3d12/d3d12_xenos_graphics_driver.cpp
+index ded11d7b..3c05e157 100644
+--- a/src/gpu/xenos/d3d12/d3d12_xenos_graphics_driver.cpp
++++ b/src/gpu/xenos/d3d12/d3d12_xenos_graphics_driver.cpp
+@@ -12,6 +12,14 @@
+ #include <algorithm>
+ #include <format>
+ 
++#ifdef REX_GPU_PGO_GEN
++#include <chrono>
++#include <condition_variable>
++#include <mutex>
++#include <stop_token>
++#include <thread>
++#endif
++
+ #include "gpu/xenos/d3d12/command_processor.h"
+ #include "gpu/xenos/d3d12/d3d12_xenos_graphics_driver.h"
+ #include "gpu/xenos/draw_state.h"
+@@ -21,8 +29,45 @@
+ #include <rex/settings_registry.h>
+ #include "gpu/xenos/host/d3d12/d3d12_objects.h"
+ 
++#ifdef REX_GPU_PGO_GEN
++extern "C" int __llvm_profile_write_file(void);
++extern "C" void __llvm_profile_set_filename(const char*);
++#endif
++
+ namespace rex::gpu::d3d12 {
+ 
++#ifdef REX_GPU_PGO_GEN
++namespace {
++// Saints Reborn (v0.10 patch, REX_GPU_PGO=gen): the instrumented driver
++// writes its profile every 30 s and at shutdown, since the game is not always
++// closed cleanly.
++std::jthread g_pgo_writer;
++
++void StartPgoWriter() {
++  __llvm_profile_set_filename("pgo_rexgpu.profraw");
++  g_pgo_writer = std::jthread([](std::stop_token stop) {
++    std::mutex mutex;
++    std::condition_variable_any wake;
++    std::unique_lock lock(mutex);
++    for (;;) {
++      static_cast<void>(wake.wait_for(lock, stop, std::chrono::seconds(30), [] { return false; }));
++      if (stop.stop_requested()) {
++        break;
++      }
++      __llvm_profile_write_file();
++    }
++  });
++}
++
++void StopPgoWriter() {
++  if (g_pgo_writer.joinable()) {
++    g_pgo_writer = {};
++    __llvm_profile_write_file();
++  }
++}
++}  // namespace
++#endif
++
+ D3D12XenosGraphicsDriver::D3D12XenosGraphicsDriver() {}
+ 
+ D3D12XenosGraphicsDriver::~D3D12XenosGraphicsDriver() {
+@@ -42,10 +87,16 @@ Result<void> D3D12XenosGraphicsDriver::Initialize(IDriverContext& context) {
+                std::format("gpu.d3d12 settings: {}", registered.error().message));
+   }
+   d3d12_registry_ = &context.GetSettingsRegistry();
++#ifdef REX_GPU_PGO_GEN
++  StartPgoWriter();
++#endif
+   return Ok();
+ }
+ 
+ void D3D12XenosGraphicsDriver::Shutdown() {
++#ifdef REX_GPU_PGO_GEN
++  StopPgoWriter();
++#endif
+   XenosGraphicsDriverBase::Shutdown();
+   if (d3d12_registry_ != nullptr) {
+     d3d12_registry_->Unregister(d3d12_settings_);
+-- 
+2.55.0.windows.5
+

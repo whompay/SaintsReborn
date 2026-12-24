@@ -1,0 +1,58 @@
+From fe83a341217230fbcb9d58dbc375f919ae13df26 Mon Sep 17 00:00:00 2001
+From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 00:50:02 -0700
+Subject: [PATCH 1/3] Saints Reborn: Objective-C only for a macOS target
+
+Before project() reads the toolchain file, CMake sets APPLE for the
+machine it runs on. A Windows build made on a Mac (clang with the
+xwin headers and libraries, through a toolchain file) therefore turned
+on OBJC and OBJCXX, and the configure stopped: there is no Objective-C
+compiler for x86_64-pc-windows-msvc. The two languages are now enabled
+after project(), where APPLE means the target. The deployment target
+stays before project(), where CMake needs it for a macOS target.
+
+Saints Reborn's Mac setup (scripts/setup-mac.sh) builds the Windows
+game this way.
+---
+ CMakeLists.txt | 11 +++++++----
+ 1 file changed, 7 insertions(+), 4 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index e3d28314..4b52fb64 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1,14 +1,14 @@
+ # ReXGlue SDK Recompilation Toolkit
+ cmake_minimum_required(VERSION 3.25)
+ 
++# Before project() reads the toolchain file, APPLE is true on any Mac, also for a Windows build made
++# there with a toolchain file. The macOS languages are turned on after project(), where APPLE means
++# a macOS target.
+ if (APPLE)
+-  set(REXGLUE_LANGUAGES C CXX OBJC OBJCXX)
+   set(CMAKE_OSX_DEPLOYMENT_TARGET
+       "13.3"
+       CACHE STRING "Minimum macOS version to build for"
+   )
+-else ()
+-  set(REXGLUE_LANGUAGES C CXX)
+ endif ()
+ 
+ # Selects the GCC install whose libstdc++ clang compiles and links against. Without it clang uses
+@@ -30,9 +30,12 @@ endif ()
+ project(
+   ReXGlue
+   VERSION 0.15.0
+-  LANGUAGES ${REXGLUE_LANGUAGES}
++  LANGUAGES C CXX
+   DESCRIPTION "Xbox 360 Recompilation SDK"
+ )
++if (APPLE)
++  enable_language(OBJC OBJCXX)
++endif ()
+ # Floor only. Bump MAJOR.MINOR for API changes. Patch is derived from git tags
+ # in cmake/rex_version.cmake. See docs/RELEASING.md.
+ 
+-- 
+2.55.0.windows.5
+

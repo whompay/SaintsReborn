@@ -18,12 +18,15 @@
 // a row joins it like an accepted invite (SrJoinLobby). Private Parties and
 // modded games never show (fair play).
 //
-// The count comes from the runtime (eos_lan.cpp): cvar online_players, first
+// The count comes from the online layer (eos_lan.cpp): cvar online_players, first
 // line "#ready" / "#connecting" / "#failed" / "#coop" / "#off", then one
 // "flags|name|activity" line per player. The cvar online_wanted starts Epic
 // when MULTIPLAYER opens; co-op online borrows Epic from the runtime
 // (SrEosLend / SrEosReturn) and the list comes back after co-op.
 #include "online_players.h"
+#include "sr_call_frame.h"
+#include "sr_online.h"
+#include "sr_runtime.h"
 #include "coop_menu.h"
 
 #include "saintsrow_config.h"
@@ -39,13 +42,9 @@
 #include <string>
 #include <vector>
 
-#include <rex/cvar.h>
-#include <rex/hook.h>
-#include <rex/logging.h>
-#include <rex/ppc/function.h>
-#include <rex/system/kernel_state.h>
-#include <rex/filesystem.h>
-#include <rex/system/xam/content_manager.h>
+#include <rex/logging/log_category.h>
+#include <rex/kernel/title_runtime.h>
+#include <rex/xam/content_manager.h>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -89,7 +88,7 @@ int g_reselect = -1;
 std::string g_activity;
 std::chrono::steady_clock::time_point g_activity_at{};
 
-uint8_t* Host(uint8_t* base, uint32_t a) { return base + a + (a >= 0xE0000000u ? 0x1000u : 0u); }
+uint8_t* Host(uint8_t* base, uint32_t a) { return base + a + SrHostOffset(a); }
 uint32_t R32(uint8_t* base, uint32_t a) {
   uint32_t v;
   std::memcpy(&v, Host(base, a), 4);
@@ -121,7 +120,7 @@ void Text(uint8_t* base, uint32_t at, const std::string& s) {
 bool EnsureTexts(uint8_t* base) {
   if (g_block) return true;
   constexpr uint32_t count = 3 + kHeaderRows + kMaxPlayerRows + 1;
-  g_block = REX_KERNEL_STATE()->memory()->SystemHeapAlloc(count * kChars * 2);
+  g_block = sr::SystemHeapAlloc(count * kChars * 2);
   if (!g_block) return false;
   uint32_t at = g_block;
   auto next = [&]() { const uint32_t a = at; at += kChars * 2; W16(base, a, 0); return a; };
@@ -171,7 +170,7 @@ int g_lob_reselect = 0;
 bool EnsureLobbyTexts(uint8_t* base) {
   if (g_lob_block) return true;
   constexpr uint32_t count = 3 + kMaxLobbyRows;
-  g_lob_block = REX_KERNEL_STATE()->memory()->SystemHeapAlloc(count * kChars * 2);
+  g_lob_block = sr::SystemHeapAlloc(count * kChars * 2);
   if (!g_lob_block) return false;
   uint32_t at = g_lob_block;
   auto next = [&]() { const uint32_t a = at; at += kChars * 2; W16(base, a, 0); return a; };
@@ -189,7 +188,7 @@ std::vector<Lobby> ReadLobbies(std::string& state) {
   state.clear();
   using Fn = int (*)(char*, int);
   static const Fn fn = [] {
-    HMODULE m = GetModuleHandleW(L"rexruntime.dll");
+    HMODULE m = GetModuleHandleW(nullptr);
     return m ? reinterpret_cast<Fn>(GetProcAddress(m, "SrPublicLobbies")) : nullptr;
   }();
   if (!fn) {
@@ -271,8 +270,8 @@ void sr::PlayersAfterTabAdded(PPCContext& ctx, uint8_t* base, uint32_t lr, uint3
     if (!EnsureLobbyTexts(base)) return;
     for (uint32_t i = 0; i < 4; ++i)
       W32(base, kMenuTable + kLobbiesId * 16 + i * 4, R32(base, kMenuTable + kOptionsId * 16 + i * 4));
-    rex::cvar::SetFlagByName("online_wanted", "true");
-    rex::CallFrame frame(ctx);
+    sr::SetOnlineValue("online_wanted", "true");
+    sr::CallFrame frame(ctx);
     frame.ctx.r3.u64 = g_lob_label;
     frame.ctx.r4.u64 = R32(base, kTabState) == kLobbiesId ? 1 : 0;
     frame.ctx.r5.u64 = kLobbiesId;
@@ -291,8 +290,8 @@ void sr::PlayersAfterTabAdded(PPCContext& ctx, uint8_t* base, uint32_t lr, uint3
   if (!EnsureTexts(base)) return;
   for (uint32_t i = 0; i < 4; ++i)
     W32(base, kMenuTable + kPlayersId * 16 + i * 4, R32(base, kMenuTable + kOptionsId * 16 + i * 4));
-  rex::cvar::SetFlagByName("online_wanted", "true");
-  rex::CallFrame frame(ctx);
+  sr::SetOnlineValue("online_wanted", "true");
+  sr::CallFrame frame(ctx);
   frame.ctx.r3.u64 = g_label;
   frame.ctx.r4.u64 = R32(base, kTabState) == kPlayersId ? 1 : 0;
   frame.ctx.r5.u64 = kPlayersId;
@@ -332,7 +331,7 @@ PPC_FUNC(sub_823487B8) {
   if (players) {
     if (!(R32(base, kOptionsTitle + 4) & 1)) {
       // The title isn't set up yet: do what the build does first.
-      rex::CallFrame frame(ctx);
+      sr::CallFrame frame(ctx);
       frame.ctx.r3.u64 = 0x8206A800u;  // "MENU_OPTIONS_TITLE"
       frame.ctx.r4.u64 = 0x8205EC14u;
       __imp__sub_8251EBC8(frame.ctx, base);
@@ -391,12 +390,14 @@ void sr::PlayersFillList(PPCContext& ctx, uint8_t* base) {
   std::lock_guard<std::recursive_mutex> lock(g_mutex);
   const uint32_t menu = R32(base, kMenuPointer);
   if (!menu || !EnsureTexts(base)) return;
-  const std::string text = rex::cvar::GetFlagByName("online_players");
+  const std::string text = sr::OnlineValue("online_players");
   std::string state;
   const size_t count = Parse(text, state).size();
+  // SrEosStub (online/eos_lan_loader.cpp): 1 without the online pack.
   static const bool no_epic = [] {
-    HMODULE m = GetModuleHandleW(L"rexruntime.dll");
-    return m && GetProcAddress(m, "SrEosStub") != nullptr;
+    HMODULE m = GetModuleHandleW(nullptr);
+    const auto stub = m ? reinterpret_cast<int (*)()>(GetProcAddress(m, "SrEosStub")) : nullptr;
+    return stub && stub() != 0;
   }();
   if (state.empty() && no_epic) state = "nosdk";
   g_built_from = CountKey(text);
@@ -448,7 +449,7 @@ void sr::PlayersAfterFinish(PPCContext& ctx, uint8_t* base) {
     const int rows = int(R16(base, menu + 58));
     row = uint32_t(std::clamp(g_lob_reselect, 0, std::max(0, rows - 1)));
   }
-  rex::CallFrame frame(ctx);
+  sr::CallFrame frame(ctx);
   frame.ctx.r3.u64 = row;
   __imp__sub_8228BE98(frame.ctx, base);
 }
@@ -462,7 +463,7 @@ void sr::PlayersUpdate(PPCContext& ctx, uint8_t* base) {
   if (R32(base, kMenuCurrent + 12) != 0) return;
   const auto now = std::chrono::steady_clock::now();
   if (now - g_built_at < std::chrono::seconds(2)) return;
-  if (CountKey(rex::cvar::GetFlagByName("online_players")) == g_built_from) return;  // only the count shows
+  if (CountKey(sr::OnlineValue("online_players")) == g_built_from) return;  // only the count shows
   const uint32_t menu = R32(base, kMenuPointer);
   g_reselect = menu ? int(R16(base, menu + 62)) : -1;
   g_built_at = now;
@@ -511,7 +512,7 @@ static void LobbiesFillList(PPCContext& ctx, uint8_t* base) {
   Host(base, menu + 64)[0] = 1;
   for (size_t i = 1; i < g_lobbies.size() && i < size_t(kMaxLobbyRows); ++i) {
     Text(base, g_lob_row[i], LobbyRowText(g_lobbies[i]));
-    rex::CallFrame frame(ctx);
+    sr::CallFrame frame(ctx);
     frame.ctx.r3.u64 = g_lob_row[i];
     frame.ctx.r4.u64 = 0;  // plain text row
     frame.ctx.r5.u64 = 0;
@@ -560,13 +561,13 @@ void sr::LobbiesConfirm(uint8_t* base) {
   if (cursor < 0 || size_t(cursor) >= g_lobbies.size()) return;  // the status line
   using Fn = int (*)(const char*);
   static const Fn join = [] {
-    HMODULE m = GetModuleHandleW(L"rexruntime.dll");
+    HMODULE m = GetModuleHandleW(nullptr);
     return m ? reinterpret_cast<Fn>(GetProcAddress(m, "SrJoinLobby")) : nullptr;
   }();
   const Lobby& l = g_lobbies[size_t(cursor)];
   if (l.in_match || l.searching) {
     REXLOG_INFO("Lobbies tab: A on '{}' - {}, not joined", l.name, l.in_match ? "a match is running" : "searching");
-    rex::cvar::SetFlagByName("online_notice", l.in_match ? l.name + "'s match has already started. Try again when they're back in the lobby."
+    sr::SetOnlineValue("online_notice", l.in_match ? l.name + "'s match has already started. Try again when they're back in the lobby."
                                                          : l.name + " is searching for players. Try again when they're in their lobby.");
     return;
   }
@@ -574,14 +575,14 @@ void sr::LobbiesConfirm(uint8_t* base) {
   if (join) join(l.hex.c_str());
 }
 
-// Lobby invites (runtime eos_lan.cpp / xlivebase_app.cpp): the game's
+// Lobby invites (online/eos_lan.cpp / xlivebase_live.cpp): the game's
 // XInviteSend wrapper (sub_8265BBC0: user, count, XUIDs, text, XOVERLAPPED)
 // hands the invitees to the runtime, which delivers them over Epic.
 extern "C" void __imp__sub_8265BBC0(PPCContext& ctx, uint8_t* base);
 PPC_FUNC(sub_8265BBC0) {
   using Send = uint32_t (*)(uint32_t, uint32_t, uint32_t, uint32_t);
   static const Send send = [] {
-    HMODULE m = GetModuleHandleW(L"rexruntime.dll");
+    HMODULE m = GetModuleHandleW(nullptr);
     return m ? reinterpret_cast<Send>(GetProcAddress(m, "SrLiveInviteSend")) : nullptr;
   }();
   if (!send) {
@@ -602,7 +603,7 @@ extern "C" void __imp__sub_8265C6E0(PPCContext& ctx, uint8_t* base);
 PPC_FUNC(sub_8265C6E0) {
   using Upload = uint32_t (*)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
   static const Upload upload = [] {
-    HMODULE m = GetModuleHandleW(L"rexruntime.dll");
+    HMODULE m = GetModuleHandleW(nullptr);
     return m ? reinterpret_cast<Upload>(GetProcAddress(m, "SrStorageUpload")) : nullptr;
   }();
   if (!upload) {
@@ -620,16 +621,22 @@ PPC_FUNC(sub_8265C6E0) {
 // name without one gets a copy of the save it used last (profile_last.txt
 // next to the exe), or, the first time, of the newest character in the
 // other profile folders. Nothing is moved or overwritten.
+// UTF-8 text of a path (for the log and profile_last.txt).
+static std::string PathText(const std::filesystem::path& path) {
+  const auto u = path.u8string();
+  return std::string(u.begin(), u.end());
+}
+
 static void CarryMultiplayerSave() {
   namespace fs = std::filesystem;
-  auto* ks = REX_KERNEL_STATE();
-  if (!ks || !ks->content_manager()) return;
+  auto* runtime = REX_RUNTIME();
+  if (!runtime) return;
   std::error_code ec;
-  const fs::path now = ks->content_manager()->ResolveGameUserContentPath();
+  const fs::path now = runtime->GetContentManager().ResolveGameUserContentPath();
   const fs::path character = fs::path("storage") / "3_MPStorage";
   auto remember = [&] {
     if (FILE* f = std::fopen("profile_last.txt", "wb")) {
-      const std::string t = rex::path_to_utf8(now);
+      const std::string t = PathText(now);
       std::fwrite(t.data(), 1, t.size(), f);
       std::fclose(f);
     }
@@ -645,7 +652,7 @@ static void CarryMultiplayerSave() {
     const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
     std::fclose(f);
     had_last = n > 0;
-    const fs::path last = rex::to_path(std::string(buf, n));
+    const fs::path last = fs::u8path(std::string(buf, n));
     if (had_last && last != now && fs::exists(last / character, ec)) from = last;
   }
   if (from.empty() && !had_last) {
@@ -661,7 +668,7 @@ static void CarryMultiplayerSave() {
     fs::create_directories(now, ec);
     fs::copy(from, now, fs::copy_options::recursive | fs::copy_options::skip_existing, ec);
     REXLOG_INFO("Online save: '{}' had no multiplayer character - copied it from '{}'{}",
-                rex::path_to_utf8(now.filename()), rex::path_to_utf8(from.filename()),
+                PathText(now.filename()), PathText(from.filename()),
                 ec ? " (FAILED: " + ec.message() + ")" : std::string());
   }
   remember();
@@ -672,7 +679,7 @@ PPC_FUNC(sub_8265C400) {
   CarryMultiplayerSave();
   using Download = uint32_t (*)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
   static const Download download = [] {
-    HMODULE m = GetModuleHandleW(L"rexruntime.dll");
+    HMODULE m = GetModuleHandleW(nullptr);
     return m ? reinterpret_cast<Download>(GetProcAddress(m, "SrStorageDownload")) : nullptr;
   }();
   if (!download) {
@@ -698,7 +705,7 @@ PPC_FUNC(sub_82373788) {
   if (lr != kHostSettingsReturn || id == -1) return;
   using Check = int (*)(uint32_t, int);
   static const Check check = [] {
-    HMODULE m = GetModuleHandleW(L"rexruntime.dll");
+    HMODULE m = GetModuleHandleW(nullptr);
     return m ? reinterpret_cast<Check>(GetProcAddress(m, "SrMapCheck")) : nullptr;
   }();
   const bool found = ctx.r3.u32 != 0;
@@ -750,12 +757,12 @@ static void InviteKeyPoll() {
   const bool down = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
   const bool pressed = down && !was_down;
   was_down = down;
-  if (!pressed || rex::cvar::GetFlagByName("online_invite_from").empty()) return;
+  if (!pressed || sr::OnlineValue("online_invite_from").empty()) return;
   DWORD pid = 0;
   GetWindowThreadProcessId(GetForegroundWindow(), &pid);
   if (pid != GetCurrentProcessId()) return;
   REXLOG_INFO("Invite: F10 pressed, joining");
-  rex::cvar::SetFlagByName("online_invite_accept", "true");
+  sr::SetOnlineValue("online_invite_accept", "true");
 }
 
 // The PLAYERS / LOBBIES subtitle (kSubtitle) used to be put back only when
@@ -822,6 +829,6 @@ void sr::PlayersActivityPoll(uint8_t* base) {
   }
   if (a != g_activity) {
     g_activity = a;
-    rex::cvar::SetFlagByName("online_activity", a);
+    sr::SetOnlineValue("online_activity", a);
   }
 }

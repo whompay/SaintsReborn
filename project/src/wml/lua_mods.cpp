@@ -33,8 +33,12 @@ extern "C" {
 }
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #endif
 
@@ -216,7 +220,12 @@ int CtxCall(lua_State* L) {
   auto* c = CheckContext(L);
   uint32_t address = CheckAddress(L, 2);
   HostFunction fn = FindFunction(address);
-  if (!fn) return luaL_error(L, "no game function at %08X", (unsigned)address);
+  if (!fn) {
+    // Lua's formatter has no %08X, so the address is formatted here.
+    char text[48];
+    std::snprintf(text, sizeof(text), "no game function at %08X", (unsigned)address);
+    return luaL_error(L, "%s", text);
+  }
   PPCContext& ctx = *c->ctx;
   uint8_t* base = c->base;
   {
@@ -401,7 +410,10 @@ int LHook(lua_State* L) {
   lua_pushvalue(L, 2);
   slot.function_ref = luaL_ref(L, LUA_REGISTRYINDEX);
   if (InstallHook(address, kHookThunks[index], &slot.original) != 0) {
-    return luaL_error(L, "could not hook %08X", (unsigned)address);
+    // Lua's formatter has no %08X; wml.log has MinHook's reason.
+    char text[64];
+    std::snprintf(text, sizeof(text), "could not hook %08X (see wml.log)", (unsigned)address);
+    return luaL_error(L, "%s", text);
   }
   return 0;
 }

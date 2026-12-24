@@ -1,0 +1,413 @@
+From 86904034ba4de6c1abae902f6a42dd224d512c83 Mon Sep 17 00:00:00 2001
+From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 22:39:05 -0700
+Subject: [PATCH 18/18] Saints Reborn: D3D12 command processor review fixes
+
+- every vertex fetch constant write makes its vertex buffer out of date
+  again, changed or not (a rewrite at the same address within a frame)
+- draws report the vertex buffers they read in sync to an open upload
+  batch, so a later upload of those pages is not moved ahead of them
+- the whole-shared-memory index buffer view takes the buffer's real size
+- a clear draw whose transfers the RT dead skip dropped waits for its
+  pipeline instead of being skipped while it is created
+- an occlusion query end whose marker a late result overwrote is still an
+  end (addresses seen only as end blocks)
+- the bridge forgets its Shader pointers when the context shuts down
+- scene_post checks its switch files again after a context restart
+- world meshes count their skips like the beams
+- SubmitCommandStream is the last entry of IXenosGraphicsDriver
+---
+ include/rex/gpu/xenos_graphics_driver.h       |  6 +-
+ src/gpu/xenos/d3d12/command_processor.cpp     | 82 +++++++++++++++----
+ src/gpu/xenos/d3d12/command_processor.h       | 17 ++++
+ .../d3d12/command_processor_mod_effects.cpp   | 23 ++++--
+ .../d3d12/native_frame_bridge_verify.inc      | 12 +++
+ src/gpu/xenos/d3d12/scene_post.cpp            |  2 +
+ src/gpu/xenos/d3d12/shared_memory.h           |  5 ++
+ src/gpu/xenos/shared_memory.h                 | 10 +++
+ 8 files changed, 132 insertions(+), 25 deletions(-)
+
+diff --git a/include/rex/gpu/xenos_graphics_driver.h b/include/rex/gpu/xenos_graphics_driver.h
+index 5f3cae08..65fd487c 100644
+--- a/include/rex/gpu/xenos_graphics_driver.h
++++ b/include/rex/gpu/xenos_graphics_driver.h
+@@ -37,14 +37,16 @@ class IXenosGraphicsDriver : public IGraphicsDriver {
+    * @param block_size_log2 Log2 of the quadwords between writes.
+    */
+   virtual void EnableReadPointerWriteBack(u32 address, u32 block_size_log2) = 0;
+-  /** Queues a PM4 command stream for the command processor (CommandProcessor::SubmitCommandStream). */
+-  virtual bool SubmitCommandStream(const u8* data, u32 size_bytes, u32 gpu_address) = 0;
+ 
+   /** Reads a GPU register for the guest. Any guest thread. */
+   virtual u32 ReadRegister(u32 index) = 0;
+ 
+   /** Writes a GPU register for the guest. Any guest thread. */
+   virtual void WriteRegister(u32 index, u32 value) = 0;
++
++  // Saints Reborn: last, so the earlier entries keep their vtable slots.
++  /** Queues a PM4 command stream for the command processor (CommandProcessor::SubmitCommandStream). */
++  virtual bool SubmitCommandStream(const u8* data, u32 size_bytes, u32 gpu_address) = 0;
+ };
+ 
+ }  // namespace rex::gpu
+diff --git a/src/gpu/xenos/d3d12/command_processor.cpp b/src/gpu/xenos/d3d12/command_processor.cpp
+index ec75974c..9e88f406 100644
+--- a/src/gpu/xenos/d3d12/command_processor.cpp
++++ b/src/gpu/xenos/d3d12/command_processor.cpp
+@@ -43,6 +43,7 @@
+ #include "gpu/xenos/d3d12/flag_files.h"  // cached dist switch-file checks
+ 
+ #include <chrono>
++#include <thread>
+ #include <cstdio>
+ #include <deque>
+ #include <format>
+@@ -368,12 +369,29 @@ bool D3D12CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffe
+       sample_counts->ZPass_A == kQueryFinished || sample_counts->ZPass_B == kQueryFinished;
+   bool is_end_via_z_fail =
+       sample_counts->ZFail_A == kQueryFinished || sample_counts->ZFail_B == kQueryFinished;
+-  if (!is_end_via_z_pass && !is_end_via_z_fail) {
++  bool is_end = is_end_via_z_pass || is_end_via_z_fail;
++  if (occlusion_begin_blocks_.size() + occlusion_end_blocks_.size() > 8192) {
++    occlusion_begin_blocks_.clear();
++    occlusion_end_blocks_.clear();
++  }
++  if (!is_end && occlusion_end_blocks_.count(sample_count_addr) &&
++      !occlusion_begin_blocks_.count(sample_count_addr)) {
++    // Saints Reborn: the marker of this end was overwritten by the late result of the previous
++    // issue of the query (written when its submission completed).
++    is_end = true;
++    if (occlusion_ends_without_marker_++ < 8) {
++      REXGPU_INFO("Occlusion query: end at {:08X} without its marker (taken as an end)",
++                  sample_count_addr);
++    }
++  }
++  if (!is_end) {
+     // Begin: the counter starts at 0, and the end block receives the samples passed in between.
++    occlusion_begin_blocks_.insert(sample_count_addr);
+     WriteGuestOcclusionResult(sample_counts, 0);
+     BeginGuestOcclusionQuery(sample_count_addr);
+     return true;
+   }
++  occlusion_end_blocks_.insert(sample_count_addr);
+ 
+   if (!EndGuestOcclusionQuery(sample_count_addr)) {
+     // No host query covers this one (for example a submission ended in between): report the
+@@ -1735,6 +1753,11 @@ void D3D12CommandProcessor::ShutdownContext() {
+   InvalidateAllVertexBufferResidency();
+   ShutdownOcclusionQueryResources();
+   ShutdownModEffects();  // Saints Reborn
++  // Saints Reborn: the shaders and pipelines go with the pipeline cache.
++  NativeBridgeForgetShaders();
++  clear_pipelines_not_created_.clear();
++  occlusion_begin_blocks_.clear();
++  occlusion_end_blocks_.clear();
+ #ifdef REXGLUE_ENABLE_PERF_COUNTERS
+   ShutdownGPUTiming();
+ #endif
+@@ -1997,20 +2020,20 @@ void D3D12CommandProcessor::WriteRegistersFromMem(u32 start_index, u32* base, u3
+         end_index - std::to_underlying(xenos::Register::SHADER_CONSTANT_FETCH_00_0);
+     ++constant_range_writes_[2];
+     if (compare_constants) {
+-      // Saints Reborn: only the texture fetch constants (6 dwords) and vertex fetch constants (2
+-      // dwords) whose values changed are invalidated.
++      // Saints Reborn: only the texture fetch constants (6 dwords) whose values changed are
++      // invalidated. Every written vertex fetch constant still makes its vertex buffer out of
++      // date, changed or not, as upstream: a rewrite is the only sign that the title may have
++      // rewritten the buffer at the same address (a ring buffer wrapping within a frame).
++      InvalidateVertexBufferResidencyRange(first_fetch_dword / 2, last_fetch_dword / 2);
+       u32* dest = register_file_->values + start_index;
+       u32 changed_textures = 0;
+-      u64 changed_vertex_fetches[2] = {};
+       for (u32 i = 0; i < num_registers; ++i) {
+         u32 raw;
+         std::memcpy(&raw, base + i, sizeof(raw));
+         const u32 value = std::byteswap(raw);
+         if (value != dest[i]) {
+           dest[i] = value;
+-          const u32 fetch_dword = first_fetch_dword + i;
+-          changed_textures |= u32{1} << (fetch_dword / 6);
+-          changed_vertex_fetches[(fetch_dword / 2) >> 6] |= u64{1} << ((fetch_dword / 2) & 63);
++          changed_textures |= u32{1} << ((first_fetch_dword + i) / 6);
+         }
+       }
+       if (!changed_textures) {
+@@ -2027,14 +2050,6 @@ void D3D12CommandProcessor::WriteRegistersFromMem(u32 start_index, u32* base, u3
+           texture_cache_->TextureFetchConstantWritten(texture_index);
+         }
+       }
+-      for (u32 i = 0; i < 2; ++i) {
+-        u64 vertex_fetches_remaining = changed_vertex_fetches[i];
+-        while (vertex_fetches_remaining) {
+-          const u32 bit = static_cast<u32>(std::countr_zero(vertex_fetches_remaining));
+-          vertex_fetches_remaining &= vertex_fetches_remaining - 1;
+-          InvalidateVertexBufferResidency(i * 64 + bit);
+-        }
+-      }
+       return;
+     }
+     if (!CopyAndSwapRegistersChanged(register_file_->values + start_index, base,
+@@ -2634,6 +2649,7 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+   // Saints Reborn: RT dead skip. The XDK clear vertex shader 0A6D1DD7767FDF27 passes a window
+   // coordinate position through (float3 at offset 0 of fetch binding 0, w 1) for an auto-indexed
+   // 3 vertex rectangle list, so its vertices give the cleared rectangle.
++  bool dead_skip_described_clear = false;
+   if (D3D12RenderTargetCache::IsRtDeadSkipOn()) {
+     f32 dead_skip_rect[4];
+     bool dead_skip_has_rect = false;
+@@ -2710,6 +2726,7 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+         pixel_shader && pixel_shader->IsDepthWritten(),
+         primitive_processing_result.host_draw_vertex_count,
+         dead_skip_has_rect ? dead_skip_rect : nullptr, dead_skip_fail);
++    dead_skip_described_clear = dead_skip_has_rect;
+   }
+   if (!render_target_cache_->Update(is_rasterization_done, normalized_depth_control,
+                                     normalized_color_mask, *vertex_shader)) {
+@@ -2743,7 +2760,22 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+     return false;
+   }
+   if (pipeline_cache_->GetD3D12PipelineByHandle(pipeline_handle) == nullptr) {
+-    return true;
++    // Saints Reborn: the RT dead skip may have dropped the transfers this clear replaces, so
++    // skipping it until its pipeline is created would leave the area stale for a frame (on first
++    // use of each clear pipeline and after every live scale change): wait for the pipeline, at
++    // most 2 s, and only once for a pipeline that does not come.
++    if (!dead_skip_described_clear || !clear_pipelines_not_created_.insert(pipeline_handle).second) {
++      return true;
++    }
++    const auto wait_start = std::chrono::steady_clock::now();
++    while (pipeline_cache_->GetD3D12PipelineByHandle(pipeline_handle) == nullptr) {
++      if (std::chrono::steady_clock::now() - wait_start > std::chrono::seconds(2)) {
++        REXGPU_WARN("Clear pipeline still not created after 2 s, the clear is skipped");
++        return true;
++      }
++      std::this_thread::sleep_for(std::chrono::microseconds(100));
++    }
++    clear_pipelines_not_created_.erase(pipeline_handle);
+   }
+ 
+   // Updating textures may bind pipelines.
+@@ -2848,6 +2880,20 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+                 "Failed to request the vertex buffers and memexport streams of a draw in the "
+                 "shared memory");
+   }
++  // Saints Reborn: the vertex buffers already in sync are read without a request. An open upload
++  // batch must know they are read here, so a later upload of their pages is not moved ahead of
++  // this draw.
++  if (shared_memory_->TracksReadsWithoutRequest()) {
++    const u64 not_in_sync[2] = {~vertex_buffers_in_sync_[0], ~vertex_buffers_in_sync_[1]};
++    u64 in_sync_gathered[2];
++    draw_in_sync_ranges_.clear();
++    GatherVertexFetchRanges(
++        constant_map_vertex.vertex_fetch_bitmap, not_in_sync, true,
++        [&regs](u32 index) { return regs.GetVertexFetch(index); }, draw_in_sync_ranges_,
++        in_sync_gathered);
++    shared_memory_->RangesReadWithoutRequest(draw_in_sync_ranges_.data(),
++                                             draw_in_sync_ranges_.size());
++  }
+   vertex_buffers_in_sync_[0] |= vfetch_gathered[0];
+   vertex_buffers_in_sync_[1] |= vfetch_gathered[1];
+   if (memexport_used && memexport_ranges_.empty()) {
+@@ -2998,7 +3044,9 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+             shared_memory_index_buffer_view_.format != index_buffer_view.Format) {
+           D3D12_INDEX_BUFFER_VIEW whole_view;
+           whole_view.BufferLocation = location;
+-          whole_view.SizeInBytes = SharedMemory::kBufferSize;
++          // The buffer as it was created (its size is not the same constant in every build).
++          whole_view.SizeInBytes =
++              static_cast<UINT>(shared_memory_->GetBuffer()->GetDesc().Width);
+           whole_view.Format = index_buffer_view.Format;
+           deferred_command_list_.D3DIASetIndexBuffer(&whole_view);
+           shared_memory_index_buffer_view_.location = location;
+diff --git a/src/gpu/xenos/d3d12/command_processor.h b/src/gpu/xenos/d3d12/command_processor.h
+index b79fec71..7af5b406 100644
+--- a/src/gpu/xenos/d3d12/command_processor.h
++++ b/src/gpu/xenos/d3d12/command_processor.h
+@@ -22,6 +22,7 @@
+ #include <string>
+ #include <thread>
+ #include <unordered_map>
++#include <unordered_set>
+ #include <utility>
+ #include <vector>
+ 
+@@ -704,6 +705,15 @@ class D3D12CommandProcessor : public CommandProcessor {
+   };
+   /** In submission order. */
+   std::deque<PendingOcclusionQuery> pending_occlusion_queries_;
++  // Saints Reborn: guest addresses seen as the begin / end blocks of queries. A result written after
++  // its submission completes can overwrite the 0xFFFFFEED the title already wrote for the next end
++  // of the same query; an event at an address only ever seen as an end block is still an end.
++  std::unordered_set<u32> occlusion_begin_blocks_;
++  std::unordered_set<u32> occlusion_end_blocks_;
++  u64 occlusion_ends_without_marker_ = 0;
++  // Saints Reborn: pipelines of clear draws whose asynchronous creation the draw waited for in vain
++  // (see IssueDraw), so the wait happens once.
++  std::unordered_set<void*> clear_pipelines_not_created_;
+ 
+ #ifdef REXGLUE_ENABLE_PERF_COUNTERS
+   /** perf.gpu_timing state, a begin and an end timestamp per ring slot. */
+@@ -807,6 +817,8 @@ class D3D12CommandProcessor : public CommandProcessor {
+   std::vector<draw_state::MemExportRange> memexport_ranges_;
+   /** The vertex fetch and memexport ranges of a draw, requested in one call. */
+   std::vector<std::pair<u32, u32>> draw_request_ranges_;
++  // Saints Reborn: the vertex buffers in sync a draw reads, for upload batching.
++  std::vector<std::pair<u32, u32>> draw_in_sync_ranges_;
+ 
+   // Saints Reborn: command processor fast paths. The game draws thousands of times per frame and
+   // rewrites most constants before each draw, usually with the values already there.
+@@ -1005,6 +1017,11 @@ class D3D12CommandProcessor : public CommandProcessor {
+   /** By render target formats, depth function and pass; null when creation failed. */
+   std::unordered_map<u64, Microsoft::WRL::ComPtr<ID3D12PipelineState>> mesh_pipelines_;
+   u64 mesh_stat_drawn_ = 0;
++  // Saints Reborn: world meshes drawn and skipped at the main pass resolve in the beams' 600 frame
++  // window (last skip reason as the beams').
++  u64 mesh_stat_window_drawn_ = 0;
++  u64 mesh_stat_skip_ = 0;
++  u32 mesh_last_skip_ = 0;
+ };
+ 
+ }  // namespace rex::gpu::d3d12
+diff --git a/src/gpu/xenos/d3d12/command_processor_mod_effects.cpp b/src/gpu/xenos/d3d12/command_processor_mod_effects.cpp
+index 80de55c9..3b46f79e 100644
+--- a/src/gpu/xenos/d3d12/command_processor_mod_effects.cpp
++++ b/src/gpu/xenos/d3d12/command_processor_mod_effects.cpp
+@@ -506,6 +506,12 @@ void D3D12CommandProcessor::ModEffectsOnSwap() {
+           beam_stat_frames_, beam_stat_drawn_, beam_stat_exact_, beam_stat_fallback_,
+           beam_stat_skip_, beam_last_skip_, beam_main_pitch_, beam_zfunc_);
+     }
++    if (mesh_stat_window_drawn_ || mesh_stat_skip_) {
++      REXGPU_INFO("WORLD MESHES last {} frames: drawn {}, skipped {} (last reason {})",
++                  beam_stat_frames_, mesh_stat_window_drawn_, mesh_stat_skip_, mesh_last_skip_);
++    }
++    mesh_stat_window_drawn_ = 0;
++    mesh_stat_skip_ = 0;
+     beam_stat_frames_ = 0;
+     beam_stat_drawn_ = 0;
+     beam_stat_exact_ = 0;
+@@ -1172,31 +1178,35 @@ void D3D12CommandProcessor::MeshDraw() {
+   }
+   const xenos::RegisterFile& regs = *register_file_;
+   const auto surface_info = regs.Get<xenos::reg::RB_SURFACE_INFO>();
++  auto skip = [&](u32 why) {
++    ++mesh_stat_skip_;
++    mesh_last_skip_ = why;
++  };
+   if (surface_info.surface_pitch != beam_main_pitch_) {
+-    return;
++    return skip(1);
+   }
+   if (surface_info.msaa_samples != xenos::MSAASamples::k1X) {
+-    return;
++    return skip(2);
+   }
+   if (render_target_cache_->GetPath() != RenderTargetCache::Path::kHostRenderTargets) {
+-    return;
++    return skip(3);
+   }
+   u32 formats[1 + xenos::kMaxColorRenderTargets];
+   const u32 bits = render_target_cache_->GetLastUpdateBoundRenderTargets(formats);
+   if ((bits & 3u) != 3u) {
+-    return;
++    return skip(4);
+   }
+   if (!mesh_init_tried_) {
+     mesh_init_tried_ = true;
+     mesh_init_ok_ = MeshInitialize();
+   }
+   if (!mesh_init_ok_) {
+-    return;
++    return skip(6);
+   }
+   // The render targets of the last draw are bound on the command list only within its submission
+   // (an occlusion query or a readback may have ended it since).
+   if (beam_last_draw_submission_ != submission_current_) {
+-    return;
++    return skip(9);
+   }
+   const u32 depth_func =
+       WorldDepthGrowsWithDistance(beam_c_, beam_ndc_scale_[2], beam_ndc_offset_[2])
+@@ -1367,6 +1377,7 @@ void D3D12CommandProcessor::MeshDraw() {
+   draw(tris, false, false);
+   draw(shadow, true, false);
+   mesh_drawn_this_frame_ = true;
++  ++mesh_stat_window_drawn_;
+   if (mesh_stat_drawn_++ == 0) {
+     REXGPU_INFO("World meshes: first mesh drawn ({} triangles)", tris.size() / 24);
+   }
+diff --git a/src/gpu/xenos/d3d12/native_frame_bridge_verify.inc b/src/gpu/xenos/d3d12/native_frame_bridge_verify.inc
+index 98b5aecf..066669be 100644
+--- a/src/gpu/xenos/d3d12/native_frame_bridge_verify.inc
++++ b/src/gpu/xenos/d3d12/native_frame_bridge_verify.inc
+@@ -434,6 +434,18 @@ static std::unordered_map<uint32_t, std::shared_ptr<NbOwnRun>> g_own_runs;  // b
+ static NbOwnStats g_own_st;                                                 // bridge mutex
+ static uint64_t g_own_native_draws = 0;  // CP thread: owned draws that IssueDraw drew natively (NEXEC / native fast)
+ 
++// Forgets every Shader* the bridge holds (CP thread), before the pipeline cache destroys the shaders
++// (shutdown and the live resolution scale rebuild): owned keys and runs are learned again.
++static void NativeBridgeForgetShaders() {
++  {
++    std::lock_guard<std::mutex> lock(g_native_bridge.mutex);
++    g_own_keys.clear();
++    g_own_runs.clear();
++  }
++  for (std::atomic<uint64_t>& hint : g_own_hint) hint.store(0, std::memory_order_release);
++  g_native_bridge_shader_guest.clear();
++}
++
+ static inline uint64_t NativeOwnKey(uint32_t vs, uint32_t ps, uint32_t decl) {
+   const uint64_t k = ((uint64_t(NativeBridgePhys(vs)) << 32) | NativeBridgePhys(ps)) ^ (uint64_t(decl) * 0x9E3779B97F4A7C15ull);
+   return k < 2 ? k + 2 : k;
+diff --git a/src/gpu/xenos/d3d12/scene_post.cpp b/src/gpu/xenos/d3d12/scene_post.cpp
+index 2a6d670b..4b2a1072 100644
+--- a/src/gpu/xenos/d3d12/scene_post.cpp
++++ b/src/gpu/xenos/d3d12/scene_post.cpp
+@@ -1721,6 +1721,8 @@ void Shutdown() {
+   g_count = g_count_previous = 0;
+   g_sig_pred = 0;
+   g_sig_ok = g_frame_sig = g_frame_picked = false;
++  // The command processor counts frames from 1 again.
++  g_next_check_frame = 0;
+ }
+ 
+ bool WantsUavRenderTargets() {
+diff --git a/src/gpu/xenos/d3d12/shared_memory.h b/src/gpu/xenos/d3d12/shared_memory.h
+index 80e7e713..317a53a5 100644
+--- a/src/gpu/xenos/d3d12/shared_memory.h
++++ b/src/gpu/xenos/d3d12/shared_memory.h
+@@ -32,6 +32,11 @@ class D3D12SharedMemory : public SharedMemory {
+                     IPhysicalWriteWatch& watch);
+   ~D3D12SharedMemory() override;
+ 
++  // Saints Reborn: an upload batch is open (upload batching).
++  bool TracksReadsWithoutRequest() const override {
++    return upload_batching_ && upload_batch_open_;
++  }
++
+   bool Initialize();
+   void Shutdown(bool from_destructor = false);
+   void ClearCache() override;
+diff --git a/src/gpu/xenos/shared_memory.h b/src/gpu/xenos/shared_memory.h
+index 617c0237..45b2e752 100644
+--- a/src/gpu/xenos/shared_memory.h
++++ b/src/gpu/xenos/shared_memory.h
+@@ -100,6 +100,16 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
+   bool RequestRanges(const std::pair<u32, u32>* ranges, size_t count);
+   bool RequestRange(u32 start, u32 length);
+ 
++  /**
++   * Saints Reborn: whether reads of ranges requested earlier (vertex buffers in sync) must be
++   * reported with RangesReadWithoutRequest, true while an upload batch is open.
++   */
++  virtual bool TracksReadsWithoutRequest() const { return false; }
++  /** Saints Reborn: ranges a draw reads without requesting them again. */
++  void RangesReadWithoutRequest(const std::pair<u32, u32>* ranges, size_t count) {
++    OnRangesUsed(ranges, count);
++  }
++
+   /**
+    * Marks the range as modified by the CPU and invalidates GPU written pages inside it. Unless
+    * exact_range or exact write invalidation is set, the range widens to the nearest GPU written
+-- 
+2.55.0.windows.5
+

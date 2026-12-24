@@ -1,0 +1,155 @@
+From 2b49648bee086ba8f3cdef7820099fc5e086a8de Mon Sep 17 00:00:00 2001
+From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 03:42:50 -0700
+Subject: [PATCH] Saints Reborn: size 0 sync beside a waiting stream,
+ overlapping queries, driver module version (third review)
+
+While a stream waits in a WAIT_REG_MEM (for memory the title may write
+only after the caller of the size 0 sync goes on), that sync waits for the
+newest stream as the others do, not for every earlier one.
+
+Occlusion queries of the title may overlap: the open ones are counted, so
+an end whose marker was overwritten is still an end while another query is
+open.
+
+IDriverModule is version 2: IXenosGraphicsDriver ends with
+SubmitCommandStream, so a driver module built without the GPU patches is
+not used (or the runtime stops with a message) instead of being called past
+the end of its vtable.
+---
+ include/rex/driver_module.h               |  6 ++++-
+ src/gpu/xenos/command_processor.cpp       | 28 ++++++++++++++++++++++-
+ src/gpu/xenos/d3d12/command_processor.cpp |  9 ++++++--
+ src/gpu/xenos/d3d12/command_processor.h   |  9 ++++----
+ 4 files changed, 44 insertions(+), 8 deletions(-)
+
+diff --git a/include/rex/driver_module.h b/include/rex/driver_module.h
+index 79ba9937..f5208d68 100644
+--- a/include/rex/driver_module.h
++++ b/include/rex/driver_module.h
+@@ -28,8 +28,12 @@ class IDriverContext;
+ /**
+  * A module that provides drivers to the runtime. The app opens only the modules named
+  * rexapu-<name>, rexhid-<name>, rexui-<name> and rexgpu-<family>-<name> for the selected drivers.
++ *
++ * Saints Reborn: version 2, as IXenosGraphicsDriver ends with SubmitCommandStream: a driver module
++ * built without that serves version 1, which the runtime does not use (and with no other module
++ * of the type, it stops with a message) instead of calling past the end of its vtable.
+  */
+-REX_DECLARE_INTERFACE(IDriverModule, 1)
++REX_DECLARE_INTERFACE(IDriverModule, 2)
+   virtual std::span<const DriverRegistration> GetDrivers() const = 0;
+ };
+ 
+diff --git a/src/gpu/xenos/command_processor.cpp b/src/gpu/xenos/command_processor.cpp
+index ad9605ca..0b3862ca 100644
+--- a/src/gpu/xenos/command_processor.cpp
++++ b/src/gpu/xenos/command_processor.cpp
+@@ -226,6 +226,10 @@ std::atomic<u64> done_seq{0};
+ // done_out_of_order.
+ u64 done_all_seq = 0;
+ std::set<u64> done_out_of_order;
++// WAIT_REG_MEM packets waiting longer than a moment (the command processor thread, nested ones
++// counted). Such a stream may wait for memory the title writes only after the caller of a size 0
++// sync goes on: that sync then waits as the others do, for the newest stream.
++std::atomic<u32> wait_reg_mem_parked{0};
+ std::mutex done_mutex;
+ std::condition_variable done_cv;
+ u64 frame_mark_seq = 0;
+@@ -329,7 +333,13 @@ void MarkDone(u64 seq) {
+ bool WaitDone(u64 seq, const std::atomic<bool>& running, bool all = false) {
+   std::unique_lock lock(done_mutex);
+   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+-  while ((all ? done_all_seq : done_seq.load(std::memory_order_acquire)) < seq) {
++  const auto done = [&] {
++    if (all && done_all_seq < seq && !wait_reg_mem_parked.load(std::memory_order_acquire)) {
++      return false;
++    }
++    return done_seq.load(std::memory_order_acquire) >= seq;
++  };
++  while (!done()) {
+     if (!running.load() || std::chrono::steady_clock::now() > deadline) {
+       return false;
+     }
+@@ -1849,6 +1859,21 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
+   bool matched = false;
+   u32 attempts = 0;
+   const auto wait_start = std::chrono::steady_clock::now();
++  // Saints Reborn: see wait_reg_mem_parked.
++  struct Parked {
++    bool on = false;
++    void Set() {
++      if (!on) {
++        on = true;
++        wait_reg_mem_parked.fetch_add(1, std::memory_order_acq_rel);
++      }
++    }
++    ~Parked() {
++      if (on) {
++        wait_reg_mem_parked.fetch_sub(1, std::memory_order_acq_rel);
++      }
++    }
++  } parked;
+   const auto back_off = [&attempts] {
+     constexpr u32 kYields = 16;
+     constexpr u32 kLongestSleepMicroseconds = 1000;
+@@ -1915,6 +1940,7 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
+       // behind this stream: run it while waiting. Give up after 3 s rather than hang the title.
+       const auto waited = std::chrono::steady_clock::now() - wait_start;
+       if (waited > std::chrono::microseconds(200)) {
++        parked.Set();
+         // Only command streams: other queued work (a ring buffer reset, say) must not run in the
+         // middle of a packet; it runs after it.
+         RunPendingFns(true);
+diff --git a/src/gpu/xenos/d3d12/command_processor.cpp b/src/gpu/xenos/d3d12/command_processor.cpp
+index 865ce004..d4bd790f 100644
+--- a/src/gpu/xenos/d3d12/command_processor.cpp
++++ b/src/gpu/xenos/d3d12/command_processor.cpp
+@@ -372,7 +372,7 @@ bool D3D12CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffe
+   bool is_end = is_end_via_z_pass || is_end_via_z_fail;
+   // Saints Reborn: see occlusion_end_offsets_.
+   const u64 offset_bit = u64{1} << (sample_count_addr & 63);
+-  if (!is_end && occlusion_guest_query_open_ && (occlusion_end_offsets_ & offset_bit) &&
++  if (!is_end && occlusion_guest_queries_open_ && (occlusion_end_offsets_ & offset_bit) &&
+       !(occlusion_begin_offsets_ & offset_bit)) {
+     // The marker of this end was overwritten by the late result of the previous issue of the
+     // query (written when its submission completed).
+@@ -384,7 +384,12 @@ bool D3D12CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffe
+   }
+   const u64 end_offsets = occlusion_end_offsets_, begin_offsets = occlusion_begin_offsets_;
+   (is_end ? occlusion_end_offsets_ : occlusion_begin_offsets_) |= offset_bit;
+-  occlusion_guest_query_open_ = !is_end;
++  if (!is_end) {
++    // At most a few overlap; a count far beyond that means begins whose ends never came.
++    occlusion_guest_queries_open_ = std::min<u32>(occlusion_guest_queries_open_ + 1, 64);
++  } else if (occlusion_guest_queries_open_) {
++    --occlusion_guest_queries_open_;
++  }
+   if (occlusion_end_offsets_ != end_offsets || occlusion_begin_offsets_ != begin_offsets) {
+     REXGPU_INFO("Occlusion query blocks: ends at offsets {:016X}, begins at {:016X} (bits, in 64 "
+                 "bytes)",
+diff --git a/src/gpu/xenos/d3d12/command_processor.h b/src/gpu/xenos/d3d12/command_processor.h
+index 279f6c23..d5450135 100644
+--- a/src/gpu/xenos/d3d12/command_processor.h
++++ b/src/gpu/xenos/d3d12/command_processor.h
+@@ -708,12 +708,13 @@ class D3D12CommandProcessor : public CommandProcessor {
+   // Saints Reborn: a result written after its submission completes can overwrite the 0xFFFFFEED
+   // the title already wrote for the next end of the same query. The title keeps the blocks of a
+   // query in fixed places of a 64 byte area (end, then begin): one bit per offset in that area
+-  // where ends and begins were seen. An event without the marker while a query of the title is
+-  // open, at an offset only ends were seen at, is still an end (a reused block's begin comes with
+-  // no query open); once begins and ends share an offset, the marker alone decides there.
++  // where ends and begins were seen. An event without the marker while queries of the title are
++  // open (begins not yet ended, counted, since queries may overlap), at an offset only ends were seen
++  // at, is still an end (a reused block's begin comes with no query open); once begins and ends
++  // share an offset, the marker alone decides there.
+   u64 occlusion_end_offsets_ = 0;
+   u64 occlusion_begin_offsets_ = 0;
+-  bool occlusion_guest_query_open_ = false;
++  u32 occlusion_guest_queries_open_ = 0;
+   u64 occlusion_ends_without_marker_ = 0;
+   // Saints Reborn: pipelines of clear draws whose asynchronous creation the draw waited for in vain
+   // (see IssueDraw), so the wait happens once.
+-- 
+2.55.0.windows.5
+

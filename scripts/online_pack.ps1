@@ -1,6 +1,7 @@
-# Installs the online pack (online play over Epic: the Epic-enabled runtime and
-# co-op DLL, the Epic DLL and eos.ini) from the GitHub release "online-pack"
-# into dist, when it was built from exactly this source (see online_stamp.ps1).
+# Installs the online pack (online play over Epic: SaintsRebornOnline.dll next
+# to saintsrow.exe, the Epic co-op DLL, the Epic DLL and eos.ini; made by
+# make_online_pack.ps1) from the GitHub release "online-pack" into dist, when
+# it was built from exactly this source (see online_stamp.ps1).
 # Used by setup.ps1 and by the mod loader (which runs it again when a download
 # failed, so online play repairs itself without a new update).
 #   dist\online_pack_wanted.txt     stamp this build needs (written by setup)
@@ -16,6 +17,7 @@ $ErrorActionPreference = "Stop"
 if (-not $Dist) { $Dist = Join-Path $Root "dist" }
 $wantedFile = Join-Path $Dist "online_pack_wanted.txt"
 $installedFile = Join-Path $Dist "online_pack.txt"
+$packFiles = @("SaintsRebornOnline.dll", "core\WhompaysCoop\eos\EOSSDK-Win64-Shipping.dll")
 try {
     if (-not $Wanted) {
         if (Test-Path $wantedFile) { $Wanted = (Get-Content -Raw $wantedFile).Trim() }
@@ -27,10 +29,18 @@ try {
     }
     Set-Content -NoNewline -Encoding ascii -Path $wantedFile -Value $Wanted
     if ((Test-Path $installedFile) -and ((Get-Content -Raw $installedFile).Trim() -eq $Wanted) -and
-        (Test-Path (Join-Path $Dist "core\WhompaysCoop\eos\EOSSDK-Win64-Shipping.dll"))) {
+        -not ($packFiles | Where-Object { -not (Test-Path (Join-Path $Dist $_)) })) {
         Write-Host "Online play: on (online pack already installed)."
         exit 0
     }
+    # The files of a pack for another version (an older install, or a pack that
+    # no longer matches this source): gone before the new pack is fetched, so a
+    # refused or failed download leaves online play off, not half on (a v0.10
+    # game counted the Epic DLL alone as online play installed; an online DLL
+    # from other sources doesn't fit this exe).
+    Remove-Item -Force -ErrorAction SilentlyContinue $installedFile
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue (Join-Path $Dist "core\WhompaysCoop\eos")
+    Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $Dist "core\WhompaysCoop\eos.ini"), (Join-Path $Dist "SaintsRebornOnline.dll")
     $packUrl = "https://github.com/whompay/SaintsReborn/releases/download/online-pack/SaintsReborn-Online.zip"
     $packZip = Join-Path $env:TEMP "SaintsReborn-Online.zip"
     Remove-Item -Force -ErrorAction SilentlyContinue $packZip
@@ -62,7 +72,7 @@ try {
             [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $dest, $true)
         }
     } finally { $zip.Dispose() }
-    if (-not (Test-Path (Join-Path $Dist "core\WhompaysCoop\eos\EOSSDK-Win64-Shipping.dll"))) { throw "the Epic DLL is missing after installing" }
+    foreach ($f in $packFiles) { if (-not (Test-Path (Join-Path $Dist $f))) { throw "$f is missing after installing" } }
     Set-Content -NoNewline -Encoding ascii -Path $installedFile -Value $Wanted
     Remove-Item -Force -ErrorAction SilentlyContinue $packZip
     Write-Host "Online play: on (online pack installed)."

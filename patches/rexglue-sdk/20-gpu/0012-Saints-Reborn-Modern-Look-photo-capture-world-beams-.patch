@@ -1,0 +1,1569 @@
+From 41674e174702ff652fb9b895625c4d4e1c081825 Mon Sep 17 00:00:00 2001
+From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:07:06 -0700
+Subject: [PATCH 12/14] Saints Reborn: Modern Look, photo capture, world beams
+ and meshes
+
+Step 6a of the renderer bridge port (stage 4). command_processor_mod_effects.cpp
+holds the four effects mods and the game call by GetProcAddress on
+rexgpu-xenos-d3d12.dll (15 exports, names and signatures as on v0.10):
+RexLookSettings (3 compute passes at swap), RexCaptureRequest /
+RexCaptureTake (the finished frame after the Look, as RGBA8),
+RexWorldBeams[Camera] and the RexWorldMesh* / RexWorldShadow* /
+RexWorldOccluder* family (drawn in the main colour pass). Shaders compiled
+at first use with d3dcompiler_47, as on v0.10. All off until called.
+The hooks are in the command processor commit that follows.
+---
+ .../d3d12/command_processor_mod_effects.cpp   | 1540 +++++++++++++++++
+ 1 file changed, 1540 insertions(+)
+ create mode 100644 src/gpu/xenos/d3d12/command_processor_mod_effects.cpp
+
+diff --git a/src/gpu/xenos/d3d12/command_processor_mod_effects.cpp b/src/gpu/xenos/d3d12/command_processor_mod_effects.cpp
+new file mode 100644
+index 00000000..80de55c9
+--- /dev/null
++++ b/src/gpu/xenos/d3d12/command_processor_mod_effects.cpp
+@@ -0,0 +1,1540 @@
++/**
++ * Saints Reborn: game and mod effects of the D3D12 command processor.
++ *
++ * Modern Look (sharpening, bloom and colour grading on the finished frame), photo mode capture,
++ * world beams and world meshes (mod geometry drawn into the game's main colour pass with its
++ * depth buffer). Each is off until the game or a mod calls its export (by GetProcAddress on the
++ * D3D12 GPU module): RexLookSettings, RexCaptureRequest / RexCaptureTake, RexWorldBeams*,
++ * RexWorldMesh* / RexWorldShadow* / RexWorldOccluder*.
++ *
++ * The HLSL of these effects is compiled at run time with FXC (d3dcompiler_47.dll, part of
++ * Windows) the first time an effect is used.
++ */
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <climits>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <mutex>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include <rex/logging/log_category.h>
++#include <rex/xenos/format.h>
++#include <rex/xenos/register.h>
++#include <rex/xenos/state.h>
++#include "gpu/xenos/d3d12/command_processor.h"
++#include "gpu/xenos/host/d3d12/d3d12_objects.h"
++#include "gpu/xenos/host/d3d12/d3d12_presenter.h"
++
++namespace rex::gpu::d3d12 {
++
++namespace {
++
++// Modern Look settings, set by the game or a mod through RexLookSettings. Empty = off.
++//  0 sharpen (0-1)        1 bloom strength       2 bloom threshold (0-1)  3 exposure (stops)
++//  4 contrast (1 = same)  5 saturation (1 = same) 6 vibrance              7 filmic curve (0-1)
++//  8 temperature (-1..1)  9 tint (-1..1)        10 vignette (0-1)       11 black level (0-0.2)
++// 12 FXAA (0/1)
++std::mutex g_look_mutex;
++std::vector<f32> g_look;
++constexpr size_t kLookParams = 13;
++
++// Photo mode capture (RexCaptureRequest / RexCaptureTake).
++std::atomic<bool> g_capture_requested{false};
++std::mutex g_capture_mutex;
++std::vector<u8> g_capture_pixels;  // RGBA8, rows top to bottom
++u32 g_capture_w = 0;
++u32 g_capture_h = 0;
++bool g_capture_ready = false;
++
++// World beams (RexWorldBeamsCamera / RexWorldBeams), written on the game thread.
++std::mutex g_world_beam_mutex;
++std::vector<f32> g_world_beams;  // 10 floats per beam: start, end, width, rgb
++// Set with g_world_beams under the mutex, so the per draw check skips the mutex without beams.
++std::atomic<bool> g_world_beams_any{false};
++f32 g_world_beam_camera[12] = {};  // position, right, up, forward (game thread)
++// The camera the world meshes were put into camera space with (same layout, under
++// g_world_beam_mutex). With it the meshes are drawn with the frame's exact view projection
++// (beam_vp_) instead of that camera and the projection terms, so they sit where the world is even
++// when the drawn camera is not exactly the camera the game thread read.
++std::atomic<bool> g_world_mesh_cam_any{false};
++f32 g_world_mesh_camera[12] = {};
++std::atomic<int> g_world_mesh_exact_frames{0};
++std::atomic<int> g_world_mesh_fallback_frames{0};
++std::atomic<f32> g_world_vp_wpos{0.0f};
++std::chrono::steady_clock::time_point g_world_beam_time{};
++
++// World meshes (RexWorldMesh* / RexWorldShadow* / RexWorldOccluder*), written on the game thread.
++std::mutex g_world_mesh_mutex;
++// Stored per vertex: 8 floats = camera space position, 1, rgb, 0 (24 per triangle). The 12 float
++// API (one colour per triangle) is expanded on arrival; the V2 API has a colour per corner.
++std::vector<f32> g_world_mesh;
++std::chrono::steady_clock::time_point g_world_mesh_time{};
++// Shadows: same layout, the first colour value is the darkening (alpha); blended, no depth write.
++std::vector<f32> g_world_shadow;
++std::chrono::steady_clock::time_point g_world_shadow_time{};
++// Depth only occluders (drawn first, no colour): stand-ins for things the game drew without
++// leaving their depth (such as the rider's legs over a board).
++std::vector<f32> g_world_occluder;
++std::chrono::steady_clock::time_point g_world_occluder_time{};
++// Body capsules tested per pixel in the mesh pixel shader (camera space, 8 floats each: a.xyz r,
++// b.xyz 0). Nothing is written to depth, so nothing the game draws later is hidden by them.
++constexpr int kMaxWorldCapsules = 24;
++std::vector<f32> g_world_capsules;
++std::chrono::steady_clock::time_point g_world_capsules_time{};
++// 0 = colours are gamma space and made linear for float (HDR) colour targets, 1 = always made
++// linear, 2 = never (RexWorldMeshOptions). Last main pass RT0 format, -1 = none yet.
++std::atomic<int> g_world_mesh_colour_mode{0};
++std::atomic<int> g_world_mesh_rt0_format{-1};
++
++// Mod data older than this is not drawn (the mod stopped sending it).
++constexpr auto kWorldDataTimeout = std::chrono::milliseconds(150);
++
++void WorldTrisStore(std::vector<f32>& dst, const float* data, int count, bool per_corner) {
++  dst.clear();
++  if (!data || count <= 0 || count > 8192) {
++    return;
++  }
++  dst.resize(size_t(count) * 24);
++  for (int t = 0; t < count; ++t) {
++    const float* s = data + size_t(t) * (per_corner ? 18 : 12);
++    f32* o = dst.data() + size_t(t) * 24;
++    for (int k = 0; k < 3; ++k) {
++      o[k * 8 + 0] = s[k * 3];
++      o[k * 8 + 1] = s[k * 3 + 1];
++      o[k * 8 + 2] = s[k * 3 + 2];
++      o[k * 8 + 3] = 1.0f;
++      for (int c = 0; c < 3; ++c) {
++        o[k * 8 + 4 + c] = per_corner ? s[9 + k * 3 + c] : s[9 + c];
++      }
++      o[k * 8 + 7] = 0.0f;
++    }
++  }
++}
++
++f32 Dot3(const f32* a, const f32* b) {
++  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
++}
++
++// c4..c7 of a main pass draw (projection * view * model, model without scale): the projection
++// terms the beam and mesh shaders use for camera space positions (x / y scale with the sign of
++// the x axis, x / y shift per unit depth, and the depth mapping z = A w + B).
++void GetWorldProjectionTerms(const f32 (*c)[4], f32 proj[4], f32 proj_z[4]) {
++  const f32 w2 = std::max(1e-8f, Dot3(c[3], c[3]));
++  const f32 kx = Dot3(c[0], c[3]) / w2, ky = Dot3(c[1], c[3]) / w2, a = Dot3(c[2], c[3]) / w2;
++  f32 px[3], py[3];
++  for (int k = 0; k < 3; ++k) {
++    px[k] = c[0][k] - kx * c[3][k];
++    py[k] = c[1][k] - ky * c[3][k];
++  }
++  const f32 wl = std::sqrt(w2);
++  const f32 sx = std::sqrt(Dot3(px, px)) / wl, sy = std::sqrt(Dot3(py, py)) / wl;
++  // Camera space x is up x forward (see RexWorldBeamsCamera); the sign of the projection's x axis
++  // relative to that.
++  const f32 cross[3] = {py[1] * c[3][2] - py[2] * c[3][1], py[2] * c[3][0] - py[0] * c[3][2],
++                        py[0] * c[3][1] - py[1] * c[3][0]};
++  const f32 sgn = Dot3(px, cross) >= 0.0f ? 1.0f : -1.0f;
++  proj[0] = sgn * sx;
++  proj[1] = sy;
++  proj[2] = kx;
++  proj[3] = ky;
++  proj_z[0] = a;
++  proj_z[1] = (c[2][3] - a * c[3][3]) / wl;
++}
++
++// Depth test direction from the projection itself (the main pass's own compare function is for
++// its equal depth pass and says nothing about which way is nearer): does depth grow with distance?
++bool WorldDepthGrowsWithDistance(const f32 (*c)[4], f32 ndc_scale_z, f32 ndc_offset_z) {
++  const f32 w2 = std::max(1e-8f, Dot3(c[3], c[3]));
++  const f32 a = Dot3(c[2], c[3]) / w2, b = (c[2][3] - a * c[3][3]) / std::sqrt(w2);
++  auto ndc_z = [&](f32 w) { return ((a * w + b) / w) * ndc_scale_z + ndc_offset_z; };
++  return ndc_z(100.0f) > ndc_z(2.0f);
++}
++
++// FXC from d3dcompiler_47.dll, null when unavailable.
++pD3DCompile GetD3DCompile() {
++  static const pD3DCompile compile = []() -> pD3DCompile {
++    HMODULE compiler = LoadLibraryW(L"d3dcompiler_47.dll");
++    return compiler ? reinterpret_cast<pD3DCompile>(GetProcAddress(compiler, "D3DCompile"))
++                    : nullptr;
++  }();
++  return compile;
++}
++
++// Compiles one entry point of an effect's HLSL. log_name prefixes the error lines.
++bool CompileEffectShader(pD3DCompile compile, const char* source, size_t source_size,
++                         const char* source_name, const char* entry, const char* target,
++                         const char* log_name, std::vector<u8>& out) {
++  ID3DBlob* code = nullptr;
++  ID3DBlob* errors = nullptr;
++  HRESULT hr = compile(source, source_size, source_name, nullptr, nullptr, entry, target,
++                       D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors);
++  if (errors) {
++    REXGPU_ERROR(
++        "{}: {} compiler output: {}", log_name, entry,
++        std::string(static_cast<const char*>(errors->GetBufferPointer()), errors->GetBufferSize()));
++    errors->Release();
++  }
++  if (FAILED(hr) || !code) {
++    REXGPU_ERROR("{}: failed to compile {} (0x{:08X})", log_name, entry, static_cast<u32>(hr));
++    if (code) {
++      code->Release();
++    }
++    return false;
++  }
++  const u8* bytes = static_cast<const u8*>(code->GetBufferPointer());
++  out.assign(bytes, bytes + code->GetBufferSize());
++  code->Release();
++  return true;
++}
++
++constexpr char kLookShader[] = R"(
++cbuffer LookConstants : register(b0) {
++  uint2 size;
++  uint2 bloom_size;
++  float4 p0;  // sharpen, bloom, bloom threshold, exposure
++  float4 p1;  // contrast, saturation, vibrance, filmic
++  float4 p2;  // temperature, tint, vignette, black level
++  float4 p3;  // x = blur step (bloom texels)
++};
++Texture2D<float4> src0 : register(t0);
++Texture2D<float4> src1 : register(t1);
++RWTexture2D<float4> dst : register(u0);
++SamplerState lin_clamp : register(s0);
++
++float3 ToLinear(float3 c) { return pow(max(c, 0.0), 2.2); }
++float3 ToGamma(float3 c) { return pow(max(c, 0.0), 1.0 / 2.2); }
++float Luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
++
++// Bright parts of the frame at a quarter of its size.
++[numthreads(8, 8, 1)] void bright_cs(uint3 id : SV_DispatchThreadID) {
++  if (any(id.xy >= bloom_size)) return;
++  float2 uv = (float2(id.xy) + 0.5) / float2(bloom_size);
++  float2 px = 1.0 / float2(size);
++  float3 c = ToLinear(src0.SampleLevel(lin_clamp, uv + px * float2(-1, -1), 0).rgb) +
++             ToLinear(src0.SampleLevel(lin_clamp, uv + px * float2(1, -1), 0).rgb) +
++             ToLinear(src0.SampleLevel(lin_clamp, uv + px * float2(-1, 1), 0).rgb) +
++             ToLinear(src0.SampleLevel(lin_clamp, uv + px * float2(1, 1), 0).rgb);
++  c *= 0.25;
++  float k = saturate((Luma(c) - p0.z) / max(1.0 - p0.z, 1e-3));
++  dst[id.xy] = float4(c * k * k, 1.0);
++}
++
++// Soft blur of the bright parts (run twice with a growing step).
++[numthreads(8, 8, 1)] void blur_cs(uint3 id : SV_DispatchThreadID) {
++  if (any(id.xy >= bloom_size)) return;
++  float2 t = p3.x / float2(bloom_size);
++  float2 uv = (float2(id.xy) + 0.5) / float2(bloom_size);
++  float3 c = src0.SampleLevel(lin_clamp, uv, 0).rgb * 0.16;
++  static const float2 ring[8] = {float2(1, 0), float2(-1, 0), float2(0, 1), float2(0, -1),
++                                 float2(0.7071, 0.7071), float2(-0.7071, 0.7071),
++                                 float2(0.7071, -0.7071), float2(-0.7071, -0.7071)};
++  [unroll] for (int i = 0; i < 8; ++i) {
++    c += src0.SampleLevel(lin_clamp, uv + ring[i] * t * 1.2, 0).rgb * 0.065;
++    c += src0.SampleLevel(lin_clamp, uv + ring[i] * t * 2.8, 0).rgb * 0.04;
++  }
++  dst[id.xy] = float4(c, 1.0);
++}
++
++float3 Shoulder(float3 x) {
++  // Leaves everything below 0.8 alone and rolls the rest off towards 1.
++  float3 over = max(x - 0.8, 0.0);
++  return min(x, 0.8) + 0.2 * (1.0 - exp(-over / 0.2));
++}
++
++[numthreads(8, 8, 1)] void final_cs(uint3 id : SV_DispatchThreadID) {
++  if (any(id.xy >= size)) return;
++  int2 p = int2(id.xy);
++  int2 lim = int2(size) - 1;
++  float3 c = src0[p].rgb;
++  // Contrast-adaptive sharpening (after AMD's CAS idea): strongest on soft
++  // edges, weaker where the image already has contrast.
++  if (p0.x > 0.0) {
++    float3 n = src0[clamp(p + int2(0, -1), 0, lim)].rgb;
++    float3 s = src0[clamp(p + int2(0, 1), 0, lim)].rgb;
++    float3 e = src0[clamp(p + int2(1, 0), 0, lim)].rgb;
++    float3 w = src0[clamp(p + int2(-1, 0), 0, lim)].rgb;
++    float3 mn = min(c, min(min(n, s), min(e, w))), mx = max(c, max(max(n, s), max(e, w)));
++    float3 amp = sqrt(saturate(min(mn, 1.0 - mx) / max(mx, 1e-4)));
++    float3 wgt = amp * (-1.0 / lerp(8.0, 4.5, saturate(p0.x)));
++    c = saturate((c + (n + s + e + w) * wgt) / (1.0 + 4.0 * wgt));
++  }
++  float2 uv = (float2(id.xy) + 0.5) / float2(size);
++  float3 l = ToLinear(c) * exp2(p0.w);
++  if (p0.y > 0.0) l += src1.SampleLevel(lin_clamp, uv, 0).rgb * p0.y;  // (unused buffer when off)
++  // White balance: warmer (+) or cooler (-), tint towards magenta (+) or green (-).
++  l *= float3(1.0 + 0.08 * p2.x, 1.0 - 0.05 * p2.y, 1.0 - 0.08 * p2.x);
++  // Saturation, then vibrance (lifts dull colours more than strong ones).
++  float y = Luma(l);
++  l = lerp(y.xxx, l, p1.y);
++  float sat = (max(l.r, max(l.g, l.b)) - min(l.r, min(l.g, l.b))) /
++              max(max(l.r, max(l.g, l.b)), 1e-4);
++  l = lerp(Luma(l).xxx, l, 1.0 + p1.z * (1.0 - sat));
++  l = Shoulder(max(l, 0.0));
++  // Deeper blacks.
++  l = max(l - p2.w, 0.0) / (1.0 - p2.w);
++  float3 g = ToGamma(l);
++  // Filmic curve and contrast around a pivot a little below middle grey. The
++  // game's shadows are already dark, so the dark side is barely touched (a
++  // tenth of the curve, 30 % of the contrast); the extra punch goes into the
++  // bright side.
++  const float pv = 0.42;
++  float a_hi = 1.0 + 0.6 * p1.w, a_lo = 1.0 + 0.1 * p1.w;
++  float3 lo = pv * pow(saturate(g) / pv, a_lo);
++  float3 hi = 1.0 - (1.0 - pv) * pow(saturate(1.0 - g) / (1.0 - pv), a_hi);
++  g = (g < pv) ? lo : hi;
++  float3 k = (g < pv) ? (1.0 + (p1.x - 1.0) * 0.3) : p1.x;
++  g = saturate(pv + (g - pv) * k);
++  // Vignette.
++  float2 d = (uv - 0.5) * float2(float(size.x) / float(size.y), 1.0);
++  g *= 1.0 - p2.z * smoothstep(0.45, 1.05, length(d) * 1.35);
++  dst[p] = float4(g, 1.0);
++}
++)";
++
++constexpr char kBeamShader[] = R"(
++cbuffer BeamConstants : register(b0) {
++  float4 proj;           // x scale (signed), y scale, x shift, y shift (per unit depth)
++  float4 proj_z;         // z = x * w + y
++  float4 unused0[2];
++  float4 ndc_scale;
++  float4 ndc_offset;
++  uint4 flags;           // x: 1 W not 1/W, 2 XY/W, 4 Z/W; y: beam count
++  float4 cam;
++  float4 beam_start[8];  // w = half width (m)
++  float4 beam_end[8];
++  float4 beam_color[8];
++};
++struct VSOut {
++  float4 pos : SV_Position;
++  float2 uv : TEXCOORD0;
++  nointerpolation uint beam : TEXCOORD1;
++};
++VSOut vs_main(uint vid : SV_VertexID) {
++  VSOut o;
++  uint b = vid / 6u;
++  uint k = vid % 6u;
++  float2 corner[6] = {float2(0, -1), float2(1, -1), float2(0, 1),
++                      float2(0, 1), float2(1, -1), float2(1, 1)};
++  float2 c = corner[k];
++  o.uv = c;
++  o.beam = b;
++  float3 s = beam_start[b].xyz;
++  float3 e = beam_end[b].xyz;
++  float3 dir = e - s;
++  float len = length(dir);
++  if (b >= flags.y || len < 0.001) {
++    o.pos = float4(0, 0, -2, 1);
++    return o;
++  }
++  dir /= len;
++  o.uv.x = c.x * len;  // metres from the start
++  float3 p = lerp(s, e, c.x);
++  float3 tocam = normalize(cam.xyz - p);
++  float3 side = cross(dir, tocam);
++  float sl = length(side);
++  side = sl > 1e-4 ? side / sl : float3(0, 1, 0);
++  p += side * (c.y * beam_start[b].w);
++  // p is in camera space: x right, y up, z forward (depth).
++  float4 pos = float4(proj.x * p.x + proj.z * p.z, proj.y * p.y + proj.w * p.z,
++                      proj_z.x * p.z + proj_z.y, p.z);
++  if ((flags.x & 1u) == 0u) pos.w = 1.0 / pos.w;
++  if ((flags.x & 2u) != 0u) pos.xy *= pos.w;
++  if ((flags.x & 4u) != 0u) pos.z *= pos.w;
++  pos.xyz = pos.xyz * ndc_scale.xyz;
++  pos.xyz = mad(ndc_offset.xyz, pos.www, pos.xyz);
++  o.pos = pos;
++  return o;
++}
++float4 ps_main(VSOut i) : SV_Target0 {
++  float v = i.uv.y;
++  float glow = exp(-v * v * 3.0);
++  float core = exp(-v * v * 45.0);
++  float3 col = beam_color[i.beam].rgb * glow * 1.4 + core * float3(1.0, 0.9, 0.85) * 1.2;
++  // Solid from the eye; 1 cm fade only so the end cap isn't a hard edge.
++  col *= saturate(i.uv.x / 0.01);
++  return float4(col, 0.0);
++}
++)";
++
++constexpr char kMeshShader[] = R"(
++cbuffer MeshConstants : register(b0) {
++  float4 proj;
++  float4 proj_z;
++  float4 ndc_scale;
++  float4 ndc_offset;
++  uint4 flags;           // x: W / XY / Z flags, y: 1 = linear colour target, z: 1 = exact matrix m
++  float4 m[4];           // camera space -> the frame's clip space (exact view-projection)
++  uint4 cap_count;       // x: body capsules in caps
++  float4 caps[48];       // per capsule: (a, r), (b, 0) in camera space
++};
++StructuredBuffer<float4> tris : register(t0);  // per vertex: (position, 1), (rgb, 0)
++struct VSOut {
++  float4 pos : SV_Position;
++  float3 col : COLOR0;
++  float3 cp : TEXCOORD0;  // camera-space position (eye at 0)
++};
++// Distance along the unit ray (from the eye) to a capsule, -1 = missed (iq's capsule intersection).
++float CapsuleHit(float3 rd, float3 pa, float3 pb, float r) {
++  float3 ba = pb - pa;
++  float3 oa = -pa;
++  float baba = dot(ba, ba);
++  float bard = dot(ba, rd);
++  float baoa = dot(ba, oa);
++  float rdoa = dot(rd, oa);
++  float oaoa = dot(oa, oa);
++  float qa = baba - bard * bard;
++  float qb = baba * rdoa - baoa * bard;
++  float qc = baba * oaoa - baoa * baoa - r * r * baba;
++  float h = qb * qb - qa * qc;
++  float result = -1.0;
++  if (h >= 0.0) {
++    float y = -1.0;
++    bool body = false;
++    if (qa > 1e-6) {
++      float t = (-qb - sqrt(h)) / qa;
++      y = baoa + t * bard;
++      if (y > 0.0 && y < baba) { result = t; body = true; }
++    }
++    if (!body) {
++      float3 oc = (y <= 0.0) ? oa : -pb;
++      float cb = dot(rd, oc);
++      float cc = dot(oc, oc) - r * r;
++      float ch = cb * cb - cc;
++      if (ch > 0.0) result = -cb - sqrt(ch);
++    }
++  }
++  return result;
++}
++VSOut vs_main(uint vid : SV_VertexID) {
++  VSOut o;
++  float4 a = tris[vid * 2u];
++  o.col = tris[vid * 2u + 1u].rgb;
++  float3 p = a.xyz;
++  float4 pos = float4(proj.x * p.x + proj.z * p.z, proj.y * p.y + proj.w * p.z,
++                      proj_z.x * p.z + proj_z.y, p.z);
++  if ((flags.z & 1u) != 0u) {
++    float4 p1 = float4(p, 1.0);
++    pos = float4(dot(m[0], p1), dot(m[1], p1), dot(m[2], p1), dot(m[3], p1));
++  }
++  if ((flags.x & 1u) == 0u) pos.w = 1.0 / pos.w;
++  if ((flags.x & 2u) != 0u) pos.xy *= pos.w;
++  if ((flags.x & 4u) != 0u) pos.z *= pos.w;
++  pos.xyz = pos.xyz * ndc_scale.xyz;
++  pos.xyz = mad(ndc_offset.xyz, pos.www, pos.xyz);
++  if (p.z < 0.05) pos = float4(0, 0, -2, 1);
++  o.pos = pos;
++  o.cp = p;
++  return o;
++}
++float4 ps_main(VSOut i) : SV_Target0 {
++  float dist = length(i.cp);
++  float3 rd = i.cp / max(dist, 1e-4);
++  uint ncap = min(cap_count.x, 24u);
++  bool hidden = false;
++  [loop] for (uint k = 0u; k < ncap; ++k) {
++    float4 c0 = caps[k * 2u];
++    float4 c1 = caps[k * 2u + 1u];
++    float t = CapsuleHit(rd, c0.xyz, c1.xyz, c0.w);
++    if (t > 0.0 && t < dist - 0.005) hidden = true;  // the body is in front of the board here
++  }
++  if (hidden) discard;
++  float3 c = saturate(i.col);
++  if ((flags.y & 1u) != 0u) c = pow(max(c, 0.0), 2.2);  // linear (HDR) colour target
++  return float4(c, 1.0);
++}
++float4 ps_shadow(VSOut i) : SV_Target0 {
++  return float4(0.0, 0.0, 0.0, saturate(i.col.r));
++}
++)";
++
++}  // namespace
++
++void D3D12CommandProcessor::ShutdownModEffects() {
++  // The GPU is idle here; everything is created again on first use after the next SetupContext.
++  look_init_tried_ = false;
++  look_init_ok_ = false;
++  look_copy_.Reset();
++  look_bloom_a_.Reset();
++  look_bloom_b_.Reset();
++  look_textures_submission_ = 0;
++  look_final_pipeline_.Reset();
++  look_blur_pipeline_.Reset();
++  look_bright_pipeline_.Reset();
++  look_root_signature_.Reset();
++
++  capture_readback_.Reset();
++  capture_pending_ = false;
++  capture_submission_ = 0;
++
++  beam_pipelines_.clear();
++  beam_root_signature_.Reset();
++  beam_vs_.clear();
++  beam_ps_.clear();
++  beam_init_tried_ = false;
++  beam_init_ok_ = false;
++  beam_c_valid_ = false;
++  beam_vp_exact_ = false;
++  beam_drawn_this_frame_ = false;
++  beam_main_draws_ = 0;
++
++  mesh_pipelines_.clear();
++  mesh_root_signature_.Reset();
++  mesh_vs_.clear();
++  mesh_ps_.clear();
++  mesh_shadow_ps_.clear();
++  mesh_init_tried_ = false;
++  mesh_init_ok_ = false;
++  mesh_drawn_this_frame_ = false;
++}
++
++void D3D12CommandProcessor::ModEffectsOnSwap() {
++  beam_drawn_this_frame_ = false;
++  mesh_drawn_this_frame_ = false;
++  beam_main_draws_ = 0;
++  beam_vp_exact_ = false;
++  if (++beam_stat_frames_ >= 600) {
++    if (beam_stat_drawn_ || beam_stat_skip_) {
++      REXGPU_INFO(
++          "WORLD BEAMS last {} frames: drawn {} (exact camera {}, fallback {}), skipped {} (last "
++          "reason {}), main pass pitch {}, zfunc {}",
++          beam_stat_frames_, beam_stat_drawn_, beam_stat_exact_, beam_stat_fallback_,
++          beam_stat_skip_, beam_last_skip_, beam_main_pitch_, beam_zfunc_);
++    }
++    beam_stat_frames_ = 0;
++    beam_stat_drawn_ = 0;
++    beam_stat_exact_ = 0;
++    beam_stat_fallback_ = 0;
++    beam_stat_skip_ = 0;
++  }
++}
++
++// ---------------------------------------------------------------------------
++// Modern Look
++// ---------------------------------------------------------------------------
++
++bool D3D12CommandProcessor::LookWantsFxaa() {
++  std::lock_guard<std::mutex> lock(g_look_mutex);
++  return g_look.size() > 12 && g_look[12] > 0.5f;
++}
++
++bool D3D12CommandProcessor::LookInitialize() {
++  pD3DCompile compile = GetD3DCompile();
++  if (!compile) {
++    REXGPU_ERROR("Modern look: d3dcompiler_47.dll / D3DCompile not available");
++    return false;
++  }
++  // Root signature: constants (b0), destination (u0), two sources (t0, t1), linear clamp sampler.
++  D3D12_DESCRIPTOR_RANGE ranges[3] = {};
++  ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
++  ranges[0].NumDescriptors = 1;
++  ranges[0].BaseShaderRegister = 0;
++  ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
++  ranges[1].NumDescriptors = 1;
++  ranges[1].BaseShaderRegister = 0;
++  ranges[2].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
++  ranges[2].NumDescriptors = 1;
++  ranges[2].BaseShaderRegister = 1;
++  D3D12_ROOT_PARAMETER params[4] = {};
++  params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
++  params[0].Constants.ShaderRegister = 0;
++  params[0].Constants.Num32BitValues = 20;
++  params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
++  for (int i = 0; i < 3; ++i) {
++    params[1 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
++    params[1 + i].DescriptorTable.NumDescriptorRanges = 1;
++    params[1 + i].DescriptorTable.pDescriptorRanges = &ranges[i];
++    params[1 + i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
++  }
++  D3D12_STATIC_SAMPLER_DESC sampler = {};
++  sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
++  sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
++  sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
++  sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
++  sampler.MaxLOD = 0.0f;
++  sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
++  sampler.ShaderRegister = 0;
++  sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
++  D3D12_ROOT_SIGNATURE_DESC desc = {};
++  desc.NumParameters = 4;
++  desc.pParameters = params;
++  desc.NumStaticSamplers = 1;
++  desc.pStaticSamplers = &sampler;
++  look_root_signature_.Attach(objects::CreateRootSignature(GetD3D12Provider(), desc));
++  if (!look_root_signature_) {
++    REXGPU_ERROR("Modern look: failed to create the root signature");
++    return false;
++  }
++  ID3D12Device* device = GetD3D12Provider().GetDevice();
++  auto build = [&](const char* entry, Microsoft::WRL::ComPtr<ID3D12PipelineState>& out) {
++    std::vector<u8> code;
++    if (!CompileEffectShader(compile, kLookShader, sizeof(kLookShader) - 1, "modern_look", entry,
++                             "cs_5_1", "Modern look", code)) {
++      return false;
++    }
++    out.Attach(objects::CreateComputePipeline(device, code.data(), code.size(),
++                                              look_root_signature_.Get()));
++    return out != nullptr;
++  };
++  if (!build("bright_cs", look_bright_pipeline_) || !build("blur_cs", look_blur_pipeline_) ||
++      !build("final_cs", look_final_pipeline_)) {
++    return false;
++  }
++  REXGPU_INFO("Modern look: initialized");
++  return true;
++}
++
++void D3D12CommandProcessor::LookApply(ID3D12Resource* guest_output, u32 width, u32 height) {
++  f32 v[kLookParams];
++  {
++    std::lock_guard<std::mutex> lock(g_look_mutex);
++    if (g_look.size() < kLookParams) {
++      return;
++    }
++    std::memcpy(v, g_look.data(), sizeof(v));
++  }
++  if (!guest_output || !width || !height) {
++    return;
++  }
++  if (!look_init_tried_) {
++    look_init_tried_ = true;
++    look_init_ok_ = LookInitialize();
++  }
++  if (!look_init_ok_) {
++    return;
++  }
++  const D3D12Provider& provider = GetD3D12Provider();
++  ID3D12Device* device = provider.GetDevice();
++  const u32 bw = std::max(1u, width / 4), bh = std::max(1u, height / 4);
++
++  // Work textures: a copy of the frame and two quarter size bloom buffers.
++  auto retire = [&](Microsoft::WRL::ComPtr<ID3D12Resource>& resource) {
++    if (!resource) {
++      return;
++    }
++    if (submission_completed_ < look_textures_submission_) {
++      resource->AddRef();
++      resources_for_deletion_.emplace_back(look_textures_submission_, resource.Get());
++    }
++    resource.Reset();
++  };
++  if (look_copy_) {
++    D3D12_RESOURCE_DESC copy_desc = look_copy_->GetDesc();
++    if (copy_desc.Width != width || copy_desc.Height != height) {
++      retire(look_copy_);
++      retire(look_bloom_a_);
++      retire(look_bloom_b_);
++    }
++  }
++  auto create = [&](Microsoft::WRL::ComPtr<ID3D12Resource>& resource, u32 texture_width,
++                    u32 texture_height, DXGI_FORMAT format, bool uav) {
++    D3D12_RESOURCE_DESC texture_desc = {};
++    texture_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
++    texture_desc.Width = texture_width;
++    texture_desc.Height = texture_height;
++    texture_desc.DepthOrArraySize = 1;
++    texture_desc.MipLevels = 1;
++    texture_desc.Format = format;
++    texture_desc.SampleDesc.Count = 1;
++    texture_desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
++    texture_desc.Flags =
++        uav ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
++    return SUCCEEDED(device->CreateCommittedResource(
++        &objects::kHeapPropertiesDefault, provider.GetHeapFlagCreateNotZeroed(), &texture_desc,
++        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&resource)));
++  };
++  const DXGI_FORMAT out_format = D3D12Presenter::kGuestOutputFormat;
++  const DXGI_FORMAT bloom_format = DXGI_FORMAT_R16G16B16A16_FLOAT;
++  if (!look_copy_) {
++    if (!create(look_copy_, width, height, out_format, false) ||
++        !create(look_bloom_a_, bw, bh, bloom_format, true) ||
++        !create(look_bloom_b_, bw, bh, bloom_format, true)) {
++      REXGPU_ERROR("Modern look: could not create its textures; switched off");
++      look_copy_.Reset();
++      look_bloom_a_.Reset();
++      look_bloom_b_.Reset();
++      look_init_ok_ = false;
++      return;
++    }
++  }
++
++  // Descriptors for the four passes: (dst, src0, src1) each.
++  objects::DescriptorCPUGPUHandlePair h[12];
++  if (!RequestOneUseSingleViewDescriptors(12, h)) {
++    return;
++  }
++  // Must not call anything that can change the descriptor heap from now on.
++  look_textures_submission_ = submission_current_;
++
++  auto srv = [&](ID3D12Resource* resource, DXGI_FORMAT format, D3D12_CPU_DESCRIPTOR_HANDLE at) {
++    D3D12_SHADER_RESOURCE_VIEW_DESC view_desc = {};
++    view_desc.Format = format;
++    view_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
++    view_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
++    view_desc.Texture2D.MipLevels = 1;
++    device->CreateShaderResourceView(resource, &view_desc, at);
++  };
++  auto uav = [&](ID3D12Resource* resource, DXGI_FORMAT format, D3D12_CPU_DESCRIPTOR_HANDLE at) {
++    D3D12_UNORDERED_ACCESS_VIEW_DESC view_desc = {};
++    view_desc.Format = format;
++    view_desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
++    device->CreateUnorderedAccessView(resource, nullptr, &view_desc, at);
++  };
++  // bright: copy -> A; blur: A -> B; blur: B -> A; final: copy + A -> output
++  uav(look_bloom_a_.Get(), bloom_format, h[0].first);
++  srv(look_copy_.Get(), out_format, h[1].first);
++  srv(look_copy_.Get(), out_format, h[2].first);
++  uav(look_bloom_b_.Get(), bloom_format, h[3].first);
++  srv(look_bloom_a_.Get(), bloom_format, h[4].first);
++  srv(look_bloom_a_.Get(), bloom_format, h[5].first);
++  uav(look_bloom_a_.Get(), bloom_format, h[6].first);
++  srv(look_bloom_b_.Get(), bloom_format, h[7].first);
++  srv(look_bloom_b_.Get(), bloom_format, h[8].first);
++  uav(guest_output, out_format, h[9].first);
++  srv(look_copy_.Get(), out_format, h[10].first);
++  srv(look_bloom_a_.Get(), bloom_format, h[11].first);
++
++  // The frame so far -> look_copy_.
++  const D3D12_RESOURCE_STATES out_state = D3D12Presenter::kGuestOutputInternalState;
++  PushTransitionBarrier(guest_output, out_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
++  PushTransitionBarrier(look_copy_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++                        D3D12_RESOURCE_STATE_COPY_DEST);
++  SubmitBarriers();
++  deferred_command_list_.D3DCopyResource(look_copy_.Get(), guest_output);
++  PushTransitionBarrier(look_copy_.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
++                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++  PushTransitionBarrier(guest_output, D3D12_RESOURCE_STATE_COPY_SOURCE,
++                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++
++  struct {
++    u32 size[2], bloom_size[2];
++    f32 p[16];
++  } k = {};
++  k.size[0] = width;
++  k.size[1] = height;
++  k.bloom_size[0] = bw;
++  k.bloom_size[1] = bh;
++  for (size_t i = 0; i < 12; ++i) {
++    k.p[i] = v[i];
++  }
++  deferred_command_list_.D3DSetComputeRootSignature(look_root_signature_.Get());
++  auto pass = [&](ID3D12PipelineState* pipeline, int first, f32 step, u32 group_width,
++                  u32 group_height) {
++    k.p[12] = step;
++    deferred_command_list_.D3DSetComputeRoot32BitConstants(0, 20, &k, 0);
++    deferred_command_list_.D3DSetComputeRootDescriptorTable(1, h[first].second);
++    deferred_command_list_.D3DSetComputeRootDescriptorTable(2, h[first + 1].second);
++    deferred_command_list_.D3DSetComputeRootDescriptorTable(3, h[first + 2].second);
++    SetExternalPipeline(pipeline);
++    SubmitBarriers();
++    deferred_command_list_.D3DDispatch((group_width + 7) / 8, (group_height + 7) / 8, 1);
++  };
++  if (v[1] > 0.0f) {
++    // Bloom.
++    PushTransitionBarrier(look_bloom_a_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++    pass(look_bright_pipeline_.Get(), 0, 1.0f, bw, bh);
++    PushTransitionBarrier(look_bloom_a_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++    PushTransitionBarrier(look_bloom_b_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++    pass(look_blur_pipeline_.Get(), 3, 1.0f, bw, bh);
++    PushTransitionBarrier(look_bloom_b_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++    PushTransitionBarrier(look_bloom_a_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++    pass(look_blur_pipeline_.Get(), 6, 2.5f, bw, bh);
++    PushTransitionBarrier(look_bloom_a_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++  }
++  pass(look_final_pipeline_.Get(), 9, 0.0f, width, height);
++  PushTransitionBarrier(guest_output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, out_state);
++}
++
++// ---------------------------------------------------------------------------
++// Photo mode capture
++// ---------------------------------------------------------------------------
++
++void D3D12CommandProcessor::CaptureApply(ID3D12Resource* guest_output, u32 width, u32 height) {
++  // A copy from an earlier frame that the GPU has finished: to RGBA8 (the frame is R10G10B10A2).
++  if (capture_pending_ && submission_completed_ >= capture_submission_) {
++    capture_pending_ = false;
++    void* mapping = nullptr;
++    D3D12_RANGE read_range = {0, SIZE_T(capture_pitch_) * capture_height_};
++    if (capture_readback_ && SUCCEEDED(capture_readback_->Map(0, &read_range, &mapping))) {
++      std::vector<u8> px(size_t(capture_width_) * capture_height_ * 4);
++      for (u32 y = 0; y < capture_height_; ++y) {
++        const u32* row = reinterpret_cast<const u32*>(static_cast<const u8*>(mapping) +
++                                                      size_t(y) * capture_pitch_);
++        u8* o = px.data() + size_t(y) * capture_width_ * 4;
++        for (u32 x = 0; x < capture_width_; ++x) {
++          const u32 texel = row[x];
++          o[x * 4 + 0] = u8((texel & 1023u) >> 2);
++          o[x * 4 + 1] = u8(((texel >> 10) & 1023u) >> 2);
++          o[x * 4 + 2] = u8(((texel >> 20) & 1023u) >> 2);
++          o[x * 4 + 3] = 255;
++        }
++      }
++      D3D12_RANGE no_write = {0, 0};
++      capture_readback_->Unmap(0, &no_write);
++      std::lock_guard<std::mutex> lock(g_capture_mutex);
++      g_capture_pixels.swap(px);
++      g_capture_w = capture_width_;
++      g_capture_h = capture_height_;
++      g_capture_ready = true;
++      REXGPU_INFO("Photo mode: frame captured ({}x{})", capture_width_, capture_height_);
++    }
++    capture_readback_.Reset();
++  }
++  if (capture_pending_ || !guest_output || !width || !height || !g_capture_requested.load()) {
++    return;
++  }
++  g_capture_requested.store(false);
++  ID3D12Device* device = GetD3D12Provider().GetDevice();
++  const D3D12_RESOURCE_DESC texture_desc = guest_output->GetDesc();
++  D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = {};
++  UINT rows = 0;
++  UINT64 row_size = 0, total = 0;
++  device->GetCopyableFootprints(&texture_desc, 0, 1, 0, &footprint, &rows, &row_size, &total);
++  D3D12_RESOURCE_DESC buffer_desc;
++  objects::FillBufferResourceDesc(buffer_desc, total, D3D12_RESOURCE_FLAG_NONE);
++  if (FAILED(device->CreateCommittedResource(&objects::kHeapPropertiesReadback,
++                                             GetD3D12Provider().GetHeapFlagCreateNotZeroed(),
++                                             &buffer_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
++                                             IID_PPV_ARGS(&capture_readback_)))) {
++    REXGPU_ERROR("Photo mode: could not create the capture buffer");
++    return;
++  }
++  const D3D12_RESOURCE_STATES out_state = D3D12Presenter::kGuestOutputInternalState;
++  PushTransitionBarrier(guest_output, out_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
++  SubmitBarriers();
++  D3D12_TEXTURE_COPY_LOCATION dst = {}, src = {};
++  dst.pResource = capture_readback_.Get();
++  dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
++  dst.PlacedFootprint = footprint;
++  src.pResource = guest_output;
++  src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++  src.SubresourceIndex = 0;
++  deferred_command_list_.D3DCopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
++  PushTransitionBarrier(guest_output, D3D12_RESOURCE_STATE_COPY_SOURCE, out_state);
++  capture_submission_ = submission_current_;
++  capture_pending_ = true;
++  capture_width_ = std::min<u32>(width, static_cast<u32>(footprint.Footprint.Width));
++  capture_height_ = std::min<u32>(height, footprint.Footprint.Height);
++  capture_pitch_ = footprint.Footprint.RowPitch;
++}
++
++// ---------------------------------------------------------------------------
++// World beams
++// ---------------------------------------------------------------------------
++
++bool D3D12CommandProcessor::BeamInitialize() {
++  pD3DCompile compile = GetD3DCompile();
++  if (!compile) {
++    REXGPU_ERROR("World beams: d3dcompiler_47.dll / D3DCompile not available");
++    return false;
++  }
++  if (!CompileEffectShader(compile, kBeamShader, sizeof(kBeamShader) - 1, "world_beams", "vs_main",
++                           "vs_5_1", "World beams", beam_vs_) ||
++      !CompileEffectShader(compile, kBeamShader, sizeof(kBeamShader) - 1, "world_beams", "ps_main",
++                           "ps_5_1", "World beams", beam_ps_)) {
++    return false;
++  }
++  D3D12_ROOT_PARAMETER parameter = {};
++  parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
++  parameter.Descriptor.ShaderRegister = 0;
++  parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
++  D3D12_ROOT_SIGNATURE_DESC desc = {};
++  desc.NumParameters = 1;
++  desc.pParameters = &parameter;
++  beam_root_signature_.Attach(objects::CreateRootSignature(GetD3D12Provider(), desc));
++  if (!beam_root_signature_) {
++    REXGPU_ERROR("World beams: failed to create the root signature");
++    return false;
++  }
++  REXGPU_INFO("World beams: initialized");
++  return true;
++}
++
++// A main colour pass draw: its projection, viewport transform and pass.
++void D3D12CommandProcessor::BeamCapture(u32 zfunc) {
++  const xenos::RegisterFile& regs = *register_file_;
++  std::memcpy(beam_c_,
++              &regs.values[std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X) + 4 * 4],
++              sizeof(beam_c_));
++  for (u32 i = 0; i < 3; ++i) {
++    beam_ndc_scale_[i] = system_constants_.ndc_scale[i];
++    beam_ndc_offset_[i] = system_constants_.ndc_offset[i];
++  }
++  const u32 sys_flags = system_constants_.flags;
++  beam_flags_ = ((sys_flags & DXBCShaderTranslator::kSysFlagWNotReciprocal) ? 1u : 0u) |
++                ((sys_flags & DXBCShaderTranslator::kSysFlagXYDividedByW) ? 2u : 0u) |
++                ((sys_flags & DXBCShaderTranslator::kSysFlagZDividedByW) ? 4u : 0u);
++  beam_zfunc_ = zfunc;
++  beam_main_pitch_ = regs.Get<xenos::reg::RB_SURFACE_INFO>().surface_pitch;
++  beam_c_valid_ = true;
++  ++beam_main_draws_;
++  BeamCheckExact();
++}
++
++// World space geometry (no model rotation or offset): c4..c7 is the frame's view projection.
++// Recognised by its W row matching the camera (forward and position), so the beams and meshes line
++// up with the frame being drawn.
++void D3D12CommandProcessor::BeamCheckExact() {
++  const bool beams_on = g_world_beams_any.load(std::memory_order_relaxed);
++  if (!beams_on && !g_world_mesh_cam_any.load(std::memory_order_relaxed)) {
++    return;
++  }
++  f32 cam[12];
++  {
++    std::lock_guard<std::mutex> lock(g_world_beam_mutex);
++    if (beams_on && !g_world_beams.empty()) {
++      std::memcpy(cam, g_world_beam_camera, sizeof(cam));
++    } else if (g_world_mesh_cam_any.load(std::memory_order_relaxed)) {
++      std::memcpy(cam, g_world_mesh_camera, sizeof(cam));
++    } else {
++      return;
++    }
++  }
++  const xenos::RegisterFile& regs = *register_file_;
++  f32 c[4][4];
++  std::memcpy(c, &regs.values[std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X) + 4 * 4],
++              sizeof(c));
++  const f32 wl = std::sqrt(c[3][0] * c[3][0] + c[3][1] * c[3][1] + c[3][2] * c[3][2]);
++  if (wl < 1e-4f) {
++    return;
++  }
++  const f32 dotf = (c[3][0] * cam[9] + c[3][1] * cam[10] + c[3][2] * cam[11]) / wl;
++  const f32 wpos = (c[3][0] * cam[0] + c[3][1] * cam[1] + c[3][2] * cam[2] + c[3][3]) / wl;
++  if (dotf > 0.999f && std::fabs(wpos) < 3.0f) {
++    std::memcpy(beam_vp_, c, sizeof(c));
++    beam_vp_exact_ = true;
++    g_world_vp_wpos.store(wpos, std::memory_order_relaxed);
++  }
++}
++
++void D3D12CommandProcessor::BeamDraw() {
++  if (beam_drawn_this_frame_ || !beam_c_valid_) {
++    return;
++  }
++  auto skip = [&](u32 why) {
++    ++beam_stat_skip_;
++    beam_last_skip_ = why;
++  };
++  std::vector<f32> beams;
++  {
++    std::lock_guard<std::mutex> lock(g_world_beam_mutex);
++    if (g_world_beams.empty() ||
++        std::chrono::steady_clock::now() - g_world_beam_time > kWorldDataTimeout) {
++      return;
++    }
++    beams = g_world_beams;
++  }
++  // Only the resolve that ends the main colour pass.
++  if (beam_main_draws_ < 20) {
++    return skip(1);
++  }
++  const xenos::RegisterFile& regs = *register_file_;
++  const auto surface_info = regs.Get<xenos::reg::RB_SURFACE_INFO>();
++  if (surface_info.surface_pitch != beam_main_pitch_) {
++    return skip(2);
++  }
++  if (surface_info.msaa_samples != xenos::MSAASamples::k1X) {
++    return skip(3);
++  }
++  if (render_target_cache_->GetPath() != RenderTargetCache::Path::kHostRenderTargets) {
++    return skip(4);
++  }
++  u32 formats[1 + xenos::kMaxColorRenderTargets];
++  const u32 bits = render_target_cache_->GetLastUpdateBoundRenderTargets(formats);
++  if ((bits & 3u) != 3u) {
++    return skip(5);
++  }
++  if (!beam_init_tried_) {
++    beam_init_tried_ = true;
++    beam_init_ok_ = BeamInitialize();
++  }
++  if (!beam_init_ok_) {
++    return skip(6);
++  }
++  // The render targets of the last draw are bound on the command list only within its submission
++  // (an occlusion query or a readback may have ended it since).
++  if (beam_last_draw_submission_ != submission_current_) {
++    return skip(9);
++  }
++
++  const bool depth_grows =
++      WorldDepthGrowsWithDistance(beam_c_, beam_ndc_scale_[2], beam_ndc_offset_[2]);
++  // Right Ctrl + B cycles the depth test for testing: 0 = automatic from the projection, 1 = the
++  // other way round, 2 = off (whole beam always visible).
++  static int depth_mode = 0;
++  static bool toggle_was_down = false;
++  const bool toggle_down =
++      (GetAsyncKeyState(VK_RCONTROL) & 0x8000) != 0 && (GetAsyncKeyState('B') & 0x8000) != 0;
++  if (toggle_down && !toggle_was_down) {
++    depth_mode = (depth_mode + 1) % 3;
++    REXLOG_INFO("World beams: depth test mode {} ({})", depth_mode,
++                depth_mode == 0   ? "automatic"
++                : depth_mode == 1 ? "reversed"
++                                  : "off");
++  }
++  toggle_was_down = toggle_down;
++  bool nearer_is_less = depth_grows;
++  if (depth_mode == 1) {
++    nearer_is_less = !nearer_is_less;
++  }
++  const u32 depth_func = depth_mode == 2  ? u32(D3D12_COMPARISON_FUNC_ALWAYS)
++                         : nearer_is_less ? u32(D3D12_COMPARISON_FUNC_LESS_EQUAL)
++                                          : u32(D3D12_COMPARISON_FUNC_GREATER_EQUAL);
++  // Pipeline for these render target formats.
++  u64 key = u64(bits) | (u64(depth_func) << 8);
++  for (u32 i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
++    key = key * 0x100000001B3ull ^ formats[i];
++  }
++  ID3D12PipelineState* pipeline;
++  auto found = beam_pipelines_.find(key);
++  if (found != beam_pipelines_.end()) {
++    pipeline = found->second.Get();
++  } else {
++    D3D12_GRAPHICS_PIPELINE_STATE_DESC d = objects::BuildGraphicsPipelineStateDesc();
++    d.pRootSignature = beam_root_signature_.Get();
++    d.VS.pShaderBytecode = beam_vs_.data();
++    d.VS.BytecodeLength = beam_vs_.size();
++    d.PS.pShaderBytecode = beam_ps_.data();
++    d.PS.BytecodeLength = beam_ps_.size();
++    d.SampleMask = UINT_MAX;
++    d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
++    d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
++    d.RasterizerState.DepthClipEnable = TRUE;
++    d.DepthStencilState.DepthEnable = TRUE;
++    d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
++    d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC(depth_func);
++    d.DSVFormat =
++        D3D12RenderTargetCache::GetDepthDSVDXGIFormat(xenos::DepthRenderTargetFormat(formats[0]));
++    d.BlendState.IndependentBlendEnable = TRUE;
++    for (u32 i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
++      if (!(bits & (2u << i))) {
++        continue;
++      }
++      d.NumRenderTargets = i + 1;
++      d.RTVFormats[i] = render_target_cache_->GetColorDrawDXGIFormat(
++          xenos::ColorRenderTargetFormat(formats[1 + i]));
++      D3D12_RENDER_TARGET_BLEND_DESC& blend = d.BlendState.RenderTarget[i];
++      if (i == 0) {
++        blend.BlendEnable = TRUE;
++        blend.SrcBlend = D3D12_BLEND_ONE;
++        blend.DestBlend = D3D12_BLEND_ONE;
++        blend.BlendOp = D3D12_BLEND_OP_ADD;
++        blend.SrcBlendAlpha = D3D12_BLEND_ZERO;
++        blend.DestBlendAlpha = D3D12_BLEND_ONE;
++        blend.BlendOpAlpha = D3D12_BLEND_OP_ADD;
++        blend.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_RED |
++                                      D3D12_COLOR_WRITE_ENABLE_GREEN |
++                                      D3D12_COLOR_WRITE_ENABLE_BLUE;
++      } else {
++        blend.RenderTargetWriteMask = 0;
++      }
++    }
++    d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
++    d.SampleDesc.Count = 1;
++    Microsoft::WRL::ComPtr<ID3D12PipelineState> created;
++    if (FAILED(GetD3D12Provider().GetDevice()->CreateGraphicsPipelineState(
++            &d, IID_PPV_ARGS(&created)))) {
++      created.Reset();
++    }
++    pipeline = created.Get();
++    beam_pipelines_.emplace(key, std::move(created));
++    REXGPU_INFO("World beams: pipeline {} (RT0 format {}, depth format {}, zfunc {})",
++                pipeline ? "created" : "FAILED", formats[1], formats[0], beam_zfunc_);
++  }
++  if (!pipeline) {
++    return skip(7);
++  }
++
++  // Projection: the camera the beams came with plus the projection terms of the last main pass
++  // draw (x / y scale and the depth mapping z = A w + B).
++  struct BeamConstants {
++    f32 proj[4];
++    f32 proj_z[4];
++    f32 unused0[2][4];
++    f32 ndc_scale[4];
++    f32 ndc_offset[4];
++    u32 flags[4];
++    f32 cam[4];
++    f32 start[8][4];
++    f32 end[8][4];
++    f32 color[8][4];
++  };
++  D3D12_GPU_VIRTUAL_ADDRESS cb_address;
++  auto* bc = reinterpret_cast<BeamConstants*>(constant_buffer_pool_->Request(
++      frame_current_, sizeof(BeamConstants), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT,
++      nullptr, nullptr, &cb_address));
++  if (!bc) {
++    return skip(8);
++  }
++  std::memset(bc, 0, sizeof(*bc));
++  GetWorldProjectionTerms(beam_c_, bc->proj, bc->proj_z);
++  for (int k = 0; k < 3; ++k) {
++    bc->ndc_scale[k] = beam_ndc_scale_[k];
++    bc->ndc_offset[k] = beam_ndc_offset_[k];
++    bc->cam[k] = 0.0f;  // the beams are in camera space
++  }
++  const u32 count = u32(std::min<size_t>(8, beams.size() / 10));
++  bc->flags[0] = beam_flags_;
++  bc->flags[1] = count;
++  for (u32 i = 0; i < count; ++i) {
++    const f32* s = &beams[i * 10];
++    for (int k = 0; k < 3; ++k) {
++      bc->start[i][k] = s[k];
++      bc->end[i][k] = s[3 + k];
++      bc->color[i][k] = s[7 + k];
++    }
++    bc->start[i][3] = std::max(0.005f, s[6] * 0.01f);  // half width in metres
++  }
++  SetExternalPipeline(pipeline);
++  SetExternalGraphicsRootSignature(beam_root_signature_.Get());
++  deferred_command_list_.D3DSetGraphicsRootConstantBufferView(0, cb_address);
++  SetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++  deferred_command_list_.D3DDrawInstanced(count * 6, 1, 0, 0);
++  beam_drawn_this_frame_ = true;
++  ++beam_stat_drawn_;
++}
++
++// ---------------------------------------------------------------------------
++// World meshes
++// ---------------------------------------------------------------------------
++
++bool D3D12CommandProcessor::MeshInitialize() {
++  pD3DCompile compile = GetD3DCompile();
++  if (!compile) {
++    REXGPU_ERROR("World meshes: d3dcompiler_47.dll / D3DCompile not available");
++    return false;
++  }
++  if (!CompileEffectShader(compile, kMeshShader, sizeof(kMeshShader) - 1, "world_meshes", "vs_main",
++                           "vs_5_1", "World meshes", mesh_vs_) ||
++      !CompileEffectShader(compile, kMeshShader, sizeof(kMeshShader) - 1, "world_meshes", "ps_main",
++                           "ps_5_1", "World meshes", mesh_ps_) ||
++      !CompileEffectShader(compile, kMeshShader, sizeof(kMeshShader) - 1, "world_meshes",
++                           "ps_shadow", "ps_5_1", "World meshes", mesh_shadow_ps_)) {
++    return false;
++  }
++  D3D12_ROOT_PARAMETER parameters[2] = {};
++  parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
++  parameters[0].Descriptor.ShaderRegister = 0;
++  parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
++  parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
++  parameters[1].Descriptor.ShaderRegister = 0;
++  parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
++  D3D12_ROOT_SIGNATURE_DESC desc = {};
++  desc.NumParameters = 2;
++  desc.pParameters = parameters;
++  mesh_root_signature_.Attach(objects::CreateRootSignature(GetD3D12Provider(), desc));
++  if (!mesh_root_signature_) {
++    REXGPU_ERROR("World meshes: failed to create the root signature");
++    return false;
++  }
++  REXGPU_INFO("World meshes: initialized");
++  return true;
++}
++
++void D3D12CommandProcessor::MeshDraw() {
++  if (mesh_drawn_this_frame_ || !beam_c_valid_) {
++    return;
++  }
++  std::vector<f32> tris, shadow, occluder, capsules;
++  {
++    std::lock_guard<std::mutex> lock(g_world_mesh_mutex);
++    const auto now = std::chrono::steady_clock::now();
++    if (!g_world_capsules.empty() && now - g_world_capsules_time <= kWorldDataTimeout) {
++      capsules = g_world_capsules;
++    }
++    if (!g_world_occluder.empty() && now - g_world_occluder_time <= kWorldDataTimeout) {
++      occluder = g_world_occluder;
++    }
++    if (!g_world_mesh.empty() && now - g_world_mesh_time <= kWorldDataTimeout) {
++      tris = g_world_mesh;
++    }
++    if (!g_world_shadow.empty() && now - g_world_shadow_time <= kWorldDataTimeout) {
++      shadow = g_world_shadow;
++    }
++    if (tris.empty() && shadow.empty()) {
++      return;  // (occluders alone are not drawn)
++    }
++  }
++  // Only the resolve that ends the main colour pass, as the beams.
++  if (beam_main_draws_ < 20) {
++    return;
++  }
++  const xenos::RegisterFile& regs = *register_file_;
++  const auto surface_info = regs.Get<xenos::reg::RB_SURFACE_INFO>();
++  if (surface_info.surface_pitch != beam_main_pitch_) {
++    return;
++  }
++  if (surface_info.msaa_samples != xenos::MSAASamples::k1X) {
++    return;
++  }
++  if (render_target_cache_->GetPath() != RenderTargetCache::Path::kHostRenderTargets) {
++    return;
++  }
++  u32 formats[1 + xenos::kMaxColorRenderTargets];
++  const u32 bits = render_target_cache_->GetLastUpdateBoundRenderTargets(formats);
++  if ((bits & 3u) != 3u) {
++    return;
++  }
++  if (!mesh_init_tried_) {
++    mesh_init_tried_ = true;
++    mesh_init_ok_ = MeshInitialize();
++  }
++  if (!mesh_init_ok_) {
++    return;
++  }
++  // The render targets of the last draw are bound on the command list only within its submission
++  // (an occlusion query or a readback may have ended it since).
++  if (beam_last_draw_submission_ != submission_current_) {
++    return;
++  }
++  const u32 depth_func =
++      WorldDepthGrowsWithDistance(beam_c_, beam_ndc_scale_[2], beam_ndc_offset_[2])
++          ? u32(D3D12_COMPARISON_FUNC_LESS_EQUAL)
++          : u32(D3D12_COMPARISON_FUNC_GREATER_EQUAL);
++  auto get_pipeline = [&](bool shadow_pass, bool occluder_pass) -> ID3D12PipelineState* {
++    u64 key = u64(bits) | (u64(depth_func) << 8) | (shadow_pass ? (1ull << 40) : 0ull) |
++              (occluder_pass ? (1ull << 41) : 0ull);
++    for (u32 i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
++      key = key * 0x100000001B3ull ^ formats[i];
++    }
++    auto found = mesh_pipelines_.find(key);
++    if (found != mesh_pipelines_.end()) {
++      return found->second.Get();
++    }
++    D3D12_GRAPHICS_PIPELINE_STATE_DESC d = objects::BuildGraphicsPipelineStateDesc();
++    d.pRootSignature = mesh_root_signature_.Get();
++    d.VS.pShaderBytecode = mesh_vs_.data();
++    d.VS.BytecodeLength = mesh_vs_.size();
++    const std::vector<u8>& ps = shadow_pass ? mesh_shadow_ps_ : mesh_ps_;
++    d.PS.pShaderBytecode = ps.data();
++    d.PS.BytecodeLength = ps.size();
++    d.SampleMask = UINT_MAX;
++    d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
++    d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
++    d.RasterizerState.DepthClipEnable = TRUE;
++    d.DepthStencilState.DepthEnable = TRUE;
++    d.DepthStencilState.DepthWriteMask =
++        shadow_pass ? D3D12_DEPTH_WRITE_MASK_ZERO : D3D12_DEPTH_WRITE_MASK_ALL;
++    d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC(depth_func);
++    d.DSVFormat =
++        D3D12RenderTargetCache::GetDepthDSVDXGIFormat(xenos::DepthRenderTargetFormat(formats[0]));
++    d.BlendState.IndependentBlendEnable = TRUE;
++    for (u32 i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
++      if (!(bits & (2u << i))) {
++        continue;
++      }
++      d.NumRenderTargets = i + 1;
++      d.RTVFormats[i] = render_target_cache_->GetColorDrawDXGIFormat(
++          xenos::ColorRenderTargetFormat(formats[1 + i]));
++      D3D12_RENDER_TARGET_BLEND_DESC& blend = d.BlendState.RenderTarget[i];
++      blend.RenderTargetWriteMask = (i == 0 && !occluder_pass) ? (D3D12_COLOR_WRITE_ENABLE_RED |
++                                                                  D3D12_COLOR_WRITE_ENABLE_GREEN |
++                                                                  D3D12_COLOR_WRITE_ENABLE_BLUE)
++                                                               : 0;
++      if (i == 0 && shadow_pass) {
++        blend.BlendEnable = TRUE;
++        blend.SrcBlend = D3D12_BLEND_SRC_ALPHA;
++        blend.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
++        blend.BlendOp = D3D12_BLEND_OP_ADD;
++        blend.SrcBlendAlpha = D3D12_BLEND_ZERO;
++        blend.DestBlendAlpha = D3D12_BLEND_ONE;
++        blend.BlendOpAlpha = D3D12_BLEND_OP_ADD;
++      }
++    }
++    d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
++    d.SampleDesc.Count = 1;
++    Microsoft::WRL::ComPtr<ID3D12PipelineState> created;
++    if (FAILED(GetD3D12Provider().GetDevice()->CreateGraphicsPipelineState(
++            &d, IID_PPV_ARGS(&created)))) {
++      created.Reset();
++    }
++    ID3D12PipelineState* pipeline = created.Get();
++    mesh_pipelines_.emplace(key, std::move(created));
++    REXGPU_INFO("World meshes: {} pipeline {} (RT0 format {}, depth format {})",
++                shadow_pass ? "shadow" : "solid", pipeline ? "created" : "FAILED", formats[1],
++                formats[0]);
++    return pipeline;
++  };
++  struct MeshConstants {
++    f32 proj[4];
++    f32 proj_z[4];
++    f32 ndc_scale[4];
++    f32 ndc_offset[4];
++    u32 flags[4];
++    f32 m[4][4];
++    u32 cap_count[4];
++    f32 caps[kMaxWorldCapsules * 2][4];
++  };
++  D3D12_GPU_VIRTUAL_ADDRESS cb_address;
++  auto* mc = reinterpret_cast<MeshConstants*>(constant_buffer_pool_->Request(
++      frame_current_, sizeof(MeshConstants), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT,
++      nullptr, nullptr, &cb_address));
++  if (!mc) {
++    return;
++  }
++  std::memset(mc, 0, sizeof(*mc));
++  GetWorldProjectionTerms(beam_c_, mc->proj, mc->proj_z);
++  for (int k = 0; k < 3; ++k) {
++    mc->ndc_scale[k] = beam_ndc_scale_[k];
++    mc->ndc_offset[k] = beam_ndc_offset_[k];
++  }
++  mc->flags[0] = beam_flags_;
++  {
++    const size_t n = std::min<size_t>(kMaxWorldCapsules, capsules.size() / 8);
++    mc->cap_count[0] = u32(n);
++    std::memcpy(mc->caps, capsules.data(), n * 8 * sizeof(f32));
++  }
++  {
++    // Exact: clip = VP * (eye + x right + y up + z forward), normalised like the projection terms
++    // (w = depth in metres).
++    f32 cam[12];
++    bool have_cam = false;
++    if (beam_vp_exact_ && g_world_mesh_cam_any.load(std::memory_order_relaxed)) {
++      std::lock_guard<std::mutex> lock(g_world_beam_mutex);
++      std::memcpy(cam, g_world_mesh_camera, sizeof(cam));
++      have_cam = true;
++    }
++    const f32(*vp)[4] = beam_vp_;
++    const f32 wl = std::sqrt(vp[3][0] * vp[3][0] + vp[3][1] * vp[3][1] + vp[3][2] * vp[3][2]);
++    if (have_cam && wl > 1e-6f) {
++      const f32* eye = cam;
++      const f32* up = cam + 6;
++      const f32* forward = cam + 9;
++      const f32 right[3] = {up[1] * forward[2] - up[2] * forward[1],
++                            up[2] * forward[0] - up[0] * forward[2],
++                            up[0] * forward[1] - up[1] * forward[0]};
++      for (int i = 0; i < 4; ++i) {
++        const f32* r = vp[i];
++        mc->m[i][0] = Dot3(r, right) / wl;
++        mc->m[i][1] = Dot3(r, up) / wl;
++        mc->m[i][2] = Dot3(r, forward) / wl;
++        mc->m[i][3] = (Dot3(r, eye) + r[3]) / wl;
++      }
++      mc->flags[2] = 1u;
++      g_world_mesh_exact_frames.fetch_add(1, std::memory_order_relaxed);
++    } else {
++      g_world_mesh_fallback_frames.fetch_add(1, std::memory_order_relaxed);
++    }
++  }
++  {
++    const u32 f = formats[1];
++    g_world_mesh_rt0_format.store(int(f), std::memory_order_relaxed);
++    const bool float_rt =
++        f == u32(xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT) ||
++        f == u32(xenos::ColorRenderTargetFormat::k_16_16_FLOAT) ||
++        f == u32(xenos::ColorRenderTargetFormat::k_16_16_16_16_FLOAT) ||
++        f == u32(xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16) ||
++        f == u32(xenos::ColorRenderTargetFormat::k_32_FLOAT) ||
++        f == u32(xenos::ColorRenderTargetFormat::k_32_32_FLOAT);
++    const int mode = g_world_mesh_colour_mode.load(std::memory_order_relaxed);
++    mc->flags[1] = (mode == 1 || (mode == 0 && float_rt)) ? 1u : 0u;
++  }
++  auto draw = [&](const std::vector<f32>& list, bool shadow_pass, bool occluder_pass) {
++    const u32 triangle_count = u32(std::min<size_t>(8192, list.size() / 24));
++    if (!triangle_count) {
++      return;
++    }
++    ID3D12PipelineState* pipeline = get_pipeline(shadow_pass, occluder_pass);
++    if (!pipeline) {
++      return;
++    }
++    D3D12_GPU_VIRTUAL_ADDRESS tri_address;
++    auto* tri_data = reinterpret_cast<f32*>(constant_buffer_pool_->Request(
++        frame_current_, size_t(triangle_count) * 96, 256, nullptr, nullptr, &tri_address));
++    if (!tri_data) {
++      return;
++    }
++    std::memcpy(tri_data, list.data(), size_t(triangle_count) * 96);
++    SetExternalPipeline(pipeline);
++    SetExternalGraphicsRootSignature(mesh_root_signature_.Get());
++    deferred_command_list_.D3DSetGraphicsRootConstantBufferView(0, cb_address);
++    deferred_command_list_.D3DSetGraphicsRootShaderResourceView(1, tri_address);
++    SetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++    deferred_command_list_.D3DDrawInstanced(triangle_count * 3, 1, 0, 0);
++  };
++  draw(occluder, false, true);
++  draw(tris, false, false);
++  draw(shadow, true, false);
++  mesh_drawn_this_frame_ = true;
++  if (mesh_stat_drawn_++ == 0) {
++    REXGPU_INFO("World meshes: first mesh drawn ({} triangles)", tris.size() / 24);
++  }
++}
++
++}  // namespace rex::gpu::d3d12
++
++// Exports (C ABI, found with GetProcAddress by the game, the WML mod loader and mods).
++
++// Called by the game (WML overlay_beams) on the game thread, with the beams already in camera space
++// (x = up x forward, y = up, z = forward), taken at the same moment as the beam ends, so the beams
++// stay locked to the view.
++extern "C" __declspec(dllexport) void RexWorldBeamsCamera(const float* data, int count) {
++  using namespace rex::gpu::d3d12;
++  std::lock_guard<std::mutex> lock(g_world_beam_mutex);
++  if (data && count > 0 && count <= 64) {
++    g_world_beams.assign(data, data + size_t(count) * 10);
++  } else {
++    g_world_beams.clear();
++  }
++  g_world_beams_any.store(!g_world_beams.empty(), std::memory_order_relaxed);
++  g_world_beam_time = std::chrono::steady_clock::now();
++}
++
++// Called by the game (WML overlay_beams) on the game thread.
++extern "C" __declspec(dllexport) void RexWorldBeams(const float* data, int count,
++                                                    const float* camera) {
++  using namespace rex::gpu::d3d12;
++  std::lock_guard<std::mutex> lock(g_world_beam_mutex);
++  if (data && count > 0 && count <= 64) {
++    g_world_beams.assign(data, data + size_t(count) * 10);
++  } else {
++    g_world_beams.clear();
++  }
++  g_world_beams_any.store(!g_world_beams.empty(), std::memory_order_relaxed);
++  if (camera) {
++    std::memcpy(g_world_beam_camera, camera, sizeof(g_world_beam_camera));
++  }
++  g_world_beam_time = std::chrono::steady_clock::now();
++}
++
++// Called by the game (WML overlay_mesh) on the game thread: triangles in camera space
++// (x = up x forward, y = up, z = forward), 12 floats each (3 corners, rgb).
++extern "C" __declspec(dllexport) void RexWorldShadowCamera(const float* data, int count) {
++  using namespace rex::gpu::d3d12;
++  std::lock_guard<std::mutex> lock(g_world_mesh_mutex);
++  WorldTrisStore(g_world_shadow, data, count, false);
++  g_world_shadow_time = std::chrono::steady_clock::now();
++}
++
++extern "C" __declspec(dllexport) void RexWorldMeshCamera(const float* data, int count) {
++  using namespace rex::gpu::d3d12;
++  std::lock_guard<std::mutex> lock(g_world_mesh_mutex);
++  WorldTrisStore(g_world_mesh, data, count, false);
++  g_world_mesh_time = std::chrono::steady_clock::now();
++}
++
++// A colour per corner, 18 floats per triangle: the 3 corners in camera space (x = up x forward,
++// y = up, z = forward), then 3 rgb colours (shadows: r = darkening).
++extern "C" __declspec(dllexport) void RexWorldMeshCameraV2(const float* data, int count) {
++  using namespace rex::gpu::d3d12;
++  std::lock_guard<std::mutex> lock(g_world_mesh_mutex);
++  WorldTrisStore(g_world_mesh, data, count, true);
++  g_world_mesh_time = std::chrono::steady_clock::now();
++}
++
++extern "C" __declspec(dllexport) void RexWorldShadowCameraV2(const float* data, int count) {
++  using namespace rex::gpu::d3d12;
++  std::lock_guard<std::mutex> lock(g_world_mesh_mutex);
++  WorldTrisStore(g_world_shadow, data, count, true);
++  g_world_shadow_time = std::chrono::steady_clock::now();
++}
++
++// Body capsules for the meshes' per pixel occlusion, camera space like the meshes, 7 floats each
++// (a.xyz, b.xyz, radius). count 0 / nullptr clears.
++extern "C" __declspec(dllexport) void RexWorldOccluderCapsulesV1(const float* data, int count) {
++  using namespace rex::gpu::d3d12;
++  std::lock_guard<std::mutex> lock(g_world_mesh_mutex);
++  g_world_capsules.clear();
++  if (data && count > 0) {
++    const int n = std::min(count, kMaxWorldCapsules);
++    g_world_capsules.resize(size_t(n) * 8);
++    for (int i = 0; i < n; ++i) {
++      const float* c = data + size_t(i) * 7;
++      float* o = g_world_capsules.data() + size_t(i) * 8;
++      o[0] = c[0];
++      o[1] = c[1];
++      o[2] = c[2];
++      o[3] = c[6];
++      o[4] = c[3];
++      o[5] = c[4];
++      o[6] = c[5];
++      o[7] = 0.0f;
++    }
++  }
++  g_world_capsules_time = std::chrono::steady_clock::now();
++}
++
++// Depth only stand-ins (the 18 float layout, colours ignored), drawn before the meshes.
++extern "C" __declspec(dllexport) void RexWorldOccluderCameraV2(const float* data, int count) {
++  using namespace rex::gpu::d3d12;
++  std::lock_guard<std::mutex> lock(g_world_mesh_mutex);
++  WorldTrisStore(g_world_occluder, data, count, true);
++  g_world_occluder_time = std::chrono::steady_clock::now();
++}
++
++// Colour space of the mesh colours: 0 auto (made linear on float colour targets), 1 always,
++// 2 never.
++extern "C" __declspec(dllexport) void RexWorldMeshOptions(int colour_mode) {
++  rex::gpu::d3d12::g_world_mesh_colour_mode.store(colour_mode, std::memory_order_relaxed);
++}
++
++// The camera (position, right, up, forward; 12 floats) the mesh corners were put into camera space
++// with; nullptr = none. Lets the backend use the frame's exact view projection.
++extern "C" __declspec(dllexport) void RexWorldMeshSetCamera(const float* cam) {
++  using namespace rex::gpu::d3d12;
++  std::lock_guard<std::mutex> lock(g_world_beam_mutex);
++  if (cam) {
++    std::memcpy(g_world_mesh_camera, cam, sizeof(g_world_mesh_camera));
++  }
++  g_world_mesh_cam_any.store(cam != nullptr, std::memory_order_relaxed);
++}
++
++// Frames drawn with the exact view projection / the fallback, and how far (m, along the view) the
++// drawn camera was from the mod's camera when last checked.
++extern "C" __declspec(dllexport) void RexWorldMeshStats(float* out3) {
++  using namespace rex::gpu::d3d12;
++  if (!out3) {
++    return;
++  }
++  out3[0] = float(g_world_mesh_exact_frames.load(std::memory_order_relaxed));
++  out3[1] = float(g_world_mesh_fallback_frames.load(std::memory_order_relaxed));
++  out3[2] = g_world_vp_wpos.load(std::memory_order_relaxed);
++}
++
++// The main pass's RT0 format (xenos ColorRenderTargetFormat) the meshes were last drawn into,
++// -1 = none yet.
++extern "C" __declspec(dllexport) int RexWorldMeshTarget() {
++  return rex::gpu::d3d12::g_world_mesh_rt0_format.load(std::memory_order_relaxed);
++}
++
++// Photo mode: copy the next finished frame (after the look, without overlays).
++extern "C" __declspec(dllexport) void RexCaptureRequest() {
++  rex::gpu::d3d12::g_capture_requested.store(true);
++}
++
++// The captured frame, once ready: sink(rgba8, width, height, user) is called with it (then it is
++// dropped) and 1 is returned; 0 = nothing yet.
++extern "C" __declspec(dllexport) int RexCaptureTake(void (*sink)(const uint8_t*, int, int, void*),
++                                                    void* user) {
++  using namespace rex::gpu::d3d12;
++  std::lock_guard<std::mutex> lock(g_capture_mutex);
++  if (!g_capture_ready || !sink) {
++    return 0;
++  }
++  g_capture_ready = false;
++  sink(g_capture_pixels.data(), int(g_capture_w), int(g_capture_h), user);
++  std::vector<u8>().swap(g_capture_pixels);
++  return 1;
++}
++
++// Called by the game (WML set_look, photo mode). A count below 13 switches the look off.
++extern "C" __declspec(dllexport) void RexLookSettings(const float* data, int count) {
++  using namespace rex::gpu::d3d12;
++  std::lock_guard<std::mutex> lock(g_look_mutex);
++  if (data && count >= int(kLookParams)) {
++    g_look.assign(data, data + kLookParams);
++  } else {
++    g_look.clear();
++  }
++}
+-- 
+2.55.0.windows.5
+

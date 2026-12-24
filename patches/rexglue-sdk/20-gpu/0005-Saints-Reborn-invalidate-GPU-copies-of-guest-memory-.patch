@@ -1,0 +1,221 @@
+From 359c4c1196fdf7e80ebab2748c3054707c5624fd Mon Sep 17 00:00:00 2001
+From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:44:44 -0700
+Subject: [PATCH 05/14] Saints Reborn: invalidate GPU copies of guest memory
+ the CP writes
+
+Step 3c of the renderer bridge port (stage 4). The command processor
+writes guest memory itself (read pointer writeback, scratch registers,
+REG_TO_MEM, MEM_WRITE, COND_WRITE, EVENT_WRITE_SHD, occlusion sample
+counts) and v0.15 does not tell shared memory, so a GPU-side copy of such
+a page stays stale. CommandProcessor::OnHostWroteGuestMemory is called at
+each of these writes; the D3D12 driver skips ranges with no valid pages
+(SharedMemory::RangeHasNoValidPages, lock-free: fences usually land on
+pages the GPU never loaded) and otherwise drops the copies and fires the
+watches as a CPU write would (SharedMemory::InvalidateRangeWrittenByCP).
+EVENT_WRITE_EXT (screen extents, very frequent) is left out, as on v0.10.
+---
+ src/gpu/xenos/command_processor.cpp       | 10 +++++++
+ src/gpu/xenos/command_processor.h         |  7 +++++
+ src/gpu/xenos/d3d12/command_processor.cpp | 16 ++++++++++++
+ src/gpu/xenos/d3d12/command_processor.h   |  1 +
+ src/gpu/xenos/shared_memory.cpp           | 32 +++++++++++++++++++++++
+ src/gpu/xenos/shared_memory.h             | 12 +++++++++
+ 6 files changed, 78 insertions(+)
+
+diff --git a/src/gpu/xenos/command_processor.cpp b/src/gpu/xenos/command_processor.cpp
+index 683122ff..cb47a2e1 100644
+--- a/src/gpu/xenos/command_processor.cpp
++++ b/src/gpu/xenos/command_processor.cpp
+@@ -842,6 +842,7 @@ void CommandProcessor::PublishReadPointer(u32 index) {
+     return;
+   }
+   StoreReleaseHost(physical_memory_, read_ptr_writeback_ptr_, index);
++  OnHostWroteGuestMemory(read_ptr_writeback_ptr_ & kPhysicalAddressMask, sizeof(u32));
+   read_ptr_published_ = index;
+   REX_PERF_INC("pm4_read_ptr_writebacks");
+ }
+@@ -884,6 +885,7 @@ void CommandProcessor::WriteRegister(u32 index, u32 value) {
+       u32 scratch_addr = regs.values[std::to_underlying(xenos::Register::SCRATCH_ADDR)];
+       u32 mem_addr = scratch_addr + (scratch_reg * 4);
+       StoreReleaseHost(physical_memory_, mem_addr, value);
++      OnHostWroteGuestMemory(mem_addr & kPhysicalAddressMask, sizeof(u32));
+     }
+   } else {
+     switch (index) {
+@@ -1825,6 +1827,7 @@ bool CommandProcessor::ExecutePacketType3_REG_TO_MEM(memory::RingBuffer* reader,
+   mem_addr &= ~0x3;
+   reg_val = GPUSwap(reg_val, endianness);
+   StoreRelease(physical_memory_, mem_addr, reg_val);
++  OnHostWroteGuestMemory(mem_addr & kPhysicalAddressMask, sizeof(u32));
+ 
+   return true;
+ }
+@@ -1839,6 +1842,7 @@ bool CommandProcessor::ExecutePacketType3_MEM_WRITE(memory::RingBuffer* reader,
+     auto addr = write_addr & ~0x3;
+     write_data = GPUSwap(write_data, endianness);
+     StoreRelease(physical_memory_, addr, write_data);
++    OnHostWroteGuestMemory(addr & kPhysicalAddressMask, sizeof(u32));
+     write_addr += 4;
+   }
+ 
+@@ -1900,6 +1904,7 @@ bool CommandProcessor::ExecutePacketType3_COND_WRITE(memory::RingBuffer* reader,
+       write_reg_addr &= ~0x3;
+       write_data = GPUSwap(write_data, endianness);
+       StoreRelease(physical_memory_, write_reg_addr, write_data);
++      OnHostWroteGuestMemory(write_reg_addr & kPhysicalAddressMask, sizeof(u32));
+     } else {
+       WriteRegister(write_reg_addr, write_data);
+     }
+@@ -1937,6 +1942,7 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_SHD(memory::RingBuffer* re
+   address &= ~0x3;
+   data_value = GPUSwap(data_value, endianness);
+   StoreRelease(physical_memory_, address, data_value);
++  OnHostWroteGuestMemory(address & kPhysicalAddressMask, sizeof(u32));
+   return true;
+ }
+ 
+@@ -2001,6 +2007,10 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* re
+     WriteSampleCounts(*sample_counts, is_end_via_z_pass || is_end_via_z_fail
+                                           ? static_cast<u32>(fake_sample_count)
+                                           : 0);
++    OnHostWroteGuestMemory(
++        register_file_->values[std::to_underlying(xenos::Register::RB_SAMPLE_COUNT_ADDR)] &
++            kPhysicalAddressMask,
++        sizeof(DepthSampleCounts));
+   }
+ 
+   return true;
+diff --git a/src/gpu/xenos/command_processor.h b/src/gpu/xenos/command_processor.h
+index 3810a0d7..f81332d0 100644
+--- a/src/gpu/xenos/command_processor.h
++++ b/src/gpu/xenos/command_processor.h
+@@ -312,6 +312,13 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
+ 
+   u32 ExecutePrimaryBuffer(u32 start_index, u32 end_index);
+   virtual void OnPrimaryBufferEnd() {}
++  /**
++   * The command processor wrote guest memory itself (read pointer writeback, scratch registers,
++   * REG_TO_MEM, MEM_WRITE, COND_WRITE, EVENT_WRITE_SHD, sample counts): not seen by the write watch,
++   * so a driver drops its GPU-side copies of the range here.
++   */
++  virtual void OnHostWroteGuestMemory([[maybe_unused]] u32 physical_address,
++                                      [[maybe_unused]] u32 length) {}
+   void ExecuteIndirectBuffer(u32 ptr, u32 length);
+   /**
+    * Executes all packets in `reader`, skipping a dword and continuing when a packet fails instead of
+diff --git a/src/gpu/xenos/d3d12/command_processor.cpp b/src/gpu/xenos/d3d12/command_processor.cpp
+index cc942d1d..b54707cf 100644
+--- a/src/gpu/xenos/d3d12/command_processor.cpp
++++ b/src/gpu/xenos/d3d12/command_processor.cpp
+@@ -2179,6 +2179,16 @@ void D3D12CommandProcessor::OnPrimaryBufferEnd() {
+   }
+ }
+ 
++void D3D12CommandProcessor::OnHostWroteGuestMemory(u32 physical_address, u32 length) {
++  // Fence / event writes land on pages the GPU side usually holds nothing of: then there is nothing
++  // to invalidate and no watch (a watch needs valid pages), so skip the lock and the callbacks.
++  if (!shared_memory_ || !length ||
++      shared_memory_->RangeHasNoValidPages(physical_address, length)) {
++    return;
++  }
++  shared_memory_->InvalidateRangeWrittenByCP(physical_address, length);
++}
++
+ Shader* D3D12CommandProcessor::LoadShader(xenos::ShaderType shader_type, u32 guest_address,
+                                           const u32* host_address, u32 dword_count) {
+   Shader* shader = pipeline_cache_->LoadShader(shader_type, host_address, dword_count);
+@@ -4859,6 +4869,12 @@ void D3D12CommandProcessor::WriteGuestOcclusionResult(xenos::DepthSampleCounts*
+   }
+   u32 clamped = samples > static_cast<u64>(UINT32_MAX) ? UINT32_MAX : static_cast<u32>(samples);
+   WriteSampleCounts(*sample_counts, clamped);
++  static const u8* const physical_base = GetPhysicalForRead(physical_memory_, 0, 1);
++  if (physical_base) {
++    OnHostWroteGuestMemory(
++        static_cast<u32>(reinterpret_cast<const u8*>(sample_counts) - physical_base),
++        sizeof(*sample_counts));
++  }
+ }
+ 
+ void D3D12CommandProcessor::WriteGammaRampSRV(bool is_pwl,
+diff --git a/src/gpu/xenos/d3d12/command_processor.h b/src/gpu/xenos/d3d12/command_processor.h
+index ee5c81ce..589b38f7 100644
+--- a/src/gpu/xenos/d3d12/command_processor.h
++++ b/src/gpu/xenos/d3d12/command_processor.h
+@@ -233,6 +233,7 @@ class D3D12CommandProcessor : public CommandProcessor {
+   void IssueSwap(u32 frontbuffer_ptr, u32 frontbuffer_width, u32 frontbuffer_height) override;
+ 
+   void OnPrimaryBufferEnd() override;
++  void OnHostWroteGuestMemory(u32 physical_address, u32 length) override;
+ 
+   Shader* LoadShader(xenos::ShaderType shader_type, u32 guest_address, const u32* host_address,
+                      u32 dword_count) override;
+diff --git a/src/gpu/xenos/shared_memory.cpp b/src/gpu/xenos/shared_memory.cpp
+index 480c0c6c..190996d8 100644
+--- a/src/gpu/xenos/shared_memory.cpp
++++ b/src/gpu/xenos/shared_memory.cpp
+@@ -301,6 +301,38 @@ bool SharedMemory::IsRangeValid(const ScopeGuard&, u32 start, u32 length) const
+   return true;
+ }
+ 
++bool SharedMemory::RangeHasNoValidPages(u32 start, u32 length) const {
++  if (!length || start >= kBufferSize) {
++    return true;
++  }
++  length = std::min(length, kBufferSize - start);
++  u32 page_first = start >> page_size_log2_;
++  u32 page_last = (start + length - 1) >> page_size_log2_;
++  u32 block_first = page_first >> 6;
++  u32 block_last = page_last >> 6;
++  for (u32 i = block_first; i <= block_last; ++i) {
++    u64 range_bits = UINT64_MAX;
++    if (i == block_first) {
++      range_bits &= ~((static_cast<u64>(1) << (page_first & 63)) - 1);
++    }
++    if (i == block_last && (page_last & 63) != 63) {
++      range_bits &= (static_cast<u64>(1) << ((page_last & 63) + 1)) - 1;
++    }
++    // Only the GPU thread sets bits; a racing change is fine (see the header).
++    u64 valid = std::atomic_ref<u64>(const_cast<u64&>(system_page_flags_valid_[i]))
++                    .load(std::memory_order_relaxed);
++    if (valid & range_bits) {
++      return false;
++    }
++  }
++  return true;
++}
++
++void SharedMemory::InvalidateRangeWrittenByCP(u32 start, u32 length) {
++  auto lock = AcquireLock();
++  OnPhysicalWrite(PhysicalRange{start, length}, true);
++}
++
+ bool SharedMemory::AreAllPagesValidUnlocked(u32 start, u32 length) {
+   u32 page_first = start >> page_size_log2_;
+   u32 page_last = (start + length - 1) >> page_size_log2_;
+diff --git a/src/gpu/xenos/shared_memory.h b/src/gpu/xenos/shared_memory.h
+index dd153091..997865cb 100644
+--- a/src/gpu/xenos/shared_memory.h
++++ b/src/gpu/xenos/shared_memory.h
+@@ -130,6 +130,18 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
+    */
+   bool IsRangeValid(const ScopeGuard& lock, u32 start, u32 length) const;
+ 
++  /**
++   * Whether no page of the range holds valid GPU-side data. Lock-free (the bits may change right
++   * after), for skipping invalidations of ranges the GPU side has never loaded.
++   */
++  bool RangeHasNoValidPages(u32 start, u32 length) const;
++
++  /**
++   * The command processor wrote this range of guest memory itself (fences, register readbacks):
++   * drops the GPU-side copies of it and fires the watches, as a CPU write would.
++   */
++  void InvalidateRangeWrittenByCP(u32 start, u32 length);
++
+  protected:
+   SharedMemory(IPhysicalMemory& memory, IPhysicalWriteWatch& watch);
+   /** Implementations call it from their initialization. */
+-- 
+2.55.0.windows.5
+

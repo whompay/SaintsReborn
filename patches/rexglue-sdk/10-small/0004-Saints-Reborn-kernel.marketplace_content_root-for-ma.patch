@@ -1,0 +1,262 @@
+From 0688ebbb649ed33e2828082d31f9350f8a8c58a0 Mon Sep 17 00:00:00 2001
+From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 20:28:10 -0700
+Subject: [PATCH 4/6] Saints Reborn: kernel.marketplace_content_root for map
+ packs
+
+Port of the v0.10 patch's map-pack content root and its logging
+(src/system/xam/content_manager.cpp, xam_content.cpp, xboxkrnl_io.cpp).
+Saints Reborn's multiplayer map packs ship as plain folders in a "maps"
+folder next to the exe. v0.15 keeps Marketplace content under
+app.user_root/0000000000000000/<TitleID>/00000002, and InstallContent only
+takes STFS/SVOD package files, so neither does the job.
+
+v0.10 hard-coded <exe folder>/maps. Here it is a setting, empty by
+default (upstream behaviour unchanged); the project sets it. When set,
+the running title's Marketplace content is the subfolders of that folder,
+listed once (for xuid 0) instead of once per profile and once shared.
+
+A relative root is relative to the working directory (documented); use
+an absolute path.
+
+Logs, as on v0.10: "Map packs: N in <root> (names)" for a listing and
+"Map packs: <path> mounted as <root>:" (both only while the setting is
+set), "Map packs: XamContentCreate ...", and "Map packs: open <path> ->
+ok/not found" for every file opened under an srbundleN: root.
+
+Not ported: the X_ERROR_SUCCESS fix in ListContent (upstream ee20900e;
+v0.15 returns Result there), and the VFS RegisterOverlayDevice hunk
+(v0.15 has IFileSystem::AddVFSOverlay and title.game_vfs_overlay).
+---
+ .../pages/filesystem/folders-and-storage.md   |  2 +-
+ docs/site/pages/reference/cvars.md            |  1 +
+ include/rex/kernel/kernel_settings.h          |  8 ++++
+ src/kernel/xboxkrnl/xboxkrnl_io.cpp           |  6 +++
+ src/xam/content_manager.cpp                   | 38 +++++++++++++++++++
+ src/xam/xam_content.cpp                       |  5 +++
+ src/xam/xam_module.cpp                        |  6 +++
+ src/xam/xam_module.h                          |  3 ++
+ tests/unit/kernel/setting_keys_test.cpp       |  1 +
+ 9 files changed, 69 insertions(+), 1 deletion(-)
+
+diff --git a/docs/site/pages/filesystem/folders-and-storage.md b/docs/site/pages/filesystem/folders-and-storage.md
+index b52ab5d0..6de31a2e 100644
+--- a/docs/site/pages/filesystem/folders-and-storage.md
++++ b/docs/site/pages/filesystem/folders-and-storage.md
+@@ -87,7 +87,7 @@ The parts in angle brackets are filled in for each item:
+ The default profile has the name `User` and the XUID `B13EBABEBABEBABE`. A saved game named `save0` of that profile, for a game with the title ID `12345678`, is at `B13EBABEBABEBABE/12345678/00000001/save0` under `app.user_root`.
+ 
+ - A content package that the game creates is a folder on the host. The files that the game writes into the package are plain files in that folder.
+-- Marketplace content (DLC) belongs to no profile, and its XUID folder is `0000000000000000`.
++- Marketplace content (DLC) belongs to no profile, and its XUID folder is `0000000000000000`. When `kernel.marketplace_content_root` is set, the running game's Marketplace content is the subfolders of that folder instead, listed once for every profile. Use an absolute path: a relative one is relative to the working directory.
+ - Folder names under `app.user_root` match without regard to case. When a folder exists whose name differs from a content package or achievement path only in case, the SDK uses that folder.
+ 
+ Use an absolute `app.user_root`. With a relative one, content packages and profile data resolve it once, against the working directory when the game loads, and achievement state and the console overlay history resolve it at each file open. A program that changes its working directory then splits its files across two folders.
+diff --git a/docs/site/pages/reference/cvars.md b/docs/site/pages/reference/cvars.md
+index 5569c364..7add6674 100644
+--- a/docs/site/pages/reference/cvars.md
++++ b/docs/site/pages/reference/cvars.md
+@@ -386,6 +386,7 @@ These settings exist while the `rexkernel` SDK module is connected. Declared by
+ | `kernel.user_language` | `u32` | `1` | locked in game | Language that the game reads, as an XLanguage ID. When 0, the game reads the language of the host. |
+ | `kernel.user_country` | `u32` | `103` | locked in game | Country code that the game reads from the console configuration. |
+ | `kernel.license_mask` | `u32` | `0` | locked in game | The license bits that `XamContentGetLicenseMask` returns to the game, combined with OR. |
++| `kernel.marketplace_content_root` | `path` | `""` | locked in game | Folder whose subfolders are the running game's Marketplace content (DLC), shared by every profile. When empty, the content is under `app.user_root`. A relative path is relative to the working directory. |
+ | `kernel.command_line` | `string` | `""` | locked in game | Command line arguments that the game sees after `default.xex`. |
+ | `kernel.debug_text_encoding` | `string` | `"utf8"` |  | Encoding of the narrow [debug text of the title](../runtime/kernel.md#debug-text-of-the-title), `utf8` or `shift_jis`. |
+ 
+diff --git a/include/rex/kernel/kernel_settings.h b/include/rex/kernel/kernel_settings.h
+index 3b197e25..5b79fed1 100644
+--- a/include/rex/kernel/kernel_settings.h
++++ b/include/rex/kernel/kernel_settings.h
+@@ -10,6 +10,7 @@
+ 
+ #pragma once
+ 
++#include <filesystem>
+ #include <string>
+ 
+ #include <rex/platform.h>
+@@ -25,6 +26,13 @@ class REX_KERNEL_API KernelSettings final : public SettingOwner {
+               kLockedInGame);
+   REX_SETTING(u32, user_country, 103, "Console country code", kLockedInGame);
+   REX_SETTING(u32, license_mask, 0, "Content license mask", kLockedInGame);
++  // Saints Reborn (v0.10 patch, content_manager.cpp): map packs ship as
++  // folders in a "maps" folder next to the exe, not under app.user_root.
++  REX_SETTING(std::filesystem::path, marketplace_content_root, "",
++              "Folder whose subfolders are the running title's Marketplace content (DLC), shared "
++              "by every profile. When empty, the content is under app.user_root. A relative "
++              "path is relative to the working directory",
++              kLockedInGame);
+   REX_SETTING(std::string, command_line, "", "Arguments the title sees after default.xex",
+               kLockedInGame);
+   REX_SETTING(std::string, debug_text_encoding, "utf8",
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_io.cpp b/src/kernel/xboxkrnl/xboxkrnl_io.cpp
+index b670ad67..8a516f96 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_io.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_io.cpp
+@@ -242,6 +242,12 @@ u32 NtCreateFile_entry(MappedU32 handle_out, u32 desired_access,
+   }
+ 
+   *handle_out = handle;
++  // Saints Reborn (v0.10 patch, xboxkrnl_io.cpp): log every file the game
++  // opens in a map pack (mounted as srbundleN:), found or not, so a pack's
++  // missing files show in the log.
++  if (target_path.find("srbundle") != std::string::npos) {
++    REXKRNL_INFO("Map packs: open {} -> {}", target_path, XSUCCEEDED(result) ? "ok" : "not found");
++  }
+   if (XFAILED(result)) {
+     REXKRNL_WARN(
+         "NtCreateFile failed "
+diff --git a/src/xam/content_manager.cpp b/src/xam/content_manager.cpp
+index d98e0d05..24dfc305 100644
+--- a/src/xam/content_manager.cpp
++++ b/src/xam/content_manager.cpp
+@@ -40,6 +40,7 @@
+ #include <rex/kernel/object/object.h>
+ 
+ #include "xam/content_manager.h"
++#include "xam/xam_module.h"
+ #include <rex/kernel/types/xex.h>
+ #include <rex/xam/title_lifecycle.h>
+ #include <rex/filesystem/file_system_factory.h>
+@@ -113,6 +114,17 @@ namespace {
+ 
+ constexpr std::string_view kGameUserContentDirName = "profile";
+ 
++// Saints Reborn (v0.10 patch, content_manager.cpp): the folder of the running
++// title's Marketplace content, from kernel.marketplace_content_root. Saints
++// Reborn's map packs live in the "maps" folder next to the exe; every folder
++// in it is one package, which the game mounts (srbundle0:, srbundle1: ...)
++// to read its multiplayer_levels_extra.xtbl, <language>_strings.txt and map
++// files. Empty: the usual place under app.user_root.
++std::filesystem::path MarketplaceContentRoot() {
++  const Setting<std::filesystem::path>* root = GetXAMSettings().marketplace_content_root;
++  return root ? root->Get() : std::filesystem::path();
++}
++
+ }  // namespace
+ 
+ ContentManager::ContentManager(const XAMTitle& title, rex::xam::UserProfile& user_profile)
+@@ -126,6 +138,12 @@ std::filesystem::path ContentManager::ResolvePackageRoot(u64 xuid,
+   if (title_id == kernel::kRunningTitleID) {
+     title_id = this->GetTitleID();
+   }
++  if (content_type == rex::kernel::XContentType::kMarketplaceContent &&
++      title_id == this->GetTitleID()) {
++    if (std::filesystem::path root = MarketplaceContentRoot(); !root.empty()) {
++      return root;
++    }
++  }
+   auto xuid_str = std::format("{:016X}", xuid);
+   auto title_id_str = std::format("{:08X}", title_id);
+   auto content_type_str = std::format("{:08X}", static_cast<u32>(content_type));
+@@ -183,6 +201,14 @@ std::vector<kernel::XCONTENT_AGGREGATE_DATA> ContentManager::ListContent(
+     title_id = this->GetTitleID();
+   }
+ 
++  // A Marketplace content root is shared by every profile: list it once, for
++  // xuid 0 (XAM asks for the signed in profile and then for shared content).
++  const bool map_packs = content_type == rex::kernel::XContentType::kMarketplaceContent &&
++                         title_id == this->GetTitleID() && !MarketplaceContentRoot().empty();
++  if (map_packs && xuid != 0) {
++    return result;
++  }
++
+   WaitForInstalls();
+   auto package_root = ResolvePackageRoot(xuid, content_type, title_id);
+   std::error_code ec;
+@@ -218,6 +244,14 @@ std::vector<kernel::XCONTENT_AGGREGATE_DATA> ContentManager::ListContent(
+     REXSYS_WARN("content listing of '{}' stopped, {}", rex::string::PathToUTF8(package_root),
+                 list_ec.message());
+   }
++  if (map_packs) {
++    std::string names;
++    for (const auto& data : result) {
++      names += (names.empty() ? "" : ", ") + data.GetFileName();
++    }
++    REXSYS_INFO("Map packs: {} in {} ({})", result.size(), rex::string::PathToUTF8(package_root),
++                names);
++  }
+ 
+   return result;
+ }
+@@ -385,6 +419,10 @@ Result<u32> ContentManager::OpenContent(const std::string_view root_name, u64 xu
+   if (!package) {
+     return Err<u32>(kernel::XResultError(kernel::X_ERROR_FILE_NOT_FOUND));
+   }
++  if (data.content_type == rex::kernel::XContentType::kMarketplaceContent &&
++      title_id == this->GetTitleID() && !MarketplaceContentRoot().empty()) {
++    REXSYS_INFO("Map packs: {} mounted as {}:", rex::string::PathToUTF8(package_path), root_name);
++  }
+   package->LoadPackageLicenseMask(ResolveHeaderPathFor(xuid, data));
+   const u32 license = package->GetPackageLicense();
+ 
+diff --git a/src/xam/xam_content.cpp b/src/xam/xam_content.cpp
+index 5f7d19b5..0a775630 100644
+--- a/src/xam/xam_content.cpp
++++ b/src/xam/xam_content.cpp
+@@ -248,6 +248,11 @@ u32 CreateAndMountContent(MappedString root_name, MappedVoid content_data_ptr,
+       *disposition_ptr = static_cast<u32>(disposition);
+     }
+ 
++    // Saints Reborn (v0.10 patch, xam_content.cpp): map packs show in the log.
++    if (content_data.content_type == rex::kernel::XContentType::kMarketplaceContent) {
++      REXXAM_INFO("Map packs: XamContentCreate {}: '{}' flags {:X} -> {:X}", root_name,
++                  content_data.GetFileName(), flags, result);
++    }
+     extended_error = kernel::XHRESULTFromWin32(result);
+     length = static_cast<u32>(disposition);
+     return result;
+diff --git a/src/xam/xam_module.cpp b/src/xam/xam_module.cpp
+index b5db4733..6845bcbf 100644
+--- a/src/xam/xam_module.cpp
++++ b/src/xam/xam_module.cpp
+@@ -83,6 +83,12 @@ Result<void> XAMModule::Init() {
+     return Err(license_mask.error());
+   }
+   found.license_mask = *license_mask;
++  auto marketplace_content_root =
++      FindSetting<std::filesystem::path>(*settings_, "kernel.marketplace_content_root");
++  if (!marketplace_content_root) {
++    return Err(marketplace_content_root.error());
++  }
++  found.marketplace_content_root = *marketplace_content_root;
+   g_settings = found;
+   return {};
+ }
+diff --git a/src/xam/xam_module.h b/src/xam/xam_module.h
+index 0da27424..d7ab8732 100644
+--- a/src/xam/xam_module.h
++++ b/src/xam/xam_module.h
+@@ -11,6 +11,7 @@
+ 
+ #pragma once
+ 
++#include <filesystem>
+ #include <span>
+ #include <string_view>
+ 
+@@ -34,6 +35,8 @@ struct XAMSettings {
+   Setting<bool>* headless = nullptr;    /**< System dialogs return immediately without showing. */
+   Setting<u32>* user_country = nullptr; /**< Console country code. */
+   Setting<u32>* license_mask = nullptr; /**< Content license mask. */
++  /** Folder of the running title's Marketplace content, empty for the user_root layout. */
++  Setting<std::filesystem::path>* marketplace_content_root = nullptr;
+ };
+ 
+ /** Returns the settings the XAM exports read. */
+diff --git a/tests/unit/kernel/setting_keys_test.cpp b/tests/unit/kernel/setting_keys_test.cpp
+index 23889c19..4f93a3d8 100644
+--- a/tests/unit/kernel/setting_keys_test.cpp
++++ b/tests/unit/kernel/setting_keys_test.cpp
+@@ -78,6 +78,7 @@ constexpr Expected kSettings[] = {
+     {"kernel.user_language", "1"},
+     {"kernel.user_country", "103"},
+     {"kernel.license_mask", "0"},
++    {"kernel.marketplace_content_root", ""},
+     {"kernel.command_line", ""},
+     {"log.level", "info"},
+     {"log.flush_level", "warn"},
+-- 
+2.55.0.windows.5
+

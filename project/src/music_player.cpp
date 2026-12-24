@@ -19,7 +19,9 @@
 // From SR Tweak Menu 2.6.6's music fix (itsMJQ), moved into the game. Turned
 // off by itself if the runtime ever plays playlists on its own.
 
+#include "physical_ext.h"
 #include "saintsrow_config.h"
+#include "sr_call_frame.h"
 #include "saintsrow_init.h"
 
 #include <algorithm>
@@ -28,9 +30,7 @@
 #include <mutex>
 #include <string>
 
-#include <rex/hook.h>
-#include <rex/logging.h>
-#include <rex/ppc/function.h>
+#include <rex/logging/log_category.h>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -91,11 +91,11 @@ bool ImageHas(HMODULE module, const char* needle) {
   return false;
 }
 
-// On while the runtime's XMP player is the stub (its warning text is in
-// rexruntime.dll).
+// On while the SDK's XMP player is the stub (its warning text is in
+// rexxam.dll).
 bool Active() {
   if (g_active < 0) {
-    g_active = ImageHas(GetModuleHandleW(L"rexruntime.dll"), "Playlist playback not supported") ? 1 : 0;
+    g_active = ImageHas(GetModuleHandleW(L"rexxam.dll"), "Playlist playback") ? 1 : 0;
     REXLOG_INFO("Music: {}", g_active ? "MP3 player on Windows MCI (the runtime's player is a stub)"
                                       : "the runtime plays music itself; the MCI player stays off");
   }
@@ -111,9 +111,14 @@ std::wstring GameFolder() {
   return dir + L"\\game\\";
 }
 
+// The end of the guest addresses a song pointer may have: the physical views up
+// to 0xC0000000, or 0xE0000000 with the second physical block (runtime.physical_ext),
+// where the game's pools may sit.
+uint32_t GuestLimit() { return sr::SecondBlockMapped() ? 0xE0000000u : 0xC0000000u; }
+
 // A guest UTF-16 (big-endian) path GAME:\data\... as a file in the game folder.
 std::wstring HostPath(uint8_t* base, uint32_t guest) {
-  if (guest < 0x10000u || guest >= 0xC0000000u) return {};
+  if (guest < 0x10000u || guest >= GuestLimit()) return {};
   std::wstring text;
   for (uint32_t i = 0; i < 512; ++i) {
     const uint16_t c = PPC_LOAD_U16(guest + i * 2);
@@ -193,7 +198,7 @@ PPC_FUNC(sub_826595E0) {
   {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     const uint32_t songs = ctx.r4.u32, count = ctx.r5.u32;
-    if (Active() && songs >= 0x10000u && songs < 0xC0000000u && count > 0 && count < 4096)
+    if (Active() && songs >= 0x10000u && songs < GuestLimit() && count > 0 && count < 4096)
       g_next_song = HostPath(base, PPC_LOAD_U32(songs));
   }
   __imp__sub_826595E0(ctx, base);
@@ -266,7 +271,7 @@ void MusicUpdate(PPCContext& ctx, uint8_t* base) {
   // it picks and starts the next song.
   const uint32_t state = PPC_LOAD_U32(kMp3State);
   if (state == 0) PPC_STORE_U32(kMp3State, 1);
-  rex::CallFrame frame(ctx);
+  sr::CallFrame frame(ctx);
   frame.ctx.r3.u64 = kPlayerState;
   frame.ctx.r4.u64 = 0;
   sub_82217118(frame.ctx, base);

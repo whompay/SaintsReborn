@@ -3121,7 +3121,7 @@ request+80)`), so a buffer smaller than `Slot_size` needs both guards below.
   the car form relayed as on foot.
 
 **Player cap and appearance fixes** (research: notes/coop-3/appearance_feedback_research.md, mjq_fixes_a_notes.md).
-- *The player cap* (mod.ini `max_players`, 8). `Session::MaxPlayers`: the session host refuses a join once the
+- *The player cap* (mod.ini `max_players`, 12; 8 before SDK v0.15). `Session::MaxPlayers`: the session host refuses a join once the
   players and the slots waiting for a re-link reach it, with the existing `kJoinDeny` ("the session is full (N players,
   the session host's mod.ini max_players)"; the joiner's notice `Co-op: couldn't join - ...`). `kJoinOk` carries the
   host's cap after the names (part of protocol 13), so a client's player list shows `CO-OP n/N` (`SessionMax`). The
@@ -3240,7 +3240,7 @@ a protocol 12 build is refused at join.
   before its action, the line to its target only).
 
 *Settings* (mod.ini)
-- `max_players = 8` (the line missing is 8; 2-12; the session host's counts): the player cap above.
+- `max_players = 12` (the line missing is 12; 2-12; the session host's counts): the player cap above.
 - `emote_sets = 1` (the line missing is 1): the emote's set and the held tracks above. `0`: no set sent or borrowed,
   only emotes in the character's own set show (and file emotes' held tracks stay, as before).
 - `voice_sync = 1` (the line missing is 1): voice lines above. `0`: none sent or said here, other players' characters

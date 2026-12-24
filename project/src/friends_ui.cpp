@@ -13,6 +13,8 @@
 // (SrFriendsSnapshot: the same XUIDs the game's friends enumerator uses);
 // Enter on a friend presses action 0 for them.
 #include "saintsrow_config.h"
+#include "exports.h"
+#include "sr_runtime.h"
 #include "saintsrow_init.h"
 
 #include "chat.h"
@@ -23,9 +25,8 @@
 #include <string>
 #include <vector>
 
-#include <rex/logging.h>
-#include <rex/ppc/function.h>
-#include <rex/system/kernel_state.h>
+#include <rex/kernel/object/notification_broadcaster.h>
+#include <rex/logging/log_category.h>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -33,7 +34,7 @@
 
 namespace {
 
-uint8_t* Host(uint8_t* base, uint32_t a) { return base + a + (a >= 0xE0000000u ? 0x1000u : 0u); }
+uint8_t* Host(uint8_t* base, uint32_t a) { return base + a + SrHostOffset(a); }
 void W32(uint8_t* base, uint32_t a, uint32_t v) {
   const uint32_t be = __builtin_bswap32(v);
   std::memcpy(Host(base, a), &be, 4);
@@ -72,7 +73,7 @@ std::vector<Friend> Friends() {
   std::vector<Friend> out;
 #ifdef _WIN32
   using Fn = int (*)(char*, int);
-  HMODULE m = GetModuleHandleW(L"rexruntime.dll");
+  HMODULE m = GetModuleHandleW(nullptr);
   const Fn fn = m ? reinterpret_cast<Fn>(GetProcAddress(m, "SrFriendsSnapshot")) : nullptr;
   if (!fn) return out;
   std::vector<char> buf(64 * 1024);
@@ -110,32 +111,38 @@ constexpr uint32_t kUserIndex = 0x827ADEC2u;  // signed byte: the signed-in play
 
 }  // namespace
 
+namespace {
+
 // XCustomSetAction(index, text, flags): an action on the Guide's player card.
-PPC_FUNC_IMPL(__imp__XCustomSetAction) {
-  const uint32_t index = ctx.r3.u32;
-  const std::string text = ReadWide(base, ctx.r4.u32);
+u32 CustomSetAction(u32 index, u32 text_address, u32 flags) {
+  (void)flags;
+  uint8_t* base = sr::GuestBase();
+  const std::string text = ReadWide(base, text_address);
   if (index < 4) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_action[index] != text) REXLOG_INFO("Friends UI: player card action {} = \"{}\"", index, text);
     g_action[index] = text;
   }
-  ctx.r3.u64 = 0;
+  return 0;
 }
 
 // XCustomGetLastActionPress(&user, &action, &xuid) -> TRUE once per press.
-PPC_FUNC_IMPL(__imp__XCustomGetLastActionPress) {
+u32 CustomGetLastActionPress(u32 user_out, u32 action_out, u32 xuid_out) {
   std::lock_guard<std::mutex> lock(g_mutex);
-  if (!g_pressed) {
-    ctx.r3.u64 = 0;
-    return;
-  }
+  if (!g_pressed) return 0;
   g_pressed = false;
-  if (ctx.r3.u32) W32(base, ctx.r3.u32, g_press_user);
-  if (ctx.r4.u32) W32(base, ctx.r4.u32, g_press_action);
-  if (ctx.r5.u32) W64(base, ctx.r5.u32, g_press_xuid);
+  uint8_t* base = sr::GuestBase();
+  if (user_out) W32(base, user_out, g_press_user);
+  if (action_out) W32(base, action_out, g_press_action);
+  if (xuid_out) W64(base, xuid_out, g_press_xuid);
   REXLOG_INFO("Friends UI: action {} pressed for {:016X}", g_press_action, g_press_xuid);
-  ctx.r3.u64 = 1;
+  return 1;
 }
+
+}  // namespace
+
+REX_EXPORT(__imp__XCustomSetAction, CustomSetAction)
+REX_EXPORT(__imp__XCustomGetLastActionPress, CustomGetLastActionPress)
 
 // XamShowFriendsUI(user) wrapper -> the friends picker.
 PPC_FUNC(sub_827172F8) {
@@ -166,7 +173,7 @@ PPC_FUNC(sub_827172F8) {
     // notification loop (sub_8235DEB8) calls XCustomGetLastActionPress on
     // XN_CUSTOM_ACTIONPRESSED (0x06000003). Without it the choice was never
     // picked up and no gang invite was ever sent.
-    if (auto* ks = REX_KERNEL_STATE()) ks->BroadcastNotification(0x06000003u, 0);
+    if (auto* runtime = REX_RUNTIME()) runtime->GetNotificationBroadcaster().BroadcastNotification(0x06000003u, 0);
   });
   ctx.r3.u64 = 0;
 }

@@ -1,6 +1,10 @@
-// On-screen frame rate counter (F1): plain text in the top-left corner.
+// On-screen frame rate counter (F1): plain text in the top-left corner, and
+// the port's other text over the game (mod text, chat, notices, photo mode
+// panel, World Studio gizmo, mod beams). Each is an ImGui dialog of the SDK's
+// UI system, drawn over every presented frame.
 
 #include "fps_overlay.h"
+#include "photo_mode.h"
 #include "chat.h"
 #include "wml/mod_loader.h"
 #include "world_studio_bridge.h"
@@ -16,13 +20,8 @@
 
 #include <imgui.h>
 
-#include <rex/logging.h>
-#include <rex/ui/graphics_provider.h>
-#include <rex/ui/imgui_dialog.h>
-#include <rex/ui/imgui_drawer.h>
-#include <rex/ui/immediate_drawer.h>
-#include <rex/ui/presenter.h>
-#include <rex/ui/window.h>
+#include <rex/logging/log_category.h>
+#include <rex/ui/ui_system.h>
 
 namespace sr {
 
@@ -31,8 +30,19 @@ std::atomic<uint64_t> g_game_frames{0};
 namespace {
 
 ImFont* g_font = nullptr;
+ImFont* g_font_hud = nullptr;  // Photo mode panel title: a heavy condensed face (Impact / Bahnschrift)
 
 void SetupFont(ImFontAtlas* atlas) {
+  if (g_font) return;
+  {
+    std::error_code ec;
+    for (const char* path : {"C:\\Windows\\Fonts\\impact.ttf", "C:\\Windows\\Fonts\\bahnschrift.ttf"}) {
+      if (std::filesystem::exists(path, ec)) {
+        g_font_hud = atlas->AddFontFromFileTTF(path, 64.0f);
+        if (g_font_hud) break;
+      }
+    }
+  }
   // A bold system font if there is one; ImGui's built-in font otherwise.
   const char* candidates[] = {
       "C:\\Windows\\Fonts\\segoeuib.ttf",
@@ -47,15 +57,14 @@ void SetupFont(ImFontAtlas* atlas) {
   }
 }
 
-class FpsDialog : public rex::ui::ImGuiDialog {
+class FpsDialog : public rex::ui::DialogBase {
  public:
-  explicit FpsDialog(rex::ui::ImGuiDrawer* drawer)
-      : ImGuiDialog(drawer),
-        last_time_(std::chrono::steady_clock::now()),
+  FpsDialog()
+      : last_time_(std::chrono::steady_clock::now()),
         last_frames_(g_game_frames.load(std::memory_order_relaxed)) {}
 
- protected:
-  void OnDraw(ImGuiIO& io) override {
+  bool Draw(ImGuiIO& io) override {
+    if (sr::photo::Active()) return true;  // photo mode: nothing but its own panel
     auto now = std::chrono::steady_clock::now();
     double elapsed = std::chrono::duration<double>(now - last_time_).count();
     if (elapsed >= 0.5) {
@@ -81,6 +90,7 @@ class FpsDialog : public rex::ui::ImGuiDialog {
     draw_list->AddText(font, size, ImVec2(pos.x + shadow, pos.y + shadow),
                        IM_COL32(0, 0, 0, 200), text);
     draw_list->AddText(font, size, pos, IM_COL32(255, 255, 255, 255), text);
+    return true;
   }
 
  private:
@@ -90,17 +100,15 @@ class FpsDialog : public rex::ui::ImGuiDialog {
 };
 
 // Shows "FPS cap: N" for two seconds after F10.
-class NoticeDialog : public rex::ui::ImGuiDialog {
+class NoticeDialog : public rex::ui::DialogBase {
  public:
-  explicit NoticeDialog(rex::ui::ImGuiDrawer* drawer) : ImGuiDialog(drawer) {}
   void Show(int cap) {
     cap_ = cap;
     until_ = std::chrono::steady_clock::now() + std::chrono::seconds(2);
   }
 
- protected:
-  void OnDraw(ImGuiIO& io) override {
-    if (std::chrono::steady_clock::now() >= until_) return;
+  bool Draw(ImGuiIO& io) override {
+    if (std::chrono::steady_clock::now() >= until_) return true;
     char text[32];
     if (cap_) std::snprintf(text, sizeof(text), "FPS cap: %d", cap_);
     else std::snprintf(text, sizeof(text), "FPS cap: off");
@@ -113,6 +121,7 @@ class NoticeDialog : public rex::ui::ImGuiDialog {
     draw_list->AddText(font, size, ImVec2(pos.x + shadow, pos.y + shadow),
                        IM_COL32(0, 0, 0, 200), text);
     draw_list->AddText(font, size, pos, IM_COL32(255, 220, 80, 255), text);
+    return true;
   }
 
  private:
@@ -281,18 +290,96 @@ void DrawOnlineNotice(ImGuiIO& io) {
                     col(150, 70, 205, 255));
 }
 
-// Text native mods show over the game (WML overlay_text), always drawn.
-class ModTextDialog : public rex::ui::ImGuiDialog {
- public:
-  explicit ModTextDialog(rex::ui::ImGuiDrawer* drawer) : ImGuiDialog(drawer) {}
+// Photo mode (photo_mode.cpp): a dark panel on the left - title, the rows (value and a slider
+// bar, the chosen row in the game's yellow), the controls at the bottom; a white flash when a
+// photo is taken, notices at the bottom. None of it is in the saved photo (captured before overlays).
+void DrawPhotoMode(ImGuiIO& io, const sr::photo::Panel& ph) {
+  const float W = io.DisplaySize.x, H = io.DisplaySize.y;
+  const float s = std::max(0.75f, H / 1080.0f);
+  ImFont* font = g_font ? g_font : ImGui::GetFont();
+  ImFont* big = g_font_hud ? g_font_hud : font;
+  ImDrawList* dl = ImGui::GetForegroundDrawList();
+  if (ph.flash > 0.0f) dl->AddRectFilled(ImVec2(0, 0), ImVec2(W, H), IM_COL32(255, 255, 255, int(170 * ph.flash)));
+  if (ph.show) {
+    const float pad = 20 * s, row_h = 38 * s, size = 24 * s, sm = 18 * s, title = 44 * s;
+    const float w = 470 * s;
+    const char* help1 = ph.keyboard ? "WASD move   Mouse look   Q / E down / up   Shift fast   Ctrl slow"
+                                    : "LS move   RS look   LT / RT down / up   LS click fast";
+    const char* help2 = ph.keyboard ? "Arrows choose / change   Enter photo   H hide   R reset   Esc exit"
+                                    : "D-pad choose / change   A photo   Y hide   B exit";
+    const float h = pad * 2 + title * 1.15f + row_h * float(ph.rows.size()) + sm * 3.4f;
+    const ImVec2 p0(40 * s, std::max(20 * s, (H - h) * 0.5f)), p1(p0.x + w, p0.y + h);
+    dl->AddRectFilled(p0, p1, IM_COL32(12, 8, 18, 215), 8 * s);
+    dl->AddRect(p0, p1, IM_COL32(150, 90, 200, 230), 8 * s, 0, 2 * s);
+    float y = p0.y + pad;
+    dl->AddText(big, title, ImVec2(p0.x + pad + 2 * s, y + 2 * s), IM_COL32(0, 0, 0, 200), "PHOTO MODE");
+    dl->AddText(big, title, ImVec2(p0.x + pad, y), IM_COL32(255, 210, 60, 255), "PHOTO MODE");
+    y += title * 1.15f;
+    const float bar_w = 120 * s, bar_h = 6 * s;
+    for (size_t i = 0; i < ph.rows.size(); ++i) {
+      const auto& r = ph.rows[i];
+      const bool on = int(i) == ph.selected;
+      if (on) dl->AddRectFilled(ImVec2(p0.x + pad * 0.5f, y), ImVec2(p1.x - pad * 0.5f, y + row_h * 0.92f), IM_COL32(230, 180, 40, 255), 4 * s);
+      const ImU32 text = on ? IM_COL32(15, 10, 5, 255) : IM_COL32(240, 240, 240, 255);
+      const ImU32 dim = on ? IM_COL32(60, 40, 10, 255) : IM_COL32(170, 170, 180, 255);
+      const float ty = y + (row_h * 0.92f - size) * 0.5f;
+      if (r.action) {
+        const ImVec2 e = font->CalcTextSizeA(size, FLT_MAX, 0, r.name.c_str());
+        dl->AddText(font, size, ImVec2(p0.x + (w - e.x) * 0.5f, ty), text, r.name.c_str());
+      } else {
+        dl->AddText(font, size, ImVec2(p0.x + pad, ty), text, r.name.c_str());
+        const ImVec2 e = font->CalcTextSizeA(size, FLT_MAX, 0, r.value.c_str());
+        const float vx = p1.x - pad - e.x;
+        dl->AddText(font, size, ImVec2(vx, ty), text, r.value.c_str());
+        if (r.fill >= 0.0f) {
+          const float bx1 = p1.x - pad - 95 * s, bx0 = bx1 - bar_w, by = y + row_h * 0.46f - bar_h * 0.5f;
+          dl->AddRectFilled(ImVec2(bx0, by), ImVec2(bx1, by + bar_h), on ? IM_COL32(120, 80, 10, 255) : IM_COL32(70, 60, 85, 255), bar_h);
+          const float f = std::clamp(r.fill, 0.0f, 1.0f);
+          dl->AddRectFilled(ImVec2(bx0, by), ImVec2(bx0 + bar_w * f, by + bar_h), on ? IM_COL32(20, 12, 4, 255) : IM_COL32(205, 160, 255, 255), bar_h);
+          dl->AddCircleFilled(ImVec2(bx0 + bar_w * f, by + bar_h * 0.5f), bar_h * 1.1f, on ? IM_COL32(20, 12, 4, 255) : IM_COL32(255, 255, 255, 255), 12);
+        } else if (!r.value.empty()) {
+          // a choice (Filter): arrows round the value
+          dl->AddText(font, size, ImVec2(vx - 22 * s, ty), dim, "<");
+          dl->AddText(font, size, ImVec2(p1.x - pad + 4 * s, ty), dim, ">");
+        }
+      }
+      y += row_h;
+    }
+    y += sm * 0.6f;
+    dl->AddText(font, sm, ImVec2(p0.x + pad, y), IM_COL32(190, 190, 200, 255), help1);
+    dl->AddText(font, sm, ImVec2(p0.x + pad, y + sm * 1.3f), IM_COL32(190, 190, 200, 255), help2);
+  } else {
+    const char* t = ph.keyboard ? "H: show panel" : "Y: show panel";
+    const float sz = 18 * s;
+    const ImVec2 e = font->CalcTextSizeA(sz, FLT_MAX, 0, t);
+    dl->AddText(font, sz, ImVec2(W - e.x - 24 * s, H - sz - 20 * s), IM_COL32(255, 255, 255, 110), t);
+  }
+  if (!ph.notice.empty() && ph.notice_alpha > 0) {
+    const float sz = 26 * s;
+    const ImVec2 e = font->CalcTextSizeA(sz, FLT_MAX, 0, ph.notice.c_str());
+    const ImVec2 p(W * 0.5f - e.x * 0.5f, H * 0.88f);
+    const int a = int(255 * std::clamp(ph.notice_alpha, 0.0f, 1.0f));
+    dl->AddRectFilled(ImVec2(p.x - 18 * s, p.y - 8 * s), ImVec2(p.x + e.x + 18 * s, p.y + sz + 8 * s), IM_COL32(12, 8, 18, a * 200 / 255), 6 * s);
+    dl->AddText(font, sz, p, IM_COL32(255, 255, 255, a), ph.notice.c_str());
+  }
+}
 
- protected:
-  void OnDraw(ImGuiIO& io) override {
+// Text native mods show over the game (WML overlay_text), always drawn.
+class ModTextDialog : public rex::ui::DialogBase {
+ public:
+  bool Draw(ImGuiIO& io) override {
+    {
+      sr::photo::Panel ph;
+      if (sr::photo::GetPanel(ph)) {
+        DrawPhotoMode(io, ph);
+        return true;
+      }
+    }
     DrawChat(io);
     DrawPicker(io);
     DrawOnlineNotice(io);
     const std::string text = wml::OverlayText();
-    if (text.empty()) return;
+    if (text.empty()) return true;
     if (!logged_) {
       logged_ = true;
       REXLOG_INFO("Drawing mod text ({} characters)", text.size());
@@ -306,6 +393,7 @@ class ModTextDialog : public rex::ui::ImGuiDialog {
     draw_list->AddText(font, size, ImVec2(pos.x + shadow, pos.y + shadow),
                        IM_COL32(0, 0, 0, 220), text.c_str());
     draw_list->AddText(font, size, pos, IM_COL32(255, 255, 255, 255), text.c_str());
+    return true;
   }
 
  private:
@@ -314,14 +402,11 @@ class ModTextDialog : public rex::ui::ImGuiDialog {
 
 // World Studio editor host: the move gizmo of the selected object and a
 // "WORLD PAUSED" label, drawn over the game view.
-class GizmoDialog : public rex::ui::ImGuiDialog {
+class GizmoDialog : public rex::ui::DialogBase {
  public:
-  explicit GizmoDialog(rex::ui::ImGuiDrawer* drawer) : ImGuiDialog(drawer) {}
-
- protected:
-  void OnDraw(ImGuiIO& io) override {
+  bool Draw(ImGuiIO& io) override {
     sr::world_studio::GizmoDraw g;
-    if (!sr::world_studio::GetGizmoDraw(g)) return;
+    if (!sr::world_studio::GetGizmoDraw(g)) return true;
     ImDrawList* draw_list = ImGui::GetForegroundDrawList();
     if (g.paused) {
       const char* text = "WORLD PAUSED  (Ctrl+Shift+P)";
@@ -332,7 +417,7 @@ class GizmoDialog : public rex::ui::ImGuiDialog {
       draw_list->AddText(font, size, ImVec2(pos.x + 2, pos.y + 2), IM_COL32(0, 0, 0, 200), text);
       draw_list->AddText(font, size, pos, IM_COL32(255, 210, 60, 255), text);
     }
-    if (!g.visible || g.view_width <= 0 || g.view_height <= 0) return;
+    if (!g.visible || g.view_width <= 0 || g.view_height <= 0) return true;
     const float kx = io.DisplaySize.x / g.view_width, ky = io.DisplaySize.y / g.view_height;
     const ImVec2 o(g.ox * kx, g.oy * ky);
     const ImU32 colors[3] = {IM_COL32(230, 60, 60, 255), IM_COL32(110, 210, 60, 255),
@@ -356,23 +441,21 @@ class GizmoDialog : public rex::ui::ImGuiDialog {
       }
     }
     draw_list->AddRectFilled(ImVec2(o.x - 4, o.y - 4), ImVec2(o.x + 4, o.y + 4), IM_COL32(255, 255, 255, 230));
+    return true;
   }
 };
 
 // Beams from mods (WML overlay_beams, e.g. the Superpowers laser eyes):
 // world-space lines projected with the game camera and drawn as a glow with
 // a bright core. Drawn over the game (no depth test).
-class BeamDialog : public rex::ui::ImGuiDialog {
+class BeamDialog : public rex::ui::DialogBase {
  public:
-  explicit BeamDialog(rex::ui::ImGuiDrawer* drawer) : ImGuiDialog(drawer) {}
-
- protected:
-  void OnDraw(ImGuiIO& io) override {
-    if (!wml::OverlayBeams(beams_)) return;
+  bool Draw(ImGuiIO& io) override {
+    if (!wml::OverlayBeams(beams_)) return true;
     float eye[3], R[3], U[3], F[3], fov;
-    if (!wml::GameCamera(eye, R, U, F, fov)) return;
+    if (!wml::GameCamera(eye, R, U, F, fov)) return true;
     const float w = io.DisplaySize.x, h = io.DisplaySize.y;
-    if (w < 8 || h < 8) return;
+    if (w < 8 || h < 8) return true;
     const float focal = (h * 0.5f) / std::tan(fov * 3.14159265f / 360.0f);
     const float scale = h / 1080.0f;
     const float t = float(ImGui::GetTime());
@@ -409,99 +492,107 @@ class BeamDialog : public rex::ui::ImGuiDialog {
       dl->AddCircleFilled(p1, width * 2.2f, IM_COL32(r, g, bl, 90), 16);
       dl->AddCircleFilled(p1, width * 1.1f, IM_COL32(255, std::min(255, g + 150), std::min(255, bl + 150), 220), 12);
     }
+    return true;
   }
 
  private:
   std::vector<float> beams_;
 };
 
+// A dialog of the UI system while it is shown (the guard takes it off again).
+template <class Dialog>
+struct Shown {
+  std::unique_ptr<Dialog> dialog;
+  rex::ScopeGuard guard;
+
+  Dialog& Show(rex::ui::IUISystem& ui) {
+    if (!dialog) {
+      dialog = std::make_unique<Dialog>();
+      guard = ui.AddDialog(*dialog);
+    }
+    return *dialog;
+  }
+  void Hide() {
+    guard.Reset();
+    dialog.reset();
+  }
+};
+
 }  // namespace
 
 struct FpsOverlay::Impl {
-  std::unique_ptr<rex::ui::ImmediateDrawer> immediate_drawer;
-  std::unique_ptr<rex::ui::ImGuiDrawer> imgui_drawer;
-  std::unique_ptr<FpsDialog> dialog;
-  std::unique_ptr<NoticeDialog> notice;
-  std::unique_ptr<ModTextDialog> mod_text;
-  std::unique_ptr<GizmoDialog> gizmo;
-  std::unique_ptr<BeamDialog> beams;
+  rex::ui::IUISystem* ui = nullptr;
+  Shown<FpsDialog> fps;
+  Shown<NoticeDialog> notice;
+  Shown<ModTextDialog> mod_text;
+  Shown<GizmoDialog> gizmo;
+  Shown<BeamDialog> beams;
 };
 
 FpsOverlay::FpsOverlay() = default;
 FpsOverlay::~FpsOverlay() { Shutdown(); }
 
-bool FpsOverlay::Initialize(rex::ui::Window* window, rex::ui::GraphicsProvider* provider,
-                            rex::ui::Presenter* presenter) {
-  if (!window || !provider || !presenter) return false;
+bool FpsOverlay::Initialize(rex::ui::IUISystem& ui) {
+  if (!ui.HasWindow()) return false;
   auto impl = std::make_unique<Impl>();
-  impl->immediate_drawer = provider->CreateImmediateDrawer();
-  if (!impl->immediate_drawer) return false;
-  impl->immediate_drawer->SetPresenter(presenter);
-  // Above the game, below anything else.
-  impl->imgui_drawer = std::make_unique<rex::ui::ImGuiDrawer>(window, 64, SetupFont);
-  impl->imgui_drawer->SetPresenterAndImmediateDrawer(presenter, impl->immediate_drawer.get());
+  impl->ui = &ui;
+  SetupFont(&ui.GetFonts());
   impl_ = std::move(impl);
   return true;
 }
 
-bool FpsOverlay::IsVisible() const { return impl_ && impl_->dialog != nullptr; }
+bool FpsOverlay::IsVisible() const { return impl_ && impl_->fps.dialog != nullptr; }
 
 void FpsOverlay::Toggle() {
   if (!impl_) return;
-  if (impl_->dialog) {
-    impl_->dialog.reset();
+  if (impl_->fps.dialog) {
+    impl_->fps.Hide();
   } else {
-    impl_->dialog = std::make_unique<FpsDialog>(impl_->imgui_drawer.get());
+    impl_->fps.Show(*impl_->ui);
   }
 }
 
 void FpsOverlay::ShowNotice(int cap) {
   if (!impl_) return;
-  if (!impl_->notice) {
-    impl_->notice = std::make_unique<NoticeDialog>(impl_->imgui_drawer.get());
-  }
-  impl_->notice->Show(cap);
+  impl_->notice.Show(*impl_->ui).Show(cap);
 }
 
-// Created on demand on the UI thread: a dialog made at start-up, before the
-// presenter is connected to the window, never gets drawn.
 void FpsOverlay::SetModTextVisible(bool visible) {
   if (!impl_) return;
-  if (visible && !impl_->mod_text) {
-    impl_->mod_text = std::make_unique<ModTextDialog>(impl_->imgui_drawer.get());
-  } else if (!visible) {
-    impl_->mod_text.reset();
+  // Photo mode draws its panel in this window: it stays while photo mode is on.
+  if (!visible && sr::photo::Active()) return;
+  if (visible) {
+    impl_->mod_text.Show(*impl_->ui);
+  } else {
+    impl_->mod_text.Hide();
   }
 }
 
 void FpsOverlay::SetStudioGizmoVisible(bool visible) {
   if (!impl_) return;
-  if (visible && !impl_->gizmo) {
-    impl_->gizmo = std::make_unique<GizmoDialog>(impl_->imgui_drawer.get());
-  } else if (!visible) {
-    impl_->gizmo.reset();
+  if (visible) {
+    impl_->gizmo.Show(*impl_->ui);
+  } else {
+    impl_->gizmo.Hide();
   }
 }
 
 void FpsOverlay::SetBeamsVisible(bool visible) {
   if (!impl_) return;
-  if (visible && !impl_->beams) {
-    impl_->beams = std::make_unique<BeamDialog>(impl_->imgui_drawer.get());
-  } else if (!visible) {
-    impl_->beams.reset();
+  if (visible) {
+    impl_->beams.Show(*impl_->ui);
+  } else {
+    impl_->beams.Hide();
   }
 }
 
 void FpsOverlay::Shutdown() {
   if (!impl_) return;
-  impl_->beams.reset();
-  impl_->gizmo.reset();
-  impl_->mod_text.reset();
-  impl_->notice.reset();
-  impl_->dialog.reset();
-  impl_->imgui_drawer.reset();
-  if (impl_->immediate_drawer) impl_->immediate_drawer->SetPresenter(nullptr);
-  impl_->immediate_drawer.reset();
+  impl_->beams.Hide();
+  impl_->gizmo.Hide();
+  impl_->mod_text.Hide();
+  impl_->notice.Hide();
+  impl_->fps.Hide();
   impl_.reset();
 }
 

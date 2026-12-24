@@ -235,6 +235,18 @@ pub fn create_shortcuts(r: &Reporter, dir: &Path, desktop: bool, setup_copy: Opt
             ps_quote(&dist.join("saintsrow.exe")),
             ps_quote(&dist)
         );
+        // The game before the SDK v0.15 update, while its folder is kept
+        // (pipeline.rs keep_v010); gone with the folder.
+        let v010 = dir.join("dist-v0.10");
+        if v010.join("WhompaysModLoader.exe").exists() {
+            s += &format!(
+                "L (Join-Path $menu 'Saints Reborn (v0.10).lnk') {} {} 'Play the Saints Reborn kept from before the SDK v0.15 update' ''\n",
+                ps_quote(&v010.join("WhompaysModLoader.exe")),
+                ps_quote(&v010)
+            );
+        } else {
+            s += "$v = Join-Path $menu 'Saints Reborn (v0.10).lnk'; if (Test-Path $v) { Remove-Item -Force $v }\n";
+        }
         if let Some(setup) = setup_copy {
             s += &format!(
                 "L (Join-Path $menu 'Update Saints Reborn.lnk') {} {} 'Get the latest Saints Reborn patches and mods' '--update'\n",

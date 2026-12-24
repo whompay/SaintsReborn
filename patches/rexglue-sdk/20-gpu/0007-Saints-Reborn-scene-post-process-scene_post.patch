@@ -1,0 +1,2620 @@
+From 88ec062063731cf3cad6a7707f5b5459912ff213 Mon Sep 17 00:00:00 2001
+From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 20:20:40 -0700
+Subject: [PATCH 07/14] Saints Reborn: scene post-process (scene_post)
+
+Step 6b of the renderer bridge port (stage 4). Screen-space AO, bloom and a
+highlight-shoulder tonemap / grade on the main scene's host colour render
+target right before its final resolve, so the HUD drawn later is untouched.
+Dist file "scene_post" (content = options), "scene_post.off" wins, polled
+every 120 frames; default off. Shaders compiled at first use with
+d3dcompiler_47 (cs_5_1), as on v0.10.
+
+Render target cache hooks: Resolve (before the copy, around upstream's
+direct host resolve, which is unchanged), CreateRenderTarget (UAV flag on
+plain 8888 1x colour targets when scene_post is on at start), Shutdown,
+ClearCache and RenderTargetReused (the remembered same-frame depth target is
+dropped, as v0.15 re-keys idle targets).
+---
+ src/gpu/xenos/CMakeLists.txt                |    1 +
+ src/gpu/xenos/d3d12/render_target_cache.cpp |  147 ++
+ src/gpu/xenos/d3d12/render_target_cache.h   |   19 +
+ src/gpu/xenos/d3d12/scene_post.cpp          | 2219 +++++++++++++++++++
+ src/gpu/xenos/d3d12/scene_post.h            |  110 +
+ 5 files changed, 2496 insertions(+)
+ create mode 100644 src/gpu/xenos/d3d12/scene_post.cpp
+ create mode 100644 src/gpu/xenos/d3d12/scene_post.h
+
+diff --git a/src/gpu/xenos/CMakeLists.txt b/src/gpu/xenos/CMakeLists.txt
+index 958fff92..a0322896 100644
+--- a/src/gpu/xenos/CMakeLists.txt
++++ b/src/gpu/xenos/CMakeLists.txt
+@@ -62,6 +62,7 @@ if (REXGLUE_GPU_D3D12)
+       d3d12/command_processor.cpp
+       d3d12/primitive_processor.cpp
+       d3d12/render_target_cache.cpp
++      d3d12/scene_post.cpp
+       d3d12/shader.cpp
+       d3d12/shared_memory.cpp
+       d3d12/texture_cache.cpp
+diff --git a/src/gpu/xenos/d3d12/render_target_cache.cpp b/src/gpu/xenos/d3d12/render_target_cache.cpp
+index 2deb8af4..035397f8 100644
+--- a/src/gpu/xenos/d3d12/render_target_cache.cpp
++++ b/src/gpu/xenos/d3d12/render_target_cache.cpp
+@@ -25,6 +25,7 @@
+ #include "gpu/xenos/d3d12/command_processor.h"
+ #include "gpu/xenos/d3d12/deferred_command_list.h"
+ #include "gpu/xenos/d3d12/render_target_cache.h"
++#include "gpu/xenos/d3d12/scene_post.h"
+ #include "gpu/xenos/d3d12/texture_cache.h"
+ #include "gpu/xenos/format/dxbc.h"
+ #include "gpu/xenos/pipeline/shader/dxbc_translator.h"
+@@ -876,6 +877,13 @@ bool D3D12RenderTargetCache::Initialize() {
+ }
+ 
+ void D3D12RenderTargetCache::Shutdown(bool from_destructor) {
++  // Saints Reborn: the scene post-process resources belong to this device.
++  scene_post::Shutdown();
++  scene_post_depth_ = nullptr;
++  scene_post_depth_frame_ = UINT64_MAX;
++  scene_post_prev_dest_ = 0;
++  scene_post_rectangles_.clear();
++
+   gpu::d3d12::objects::ReleaseAndNull(resolve_rov_clear_64bpp_pipeline_);
+   gpu::d3d12::objects::ReleaseAndNull(resolve_rov_clear_32bpp_pipeline_);
+   gpu::d3d12::objects::ReleaseAndNull(resolve_rov_clear_root_signature_);
+@@ -962,6 +970,12 @@ void D3D12RenderTargetCache::CompletedSubmissionUpdated() {
+   }
+ }
+ 
++void D3D12RenderTargetCache::ClearCache() {
++  // Saints Reborn: the depth render target remembered by the scene post-process may be destroyed.
++  scene_post_depth_ = nullptr;
++  RenderTargetCache::ClearCache();
++}
++
+ void D3D12RenderTargetCache::BeginSubmission() {
+   InvalidateCommandListRenderTargets();
+   // ExecuteCommandLists is a full UAV barrier.
+@@ -1092,6 +1106,9 @@ bool D3D12RenderTargetCache::Resolve(IPhysicalMemory& memory, D3D12SharedMemory&
+     return true;
+   }
+ 
++  // Saints Reborn: the scene post-process modifies the source render target before it is copied.
++  ApplyScenePost(resolve_info);
++
+   DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
+ 
+   bool copied = false;
+@@ -1311,6 +1328,124 @@ bool D3D12RenderTargetCache::Resolve(IPhysicalMemory& memory, D3D12SharedMemory&
+   return copied && cleared;
+ }
+ 
++void D3D12RenderTargetCache::ApplyScenePost(const draw_state::ResolveRequest& resolve_info) {
++  const u64 frame = command_processor_.GetCurrentFrame();
++  if (scene_post::Enabled(frame) && resolve_info.copy_dest_extent_length &&
++      resolve_info.copy_dest_base == scene_post::SceneDestAddress() &&
++      GetPath() == Path::kHostRenderTargets && !resolve_info.IsCopyingDepth()) {
++    const bool last = scene_post::IsLastSceneResolve(frame, scene_post_prev_dest_,
++                                                     resolve_info.IsClearingColor());
++    const draw_state::ResolveEDRAMLayout edram = resolve_info.color_edram_info;
++    u32 span_base, span_row_length, span_rows, span_pitch;
++    resolve_info.GetCopyEDRAMTileSpan(span_base, span_row_length, span_rows, span_pitch);
++    GetResolveCopyRectanglesToDump(span_base, span_row_length, span_rows, span_pitch,
++                                   scene_post_rectangles_);
++    RenderTarget* color =
++        scene_post_rectangles_.size() == 1 ? scene_post_rectangles_[0].render_target : nullptr;
++    // Depth of the scene: the accumulated depth render target of the last draws, else the one
++    // found by an earlier scene resolve of this frame. The accumulated one is the depth of the
++    // last draw whenever that draw used depth.
++    RenderTarget* const accumulated_depth = GetLastUpdateAccumulatedRenderTargets()[0];
++    RenderTarget* depth = nullptr;
++    if (accumulated_depth && color) {
++      const RenderTargetKey depth_key = accumulated_depth->GetKey();
++      if (depth_key.is_depth && depth_key.msaa_samples == xenos::MSAASamples::k1X &&
++          depth_key.GetDepthFormat() == xenos::DepthRenderTargetFormat::kD24FS8 &&
++          depth_key.pitch_tiles_at_32bpp == color->GetKey().pitch_tiles_at_32bpp) {
++        depth = accumulated_depth;
++      }
++    }
++    if (depth) {
++      scene_post_depth_ = depth;
++      scene_post_depth_frame_ = frame;
++    } else if (scene_post_depth_ && scene_post_depth_frame_ == frame) {
++      depth = scene_post_depth_;
++    }
++    if (scene_post::WantsTrace()) {
++      // The depth of the last draw alone is not visible here ("n/a").
++      scene_post::Trace(std::format(
++          "frame {} last {} rects {} colour [{}] edram fmt {} msaa {} pitch {} | depth used [{}] "
++          "accumulated [{}] -> [{}] | clear colour {} depth {}",
++          frame, last, scene_post_rectangles_.size(),
++          color ? color->GetKey().GetDebugName() : "-", static_cast<u32>(edram.format),
++          static_cast<u32>(edram.msaa_samples), static_cast<u32>(edram.pitch_tiles), "n/a",
++          accumulated_depth ? accumulated_depth->GetKey().GetDebugName() : "-",
++          depth ? depth->GetKey().GetDebugName() : "-", resolve_info.IsClearingColor(),
++          resolve_info.IsClearingDepth()));
++    }
++    const char* skip = nullptr;
++    if (last) {
++      if (edram.msaa_samples != xenos::MSAASamples::k1X || !edram.pitch_tiles ||
++          static_cast<xenos::ColorRenderTargetFormat>(edram.format) !=
++              xenos::ColorRenderTargetFormat::k_8_8_8_8) {
++        skip = "resolve not plain 8888 1x";
++      } else if (!color) {
++        skip = scene_post_rectangles_.empty() ? "no render target" : "several render targets";
++      } else if (!depth) {
++        skip = "no depth";
++      } else {
++        auto& color_rt = *static_cast<D3D12RenderTarget*>(color);
++        auto& depth_rt = *static_cast<D3D12RenderTarget*>(depth);
++        const RenderTargetKey color_key = color_rt.GetKey();
++        const u32 scale_x = GetDrawResolutionScaleX(), scale_y = GetDrawResolutionScaleY();
++        const u32 pitch = edram.pitch_tiles;
++        const u32 delta = (edram.base_tiles - color_key.base_tiles) & (xenos::kEDRAMTileCount - 1);
++        scene_post::Target target;
++        target.x = ((delta % pitch) * xenos::kEDRAMTileWidthSamples +
++                    resolve_info.coordinate_info.edram_offset_x_div_8 * 8) *
++                   scale_x;
++        target.y = ((delta / pitch) * xenos::kEDRAMTileHeightSamples +
++                    resolve_info.coordinate_info.edram_offset_y_div_8 * 8) *
++                   scale_y;
++        target.width = resolve_info.coordinate_info.width_div_8 * 8 * scale_x;
++        target.height = resolve_info.height_div_8 * 8 * scale_y;
++        target.scale = scale_y;
++        const D3D12_RESOURCE_DESC color_desc = color_rt.GetResource()->GetDesc();
++        const D3D12_RESOURCE_DESC depth_desc = depth_rt.GetResource()->GetDesc();
++        if (color_key.is_depth || color_key.msaa_samples != xenos::MSAASamples::k1X ||
++            static_cast<xenos::ColorRenderTargetFormat>(color_key.resource_format) !=
++                xenos::ColorRenderTargetFormat::k_8_8_8_8 ||
++            color_key.pitch_tiles_at_32bpp != pitch) {
++          skip = "render target not plain 8888 1x";
++        } else if (target.x + target.width > color_desc.Width ||
++                   target.y + target.height > color_desc.Height ||
++                   target.x + target.width > depth_desc.Width ||
++                   target.y + target.height > depth_desc.Height) {
++          skip = "outside the render targets";
++        } else {
++          target.color = color_rt.GetResource();
++          target.color_srv = color_rt.GetDescriptorSRV().GetHandle();
++          target.depth = depth_rt.GetResource();
++          target.depth_srv = depth_rt.GetDescriptorSRV().GetHandle();
++          command_processor_.PushTransitionBarrier(
++              color_rt.GetResource(),
++              color_rt.SetResourceState(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
++              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++          command_processor_.PushTransitionBarrier(
++              depth_rt.GetResource(),
++              depth_rt.SetResourceState(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
++              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++          D3D12_RESOURCE_STATES color_state = D3D12_RESOURCE_STATE_COPY_DEST;
++          if (scene_post::Apply(command_processor_, target, color_state)) {
++            color_rt.SetResourceState(color_state);
++          } else {
++            skip = "apply failed";
++          }
++        }
++      }
++    }
++    if (skip) {
++      scene_post::NoteSkip(skip);
++    }
++    if (last) {
++      scene_post::NoteApplyResult(frame, !skip);
++    }
++  }
++  if (resolve_info.copy_dest_extent_length) {
++    scene_post_prev_dest_ = resolve_info.copy_dest_base;
++  }
++}
++
+ DXGI_FORMAT D3D12RenderTargetCache::GetColorResourceDXGIFormat(
+     xenos::ColorRenderTargetFormat format) const {
+   // Typed is preferred over typeless for more compression opportunities.
+@@ -1473,6 +1608,14 @@ std::unique_ptr<RenderTargetCache::RenderTarget> D3D12RenderTargetCache::CreateR
+   resource_desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+   resource_desc.Flags = key.is_depth ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+                                      : D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
++  // Saints Reborn: with the scene post-process on at startup, plain 8888 1x color render targets
++  // also get UAV access, so its final pass works in place without a copy back. Reuse keeps the
++  // format and sample count, so a reused render target keeps a matching flag.
++  if (!key.is_depth && key.msaa_samples == xenos::MSAASamples::k1X &&
++      key.GetColorFormat() == xenos::ColorRenderTargetFormat::k_8_8_8_8 &&
++      resource_desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM && scene_post::WantsUavRenderTargets()) {
++    resource_desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
++  }
+   // The first access is an ownership transfer into this render target or direct drawing.
+   D3D12_RESOURCE_STATES resource_state =
+       key.is_depth ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET;
+@@ -1599,6 +1742,10 @@ void D3D12RenderTargetCache::RenderTargetReused(RenderTarget& render_target,
+   }
+   // It may still be bound to the command list under the old key.
+   InvalidateCommandListRenderTargets();
++  // Saints Reborn: the scene post-process must not use it as the depth of the scene any more.
++  if (&render_target == scene_post_depth_) {
++    scene_post_depth_ = nullptr;
++  }
+   // Zeroed like a new render target.
+   DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
+   if (key.is_depth) {
+diff --git a/src/gpu/xenos/d3d12/render_target_cache.h b/src/gpu/xenos/d3d12/render_target_cache.h
+index b7330097..9d1909a2 100644
+--- a/src/gpu/xenos/d3d12/render_target_cache.h
++++ b/src/gpu/xenos/d3d12/render_target_cache.h
+@@ -58,6 +58,8 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
+   void CompletedSubmissionUpdated();
+   void BeginSubmission();
+ 
++  void ClearCache() override;
++
+   Path GetPath() const override { return path_; }
+ 
+   bool Update(bool is_rasterization_done, xenos::reg::RB_DEPTHCONTROL normalized_depth_control,
+@@ -641,6 +643,23 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
+    */
+   bool DumpRenderTargets(u32 dump_base, u32 dump_row_length_used, u32 dump_rows, u32 dump_pitch);
+ 
++  /**
++   * Saints Reborn: scene post-process (scene_post.h, off by default). Before the resolve that
++   * finishes the main scene, post-processes its host color render target in place, reading the
++   * host depth render target. Called for every resolve; also tracks the previous destination.
++   */
++  void ApplyScenePost(const draw_state::ResolveRequest& resolve_info);
++  /**
++   * Depth render target found by an earlier scene resolve of scene_post_depth_frame_. Reset when
++   * it is reused under a new key or may be destroyed (ClearCache, Shutdown).
++   */
++  RenderTarget* scene_post_depth_ = nullptr;
++  u64 scene_post_depth_frame_ = UINT64_MAX;
++  /** Guest destination of the previous copying resolve, for the scene resolve picker. */
++  u32 scene_post_prev_dest_ = 0;
++  /** Temporary storage for ApplyScenePost (dump_rectangles_ belongs to DumpRenderTargets). */
++  std::vector<ResolveCopyDumpRectangle> scene_post_rectangles_;
++
+   bool use_stencil_reference_output_ = false;
+ 
+   bool gamma_render_target_as_unorm16_ = false;
+diff --git a/src/gpu/xenos/d3d12/scene_post.cpp b/src/gpu/xenos/d3d12/scene_post.cpp
+new file mode 100644
+index 00000000..2a6d670b
+--- /dev/null
++++ b/src/gpu/xenos/d3d12/scene_post.cpp
+@@ -0,0 +1,2219 @@
++/**
++ * Scene post-process (pre-HUD), see scene_post.h.
++ *
++ * Switch file "scene_post" (working directory), optional content = options, separated by spaces /
++ * commas / new lines. An empty file = preset "modern".
++ *   preset=subtle|modern|cinematic|classic   base values (applied first, the other options
++ *                                   override single values)
++ *   noao nobloom notonemap nosky novoid nohaze   turn single effects off
++ *   debug=ao | debug=depth | debug=logz | debug=haze   debug views
++ *   ao_radius=300 ao_strength=1.4 ao_max_px=48 ao_samples=8 ao_div=0 fov=60
++ *       (radius in near-plane units; ao_div = AO resolution divisor, 0 = 2 x res scale)
++ *   bloom_threshold=0.55 bloom_strength=0.3 bloom_radius=1 (1/8 res dual filter)
++ *   exposure=1 contrast=1 saturation=1.06 vibrance=0.3 shoulder=0.9 white=1.25 lift=0
++ *   filmic=0.35 (S-curve amount) split=0.6 (cool shadows / warm highlights)
++ *   temperature=0 tint=0 vignette=0.25 sharpen=0.35 black=0.0
++ *   sky=0.75 (regrade of the flat sky to a gradient) horizon=0.55 (screen fraction)
++ *   sky_top=r,g,b sky_horizon=r,g,b (linear, written as r/g/b, e.g. sky_top=0.06/0.18/0.55)
++ *   void=0.6 (fill pixels with no geometry with the horizon haze, brightness; 0 = off)
++ *   haze=0.35 haze_start=1024 haze_end=16384 (aerial perspective, near-plane units;
++ *       calibrated with debug=logz: ground below the bench spot ~2^9.8, far
++ *       buildings ~2^12.5)
++ *   ao_lag1 (final uses the previous frame's AO, one barrier stage less)
++ *   ao_far=0 (no AO beyond this linear depth, near-plane units; 0 = off;
++ *       the normal / skylight is kept)
++ *   dest=0F642000                   guest address of the scene resolve
++ *   ao_rel=0.2                      AO radius at most this fraction of the pixel's distance (no
++ *                                   dark halo around close objects at street level; 0 = off)
++ *   bloom_prev                      old bloom / clarity input: the PREVIOUS frame's 1/8 res bright
++ *                                   pass (cheaper, but pumps / flickers on fast camera turns)
++ *   count_pick                      old way to find the final scene resolve (by its index;
++ *                                   flickers when the number of scene resolves changes, e.g.
++ *                                   lights at night)
++ * "scene_post.off" disables everything (wins over "scene_post").
++ *
++ * Depth: the scene uses reversed float depth (GEQUAL, near = 1, far -> 0), so linear view depth in
++ * units of the near plane distance is 1 / d. Pixels with d == 0 are sky (colour) or the void
++ * (black: chunks the game did not draw).
++ *
++ * The shaders are compiled at runtime through d3dcompiler_47.dll (loaded on the first apply).
++ *
++ * @modified    whompay, 2026
++ */
++
++#include "gpu/xenos/d3d12/scene_post.h"
++
++#include <algorithm>
++#include <cctype>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <format>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include <rex/logging/log_category.h>
++#include "gpu/xenos/d3d12/command_processor.h"
++#include "gpu/xenos/d3d12/deferred_command_list.h"
++#include "gpu/xenos/host/d3d12/d3d12_objects.h"
++#include "gpu/xenos/host/d3d12/d3d12_provider.h"
++// Needs the Win32 declarations, so after the D3D12 headers.
++#include "gpu/xenos/d3d12/flag_files.h"
++
++namespace rex::gpu::d3d12 {
++namespace scene_post {
++
++namespace {
++
++using Microsoft::WRL::ComPtr;
++
++enum : u32 {
++  kFlagAo = 1,
++  kFlagBloom = 2,
++  kFlagTonemap = 4,
++  kFlagDebugAo = 8,
++  kFlagDebugDepth = 16,
++  kFlagVertical = 32,
++  kFlagSky = 64,
++  kFlagVoid = 128,
++  kFlagHaze = 256,
++  kFlagDebugLogZ = 512,
++  kFlagDebugHaze = 1024,
++  kFlagSharpen = 2048,
++  // Final writes the 1/8 res bright pass for the next frame.
++  kFlagBloomOut = 4096,
++  kFlagClarity = 8192,
++  // Final writes the 1/8 res sky sums (the next frame's sky average).
++  kFlagSkyOut = 16384,
++  // sky_main has a valid sky sum texture (t0).
++  kFlagSkyIn = 32768,
++  // Final reads the previous frame's AO: no matching depth -> no AO.
++  kFlagAoLag = 65536,
++  // sky_main reads this frame's colour + depth itself (no sky sums).
++  kFlagSkyDirect = 131072,
++};
++
++struct Options {
++  bool ao = true, bloom = true, tonemap = true, sky_on = true, void_on = true, haze_on = true;
++  // 1 ao, 2 depth, 3 logz, 4 haze.
++  int debug = 0;
++  float ao_radius = 300.0f, ao_strength = 1.4f, ao_max_px = 48.0f, fov = 60.0f;
++  int ao_samples = 8, ao_div = 0;
++  float bloom_threshold = 0.55f, bloom_strength = 0.3f, bloom_radius = 1.0f;
++  float exposure = 1.0f, contrast = 1.04f, saturation = 1.06f, shoulder = 0.9f, white = 1.25f,
++        lift = 0.0f;
++  float vibrance = 0.3f, filmic = 0.35f, split = 0.6f, temperature = 0.0f, tint = 0.0f;
++  float vignette = 0.22f, sharpen = 0.35f, black = 0.0f;
++  float sky = 0.75f, horizon = 0.55f;
++  float sky_top[3] = {0.06f, 0.18f, 0.55f};
++  float sky_horizon[3] = {0.50f, 0.58f, 0.70f};
++  float void_level = 0.6f;
++  float haze = 0.35f, haze_start = 1024.0f, haze_end = 16384.0f;
++  // Cool tint of the occluded areas (0 = neutral grey AO).
++  float ao_color = 0.5f;
++  // Hemisphere sky light from the normal (up-facing brighter + cooler).
++  float skylight = 0.12f;
++  // Local contrast against the 1/8 res blurred luma.
++  float clarity = 0.25f;
++  // In-place final pass (colour RT as UAV) when possible.
++  bool uav = true;
++  // Separate AO blur pass (one more barrier stage).
++  bool ao_split = false;
++  // One barrier stage: final uses the previous frame's AO / sky / bloom.
++  bool lag = false;
++  // Normal (not lag) path: AO + a separate blur pass (cheaper than the fused pass with its halo
++  // texels) and the sky average read straight from the colour target on a 64 x 32 grid.
++  // ao_fused / sky_sums select the fused AO pass and the sky sums written by final instead.
++  bool ao_fused = false;
++  bool sky_sums = false;
++  // ao_lag1: final uses the previous apply's blurred AO, the AO blur of this apply runs next to
++  // final (one barrier stage less; AO without a matching depth -> none). ao_far: no AO beyond
++  // this linear depth (0 = everywhere).
++  bool ao_lag1 = false;
++  float ao_far = 0.0f;
++  // The older AO loop and final_main shaders, for A/B comparisons.
++  bool v15 = false;
++  // The older picker: the index of the previous frame's last scene resolve.
++  bool count_pick = false;
++  // Bloom / clarity from the previous frame's bright pass.
++  bool bloom_prev = false;
++  // AO world radius at most ao_rel * linear depth (0 = the fixed ao_radius).
++  float ao_rel = 0.2f;
++  // Guest address of the scene resolve.
++  u32 dest = 0x0F642000;
++};
++
++void ApplyPreset(const std::string& name, Options& o) {
++  // "modern".
++  o = Options();
++  if (name == "subtle") {
++    // Close to the original game: contact shadows, a gentle sky gradient and a little haze,
++    // almost no grade.
++    o.ao_strength = 1.0f;
++    o.ao_samples = 6;
++    o.ao_color = 0.25f;
++    o.skylight = 0.06f;
++    o.clarity = 0.12f;
++    o.bloom_strength = 0.12f;
++    o.bloom_threshold = 0.65f;
++    o.contrast = 1.0f;
++    o.saturation = 1.02f;
++    o.vibrance = 0.1f;
++    o.filmic = 0.12f;
++    o.split = 0.2f;
++    o.vignette = 0.08f;
++    o.sharpen = 0.2f;
++    o.sky = 0.45f;
++    o.void_level = 0.55f;
++    o.haze = 0.2f;
++    o.haze_start = 1448.0f;
++  } else if (name == "cinematic") {
++    // Warm late-afternoon film look: deep AO, strong haze and glow, teal shadows / orange
++    // highlights, crushed blacks, heavy vignette.
++    o.ao_strength = 1.9f;
++    o.ao_radius = 380.0f;
++    o.ao_color = 0.7f;
++    o.skylight = 0.18f;
++    o.clarity = 0.35f;
++    o.bloom_strength = 0.5f;
++    o.bloom_threshold = 0.45f;
++    o.bloom_radius = 1.6f;
++    o.exposure = 0.98f;
++    o.contrast = 1.12f;
++    o.saturation = 0.94f;
++    o.vibrance = 0.3f;
++    o.filmic = 0.6f;
++    o.split = 1.3f;
++    o.temperature = 0.22f;
++    o.vignette = 0.45f;
++    o.sharpen = 0.3f;
++    o.black = 0.02f;
++    o.sky = 0.9f;
++    o.sky_top[0] = 0.07f;
++    o.sky_top[1] = 0.16f;
++    o.sky_top[2] = 0.45f;
++    o.sky_horizon[0] = 0.78f;
++    o.sky_horizon[1] = 0.62f;
++    o.sky_horizon[2] = 0.48f;
++    o.void_level = 0.6f;
++    o.haze = 0.55f;
++    o.haze_start = 768.0f;
++    o.haze_end = 12288.0f;
++  } else if (name == "classic") {
++    // AO, mild bloom and the shoulder only.
++    o.ao_strength = 1.0f;
++    o.ao_samples = 12;
++    o.ao_div = 2;
++    o.bloom_threshold = 0.75f;
++    o.bloom_strength = 0.2f;
++    o.vibrance = 0.0f;
++    o.filmic = 0.0f;
++    o.split = 0.0f;
++    o.vignette = 0.0f;
++    o.sharpen = 0.0f;
++    o.contrast = 1.0f;
++    o.ao_color = 0.0f;
++    o.skylight = 0.0f;
++    o.clarity = 0.0f;
++    o.sky_on = o.void_on = o.haze_on = false;
++  }
++}
++
++// Everything below runs on the GPU command processor thread only.
++bool g_enabled = false;
++u64 g_next_check_frame = 0;
++std::string g_file_text;
++Options g_options;
++
++u64 g_count_frame = UINT64_MAX;
++u32 g_count = 0, g_count_previous = 0;
++u32 g_count_changes = 0;
++u64 g_applied = 0, g_frames = 0;
++u32 g_trace_left = 0;
++u32 g_checks = 0;
++u32 g_apply_index = 0;
++// Options / enable changed or a frame without an apply: no history (bloom, sky sums, lag) is
++// valid.
++bool g_history_reset = true;
++u64 g_last_apply_frame = UINT64_MAX - 1;
++// Signature picker (see IsLastSceneResolve in scene_post.h).
++// Learned: destination of the resolve before the final one.
++u32 g_sig_pred = 0;
++// The same signature finished the last two frames.
++bool g_sig_ok = false;
++// The current frame picks by signature.
++bool g_frame_sig = false;
++// A scene resolve of the current frame was picked.
++bool g_frame_picked = false;
++// Current frame: signature of its latest scene resolve.
++u32 g_frame_last_pred = 0;
++bool g_frame_last_clear = false;
++u32 g_pick_sig = 0, g_pick_count = 0, g_pick_none = 0, g_pick_early = 0;
++std::vector<std::pair<const char*, u32>> g_skips;
++
++void ParseRgb(const std::string& value, float* rgb) {
++  float v[3] = {rgb[0], rgb[1], rgb[2]};
++  size_t i = 0;
++  for (int c = 0; c < 3 && i <= value.size(); ++c) {
++    size_t j = value.find_first_of("/:", i);
++    if (j == std::string::npos) {
++      j = value.size();
++    }
++    if (j > i) {
++      const float t = static_cast<float>(std::atof(value.substr(i, j - i).c_str()));
++      if (std::isfinite(t)) {
++        v[c] = std::clamp(t, 0.0f, 4.0f);
++      }
++    }
++    i = j + 1;
++  }
++  rgb[0] = v[0];
++  rgb[1] = v[1];
++  rgb[2] = v[2];
++}
++
++void ParseOptions(const std::string& text, Options& o) {
++  auto is_separator = [](char ch) {
++    return std::isspace(static_cast<u8>(ch)) || ch == ',' || ch == ';';
++  };
++  std::vector<std::pair<std::string, std::string>> tokens;
++  std::string preset = "modern";
++  size_t i = 0;
++  while (i < text.size()) {
++    while (i < text.size() && is_separator(text[i])) {
++      ++i;
++    }
++    size_t j = i;
++    while (j < text.size() && !is_separator(text[j])) {
++      ++j;
++    }
++    if (j == i) {
++      break;
++    }
++    std::string token = text.substr(i, j - i);
++    i = j;
++    for (char& ch : token) {
++      ch = static_cast<char>(std::tolower(static_cast<u8>(ch)));
++    }
++    std::string key = token, value;
++    size_t eq = token.find('=');
++    if (eq != std::string::npos) {
++      key = token.substr(0, eq);
++      value = token.substr(eq + 1);
++    }
++    if (key == "preset") {
++      preset = value;
++    } else {
++      tokens.emplace_back(key, value);
++    }
++  }
++  ApplyPreset(preset, o);
++  for (const auto& kv : tokens) {
++    const std::string& key = kv.first;
++    const std::string& value = kv.second;
++    const float f = value.empty() ? 0.0f : static_cast<float>(std::atof(value.c_str()));
++    if (!std::isfinite(f)) {
++      continue;
++    }
++    const bool b = value.empty() || f != 0.0f;
++    if (key == "noao") {
++      o.ao = false;
++    } else if (key == "nobloom") {
++      o.bloom = false;
++    } else if (key == "notonemap") {
++      o.tonemap = false;
++    } else if (key == "nosky") {
++      o.sky_on = false;
++    } else if (key == "novoid") {
++      o.void_on = false;
++    } else if (key == "nohaze") {
++      o.haze_on = false;
++    } else if (key == "ao") {
++      o.ao = b;
++    } else if (key == "bloom") {
++      o.bloom = b;
++    } else if (key == "tonemap") {
++      o.tonemap = b;
++    } else if (key == "debug") {
++      o.debug = value == "ao"      ? 1
++                : value == "depth" ? 2
++                : value == "logz"  ? 3
++                : value == "haze"  ? 4
++                                   : 0;
++    } else if (key == "ao_radius") {
++      o.ao_radius = std::clamp(f, 0.01f, 8192.0f);
++    } else if (key == "ao_strength") {
++      o.ao_strength = std::clamp(f, 0.0f, 8.0f);
++    } else if (key == "ao_max_px") {
++      o.ao_max_px = std::clamp(f, 2.0f, 128.0f);
++    } else if (key == "ao_samples") {
++      o.ao_samples = static_cast<int>(std::clamp(f, 2.0f, 24.0f));
++    } else if (key == "ao_div") {
++      o.ao_div = static_cast<int>(std::clamp(f, 0.0f, 8.0f));
++    } else if (key == "fov") {
++      o.fov = std::clamp(f, 10.0f, 150.0f);
++    } else if (key == "bloom_threshold") {
++      o.bloom_threshold = std::clamp(f, 0.0f, 0.99f);
++    } else if (key == "bloom_strength") {
++      o.bloom_strength = std::clamp(f, 0.0f, 4.0f);
++    } else if (key == "bloom_radius") {
++      o.bloom_radius = std::clamp(f, 0.25f, 4.0f);
++    } else if (key == "exposure") {
++      o.exposure = std::clamp(f, 0.0f, 16.0f);
++    } else if (key == "contrast") {
++      o.contrast = std::clamp(f, 0.25f, 4.0f);
++    } else if (key == "saturation") {
++      o.saturation = std::clamp(f, 0.0f, 4.0f);
++    } else if (key == "vibrance") {
++      o.vibrance = std::clamp(f, -1.0f, 2.0f);
++    } else if (key == "shoulder") {
++      o.shoulder = std::clamp(f, 0.1f, 1.0f);
++    } else if (key == "white") {
++      o.white = std::clamp(f, 1.0f, 64.0f);
++    } else if (key == "lift") {
++      o.lift = std::clamp(f, 0.0f, 0.5f);
++    } else if (key == "filmic") {
++      o.filmic = std::clamp(f, 0.0f, 1.0f);
++    } else if (key == "split") {
++      o.split = std::clamp(f, 0.0f, 2.0f);
++    } else if (key == "temperature") {
++      o.temperature = std::clamp(f, -1.0f, 1.0f);
++    } else if (key == "tint") {
++      o.tint = std::clamp(f, -1.0f, 1.0f);
++    } else if (key == "vignette") {
++      o.vignette = std::clamp(f, 0.0f, 1.0f);
++    } else if (key == "sharpen") {
++      o.sharpen = std::clamp(f, 0.0f, 1.0f);
++    } else if (key == "black") {
++      o.black = std::clamp(f, 0.0f, 0.2f);
++    } else if (key == "sky") {
++      o.sky = std::clamp(f, 0.0f, 1.0f);
++    } else if (key == "horizon") {
++      o.horizon = std::clamp(f, 0.05f, 1.0f);
++    } else if (key == "sky_top") {
++      ParseRgb(value, o.sky_top);
++    } else if (key == "sky_horizon") {
++      ParseRgb(value, o.sky_horizon);
++    } else if (key == "void") {
++      o.void_level = std::clamp(f, 0.0f, 2.0f);
++    } else if (key == "haze") {
++      o.haze = std::clamp(f, 0.0f, 1.0f);
++    } else if (key == "haze_start") {
++      o.haze_start = std::clamp(f, 1.0f, 1.0e6f);
++    } else if (key == "haze_end") {
++      o.haze_end = std::clamp(f, 2.0f, 2.0e6f);
++    } else if (key == "ao_color") {
++      o.ao_color = std::clamp(f, 0.0f, 2.0f);
++    } else if (key == "nouav") {
++      o.uav = false;
++    } else if (key == "ao_split") {
++      o.ao_split = b;
++    } else if (key == "ao_lag1") {
++      o.ao_lag1 = b;
++    } else if (key == "ao_far") {
++      o.ao_far = std::clamp(f, 0.0f, 1.0e6f);
++    } else if (key == "v15") {
++      o.v15 = b;
++    } else if (key == "count_pick") {
++      o.count_pick = b;
++    } else if (key == "bloom_prev") {
++      o.bloom_prev = b;
++    } else if (key == "ao_rel") {
++      o.ao_rel = std::clamp(f, 0.0f, 4.0f);
++    } else if (key == "lag") {
++      o.lag = b;
++    } else if (key == "ao_fused") {
++      o.ao_fused = b;
++    } else if (key == "sky_sums") {
++      o.sky_sums = b;
++    } else if (key == "skylight") {
++      o.skylight = std::clamp(f, 0.0f, 1.0f);
++    } else if (key == "clarity") {
++      o.clarity = std::clamp(f, 0.0f, 1.0f);
++    } else if (key == "uav") {
++      o.uav = b;
++    } else if (key == "dest") {
++      o.dest = static_cast<u32>(std::strtoul(value.c_str(), nullptr, 16));
++    }
++  }
++  if (o.haze_end <= o.haze_start) {
++    o.haze_end = o.haze_start * 2.0f;
++  }
++}
++
++// Reads a switch file (at most ~4 KB); false when it does not exist.
++bool ReadSwitchFile(const char* name, std::string& out) {
++  FILE* f = RexFlagFopen(name);
++  if (!f) {
++    return false;
++  }
++  out.clear();
++  char buffer[512];
++  size_t n;
++  while ((n = std::fread(buffer, 1, sizeof(buffer), f)) > 0 && out.size() < 4096) {
++    out.append(buffer, n);
++  }
++  std::fclose(f);
++  return true;
++}
++
++// ---------------------------------------------------------------------------
++// Shaders
++// ---------------------------------------------------------------------------
++
++const char kShaders[] = R"(
++cbuffer Constants : register(b0) {
++  uint2 origin;          // region origin in the colour / depth render targets
++  uint2 size;            // region size (host pixels)
++  uint2 out_size;        // output size of this pass
++  float2 inv_size;       // 1 / size
++  float focal;           // host pixels
++  float ao_radius;       // view space, near-plane units
++  float ao_strength;
++  float ao_max_px;       // host pixels
++  float bloom_threshold;
++  float bloom_strength;
++  float exposure;
++  float saturation;
++  float contrast;
++  float shoulder;
++  float white;
++  float lift;
++  float step;
++  float scale;
++  uint flags;
++  uint ao_samples;
++  uint ao_div;
++  uint frame;
++  float vibrance;
++  float filmic;
++  float split;
++  float temperature;
++  float tint;
++  float vignette;
++  float sharpen;
++  float black;
++  float sky;
++  float horizon;
++  float sky_top_r;
++  float sky_top_g;
++  float sky_top_b;
++  float sky_hor_r;
++  float sky_hor_g;
++  float sky_hor_b;
++  float void_level;
++  float haze;
++  float haze_log_start;
++  float haze_log_inv_range;
++  float ao_color;
++  float skylight;
++  float clarity;
++  float ao_far;          // 0 = AO at every depth
++  float ao_rel;          // MAIN20: AO radius <= ao_rel * z (0 = off)
++};
++Texture2D<float4> t0 : register(t0);
++Texture2D<float4> t1 : register(t1);
++Texture2D<float4> t2 : register(t2);
++Texture2D<float4> t3 : register(t3);
++Texture2D<float4> t4 : register(t4);
++RWTexture2D<float4> u0 : register(u0);
++RWTexture2D<float> u0_r : register(u0);    // R32 sky average (4 x 1)
++RWTexture2D<float4> u1 : register(u1);     // final: 1/8 res bright pass (next frame's bloom)
++RWTexture3D<float4> u2 : register(u2);     // lut_main: the grade LUT (32^3)
++RWTexture2D<float4> u2s : register(u2);    // final: 1/8 res sky sums (rgb mean, a = sky fraction)
++Texture3D<float4> t5 : register(t5);       // final: the grade LUT
++SamplerState s0 : register(s0);
++
++float LinZ(float d) { return 1.0 / max(d, 1e-7); }
++float3 ViewPos(float2 p, float z) { return float3((p - 0.5 * float2(size)) * (z / focal), z); }
++float DepthAt(int2 p) {
++  p = clamp(p, int2(0, 0), int2(size) - 1);
++  return t0.Load(int3(int2(origin) + p, 0)).r;
++}
++
++static const uint kBayer[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
++
++// Gamma 2.0 (square / sqrt): exact round trip, a fraction of the cost of pow.
++float3 ToLinear(float3 c) { return c * c; }
++float3 ToGamma(float3 c) { return sqrt(saturate(c)); }
++float Luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
++
++// AO resolution (size / ao_div): x = occlusion (1 = open), y = linear depth (0 = sky),
++// z = up component of the view space normal (-1 down .. 1 up).
++float3 AoAt(uint2 id) {
++  int2 pf = int2(id) * int(ao_div) + int(ao_div / 2u);
++  int st = max(1, int(scale));
++  // LIGHT19: the centre and its 4 neighbours in one batch of loads (the
++  // neighbours used to wait for the centre's early-out test).
++  // SP_OLD = the session-15 order (option v15, for A/B only).
++  float d = DepthAt(pf);
++#ifdef SP_OLD
++  if (d <= 1e-6) return float3(1.0, 0.0, 0.0);
++#endif
++  float d_r = DepthAt(pf + int2(st, 0));
++  float d_l = DepthAt(pf - int2(st, 0));
++  float d_d = DepthAt(pf + int2(0, st));
++  float d_u = DepthAt(pf - int2(0, st));
++  if (d <= 1e-6) return float3(1.0, 0.0, 0.0);
++  float z = LinZ(d);
++  float2 pc = float2(pf) + 0.5;
++  float3 P = ViewPos(pc, z);
++  float3 pr = ViewPos(pc + float2(st, 0), LinZ(d_r));
++  float3 pl = ViewPos(pc - float2(st, 0), LinZ(d_l));
++  float3 pd = ViewPos(pc + float2(0, st), LinZ(d_d));
++  float3 pu = ViewPos(pc - float2(0, st), LinZ(d_u));
++  float3 dx = abs(pr.z - z) < abs(z - pl.z) ? pr - P : P - pl;
++  float3 dy = abs(pd.z - z) < abs(z - pu.z) ? pd - P : P - pu;
++  float3 n = cross(dy, dx);
++  float nn = dot(n, n);
++  n = nn > 0.0 ? n * rsqrt(nn) : float3(0.0, 0.0, -1.0);
++  if (dot(n, P) > 0.0) n = -n;
++  // Beyond ao_far: open AO but keep the normal (skylight uses it).
++  if (ao_far > 0.0 && z > ao_far) return float3(1.0, min(z, 60000.0), -n.y);
++  float r_w = ao_rel > 0.0 ? min(ao_radius, ao_rel * z) : ao_radius;
++  float r_px = clamp(r_w * focal * d, 2.0 * scale, ao_max_px);
++  float r2 = r_w * r_w;
++  uint k = (id.x & 3u) * 4u + (id.y & 3u);
++  float rot = (float(kBayer[k]) + 0.5) * (6.2831853 / 16.0);
++  float jit = float(kBayer[(k + 5u) & 15u]) / 16.0;
++  // One sincos per pixel; the golden-angle steps are a constant rotation.
++  float2 dir;
++  sincos(rot, dir.y, dir.x);
++  const float gc = -0.7373688, gs = 0.6754903;  // cos / sin(2.3999632)
++  float occ = 0.0;
++  float inv_n = 1.0 / float(ao_samples);
++#ifndef SP_OLD
++  if (ao_samples <= 8u) {
++    // LIGHT19: up to 8 samples unrolled, all 8 depth loads issued together
++    // (the [loop] below waits for one load per iteration). Same positions,
++    // weights and order; samples >= ao_samples are masked out.
++    float2 spos[8];
++    float sdep[8];
++    [unroll] for (uint i = 0; i < 8u; ++i) {
++      float t = (float(i) + jit + 0.5) * inv_n;
++      spos[i] = floor(pc + dir * (r_px * t));
++      dir = float2(gc * dir.x - gs * dir.y, gs * dir.x + gc * dir.y);
++      sdep[i] = DepthAt(int2(spos[i]));
++    }
++    [unroll] for (uint j = 0; j < 8u; ++j) {
++      float ds = sdep[j];
++      if (j >= ao_samples || ds <= 1e-6) continue;
++      float3 v = ViewPos(spos[j] + 0.5, LinZ(ds)) - P;
++      float vv = dot(v, v);
++      float falloff = saturate(1.0 - vv / r2);
++      occ += falloff * saturate(dot(v, n) * rsqrt(vv + 1e-8) - 0.15);
++    }
++    float ao8 = saturate(1.0 - ao_strength * occ * (2.0 * inv_n));
++    return float3(ao8, min(z, 60000.0), -n.y);
++  }
++#endif
++  [loop] for (uint i = 0; i < ao_samples; ++i) {
++    float t = (float(i) + jit + 0.5) * inv_n;
++    float2 sp = pc + dir * (r_px * t);
++    dir = float2(gc * dir.x - gs * dir.y, gs * dir.x + gc * dir.y);
++    int2 si = int2(floor(sp));
++    float ds = DepthAt(si);
++    if (ds <= 1e-6) continue;
++    float3 v = ViewPos(float2(si) + 0.5, LinZ(ds)) - P;
++    float vv = dot(v, v);
++    float falloff = saturate(1.0 - vv / r2);
++    occ += falloff * saturate(dot(v, n) * rsqrt(vv + 1e-8) - 0.15);
++  }
++  float ao = saturate(1.0 - ao_strength * occ * (2.0 * inv_n));
++  return float3(ao, min(z, 60000.0), -n.y);  // RGBA16F: keep z finite
++}
++
++[numthreads(8, 8, 1)]
++void ao_main(uint3 id : SV_DispatchThreadID) {
++  if (any(id.xy >= out_size)) return;
++  u0[id.xy] = float4(AoAt(id.xy), 0.0);
++}
++
++// AO + its 4x4 depth-aware blur in ONE pass (no extra barrier stage, no
++// ao_raw round trip): a 19x19 tile = 16x16 outputs + halo (1 before, 2
++// after) computed into groupshared, then the same blur as ao_blur_main.
++// Halo texels outside the image are clamped exactly like the blur's loads.
++groupshared float3 g_ao[361];
++// 16 x 16 threads fill the 19 x 19 tile (the first 105 also do a second
++// texel): full waves, same texels and blur as a 19 x 19 group.
++void AoTile(uint t, uint2 gid) {
++  int2 q = int2(gid) * 16 - 1 + int2(t % 19u, t / 19u);
++  q = clamp(q, int2(0, 0), int2(out_size) - 1);
++  g_ao[t] = AoAt(uint2(q));
++}
++[numthreads(16, 16, 1)]
++void ao_fused_main(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
++  AoTile(gi, gid.xy);
++  if (gi < 361u - 256u) AoTile(gi + 256u, gid.xy);
++  GroupMemoryBarrierWithGroupSync();
++  uint2 l = uint2(gi & 15u, gi >> 4);
++  uint2 o = gid.xy * 16u + l;
++  if (any(o >= out_size)) return;
++  float3 c = g_ao[(l.y + 1u) * 19u + l.x + 1u];
++  if (c.y <= 0.0) { u0[o] = float4(1.0, 0.0, 0.0, 0.0); return; }
++  if (ao_far > 0.0 && c.y > ao_far) { u0[o] = float4(c, 0.0); return; }
++  float2 sum = 0.0;
++  float wsum = 0.0;
++  float inv_tol = 1.0 / (0.05 * c.y);
++  [unroll] for (uint y = 0; y < 4; ++y) {
++    [unroll] for (uint x = 0; x < 4; ++x) {
++      float3 s = g_ao[(l.y + y) * 19u + l.x + x];
++      float w = s.y > 0.0 ? saturate(1.0 - abs(s.y - c.y) * inv_tol) : 0.0;
++      sum += s.xz * w;
++      wsum += w;
++    }
++  }
++  float2 r = wsum > 0.0 ? sum / wsum : c.xz;
++  u0[o] = float4(r.x, c.y, r.y, 0.0);
++}
++
++// 4x4 depth-aware blur (matches the 4x4 rotation pattern). The 8x8 group
++// loads its 11x11 input tile (1 before, 2 after, clamped like single loads)
++// once into groupshared memory: same texels, weights and order.
++groupshared float3 g_ab[121];
++void AoBlurTile(uint t, uint2 gid) {
++  int2 q = int2(gid) * 8 - 1 + int2(t % 11u, t / 11u);
++  q = clamp(q, int2(0, 0), int2(out_size) - 1);
++  g_ab[t] = t0.Load(int3(q, 0)).xyz;
++}
++[numthreads(8, 8, 1)]
++void ao_blur_main(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
++  AoBlurTile(gi, gid.xy);
++  if (gi < 121u - 64u) AoBlurTile(gi + 64u, gid.xy);
++  GroupMemoryBarrierWithGroupSync();
++  uint2 o = gid.xy * 8u + gt.xy;
++  if (any(o >= out_size)) return;
++  float3 c = g_ab[(gt.y + 1u) * 11u + gt.x + 1u];
++  if (c.y <= 0.0) { u0[o] = float4(1.0, 0.0, 0.0, 0.0); return; }
++  if (ao_far > 0.0 && c.y > ao_far) { u0[o] = float4(c, 0.0); return; }
++  float2 sum = 0.0;
++  float wsum = 0.0;
++  float inv_tol = 1.0 / (0.05 * c.y);
++  [unroll] for (uint y = 0; y < 4; ++y) {
++    [unroll] for (uint x = 0; x < 4; ++x) {
++      float3 sm = g_ab[(gt.y + y) * 11u + gt.x + x];
++      float w = sm.y > 0.0 ? saturate(1.0 - abs(sm.y - c.y) * inv_tol) : 0.0;
++      sum += sm.xz * w;
++      wsum += w;
++    }
++  }
++  float2 r = wsum > 0.0 ? sum / wsum : c.xz;
++  u0[o] = float4(r.x, c.y, r.y, 0.0);
++}
++
++// 1/8 res 13-tap dual filter of the previous frame's 1/8 res bright pass
++// (written by final_main; rgb = bright pass, a = luma), spread = step 1/8 res texels.
++[numthreads(8, 8, 1)]
++void bloom_blur_main(uint3 id : SV_DispatchThreadID) {
++  if (any(id.xy >= out_size)) return;
++  uint2 src_size;
++  t0.GetDimensions(src_size.x, src_size.y);
++  float2 inv_src = 1.0 / float2(src_size);
++  float2 uv = (float2(id.xy) + 0.5) * inv_src;
++  float2 o = inv_src * step;
++  float4 a = t0.SampleLevel(s0, uv + o * float2(-2, -2), 0.0);
++  float4 b = t0.SampleLevel(s0, uv + o * float2(0, -2), 0.0);
++  float4 c = t0.SampleLevel(s0, uv + o * float2(2, -2), 0.0);
++  float4 d = t0.SampleLevel(s0, uv + o * float2(-1, -1), 0.0);
++  float4 e = t0.SampleLevel(s0, uv + o * float2(1, -1), 0.0);
++  float4 f = t0.SampleLevel(s0, uv + o * float2(-2, 0), 0.0);
++  float4 g = t0.SampleLevel(s0, uv, 0.0);
++  float4 h = t0.SampleLevel(s0, uv + o * float2(2, 0), 0.0);
++  float4 i = t0.SampleLevel(s0, uv + o * float2(-1, 1), 0.0);
++  float4 j = t0.SampleLevel(s0, uv + o * float2(1, 1), 0.0);
++  float4 k = t0.SampleLevel(s0, uv + o * float2(-2, 2), 0.0);
++  float4 l = t0.SampleLevel(s0, uv + o * float2(0, 2), 0.0);
++  float4 m = t0.SampleLevel(s0, uv + o * float2(2, 2), 0.0);
++  float4 acc = (d + e + i + j) * 0.125 + (a + c + k + m) * 0.03125 + (b + f + h + l) * 0.0625 +
++               g * 0.125;
++  u0[id.xy] = acc;
++}
++
++// MAIN20: THIS frame's 1/8 res bright pass + luma (bloom, clarity), from the
++// colour target before final (the previous frame's one lags behind the camera
++// and pumps on fast turns). One group = one 1/8 res texel (8 x 8 pixels).
++groupshared float4 g_bp[64];
++[numthreads(8, 8, 1)]
++void bright_main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
++  bool inside = all(id.xy < size);
++  int2 p = min(int2(id.xy), int2(size) - 1);
++  float3 lin = ToLinear(t0.Load(int3(int2(origin) + p, 0)).rgb);
++  float l = Luma(lin);
++  float knee = bloom_threshold * 0.5;
++  float soft = clamp(l - bloom_threshold + knee, 0.0, 2.0 * knee);
++  soft = soft * soft / (4.0 * knee + 1e-5);
++  float contribution = max(soft, l - bloom_threshold) / max(l, 1e-4);
++  g_bp[gi] = inside ? float4(lin * contribution, l) : 0.0.xxxx;
++  GroupMemoryBarrierWithGroupSync();
++  if (gi < 8u) {
++    float4 col = 0.0;
++    [unroll] for (uint r = 0; r < 8; ++r) col += g_bp[gi + r * 8u];
++    g_bp[gi] = col;
++  }
++  GroupMemoryBarrierWithGroupSync();
++  if (gi == 0u) {
++    float4 sum = 0.0;
++    [unroll] for (uint r = 0; r < 8; ++r) sum += g_bp[r];
++    u0[gid.xy] = sum * (1.0 / 64.0);
++  }
++}
++
++// One group: average linear colour of the sky pixels (depth 0, not black),
++// smoothed over time. Input t0 = the 1/8 res sky sums written by the previous
++// frame's final pass (rgb = mean linear sky colour of the 8x8 block, a = sky
++// fraction of the block), read on a 64 x 32 grid; t2 = the previous sky
++// average (ping-pong, so this pass never reads what it writes and may run
++// next to final). Output u0_r 4 x 1: r g b, fraction of sky.
++groupshared float4 g_sky[256];
++[numthreads(256, 1, 1)]
++void sky_main(uint3 id : SV_DispatchThreadID) {
++  float4 acc = 0.0;
++  if (flags & 131072u) {
++    // This frame's colour (t3) + depth (t1), before final changes them.
++    [unroll] for (uint r = 0; r < 8; ++r) {
++      uint row = (id.x >> 6) * 8u + r;
++      int2 p = int2((float2(id.x & 63u, row) + 0.5) * float2(size) / float2(64.0, 32.0));
++      int3 rp = int3(int2(origin) + p, 0);
++      float d = t1.Load(rp).r;
++      float3 c = t3.Load(rp).rgb;
++      if (d <= 1e-6 && Luma(c) > 0.03) acc += float4(ToLinear(c), 1.0);
++    }
++  } else if (flags & 32768u) {
++    uint2 ss;
++    t0.GetDimensions(ss.x, ss.y);
++    [unroll] for (uint r = 0; r < 8; ++r) {
++      uint row = (id.x >> 6) * 8u + r;
++      int2 p = int2((float2(id.x & 63u, row) + 0.5) * float2(ss) / float2(64.0, 32.0));
++      float4 v = t0.Load(int3(p, 0));
++      acc += float4(v.rgb * v.a, v.a);
++    }
++  }
++  g_sky[id.x] = acc;
++  GroupMemoryBarrierWithGroupSync();
++  [unroll] for (uint s = 128; s > 0; s >>= 1) {
++    if (id.x < s) g_sky[id.x] += g_sky[id.x + s];
++    GroupMemoryBarrierWithGroupSync();
++  }
++  if (id.x < 4) {
++    float4 t = g_sky[0];
++    uint ch = id.x;
++    float prev = t2.Load(int3(ch, 0, 0)).r;
++    float pl = Luma(float3(t2.Load(int3(0, 0, 0)).r, t2.Load(int3(1, 0, 0)).r, t2.Load(int3(2, 0, 0)).r));
++    bool have = t.w > 0.5;
++    float v = have ? (ch < 3u ? t[ch] / t.w : t.w / 2048.0) : (ch < 3u ? prev : 0.0);
++    // First use: take the new value at once (no sky yet = 0, never the
++    // undefined contents of a new texture). A big change of the sky
++    // brightness (cut, interior -> exterior, time of day jump) adapts in ~10
++    // frames instead of ~40; no sky on screen keeps the last sky colour.
++    // No valid sky sums (history invalidated) or no previous sky yet: fresh
++    // history, never an old average carried across a discontinuity.
++    bool fresh = frame == 0u || !(flags & 32768u) || !(pl > 1e-6) || !(abs(prev) < 1e6) ||
++                 !(abs(pl) < 1e6);
++    float nl = have ? Luma(t.rgb / t.w) : pl;
++    float rate = abs(nl - pl) > 0.6 * max(pl, 0.02) ? 0.3 : 0.08;
++    u0_r[uint2(ch, 0)] = fresh ? (have ? v : 0.0) : lerp(prev, v, rate);
++  }
++}
++
++// The colour grade, linear scene colour -> display colour (gamma 2), applied
++// through a 32^3 LUT: lut_main bakes it (when the options change), final_main
++// samples it. Input coordinate = sqrt(lin / kLutMax).
++static const float kLutMax = 1.5;
++float3 Grade(float3 lin) {
++  lin *= exposure;
++  // White balance.
++  lin *= float3(1.0 + 0.08 * temperature, 1.0 - 0.05 * tint, 1.0 - 0.08 * temperature);
++  float l = Luma(lin);
++  // Split tone: cool shadows, warm highlights (luma preserved).
++  if (split > 0.0 && l > 0.0) {
++    float wl = smoothstep(0.02, 0.5, l);
++    float3 tone = lerp(float3(1.0 - 0.07 * split, 1.0 + 0.01 * split, 1.0 + 0.10 * split),
++                       float3(1.0 + 0.06 * split, 1.0 + 0.01 * split, 1.0 - 0.09 * split), wl);
++    lin *= tone;
++    lin *= l / max(Luma(lin), 1e-6);
++  }
++  if (contrast != 1.0 && l > 0.0) lin *= pow(max(l / 0.18, 1e-6), contrast - 1.0);
++  l = Luma(lin);
++  lin = max(lerp(l.xxx, lin, saturation), 0.0);
++  if (vibrance != 0.0) {
++    float mx = max(lin.r, max(lin.g, lin.b)), mn = min(lin.r, min(lin.g, lin.b));
++    float sat = (mx - mn) / max(mx, 1e-4);
++    lin = max(lerp(Luma(lin).xxx, lin, 1.0 + vibrance * (1.0 - sat)), 0.0);
++  }
++  // Extended Reinhard shoulder: [shoulder, white] -> [shoulder, 1].
++  float r = 1.0 - shoulder;
++  if (r > 0.0) {
++    float wr = max(white - shoulder, r) / r;
++    float3 y = max(lin - shoulder, 0.0) / r;
++    float3 yt = y * (1.0 + y / (wr * wr)) / (1.0 + y);
++    lin = lin > shoulder ? shoulder + r * yt : lin;
++  }
++  if (black > 0.0) lin = max(lin - black, 0.0) / (1.0 - black);
++  float3 o = ToGamma(lin);
++  // Filmic S-curve on luma in display space (deeper shadows, brighter
++  // highlights, black and white stay put), hue kept.
++  if (filmic > 0.0) {
++    float gl = max(dot(o, float3(0.2126, 0.7152, 0.0722)), 1e-5);
++    float sl = gl * gl * (3.0 - 2.0 * gl);
++    float nl = lerp(gl, sl, filmic);
++    o = saturate(o * (nl / gl));
++  }
++  return o + lift * (1.0 - o);
++}
++
++[numthreads(4, 4, 4)]
++void lut_main(uint3 id : SV_DispatchThreadID) {
++  float3 e = float3(id) * (1.0 / 31.0);
++  u2[id] = float4(Grade(e * e * kLutMax), 1.0);
++}
++
++float3 SkyGradient(float yf) {
++  float t = pow(saturate(yf / horizon), 0.8);
++  return lerp(float3(sky_top_r, sky_top_g, sky_top_b), float3(sky_hor_r, sky_hor_g, sky_hor_b), t);
++}
++
++// Full resolution, 8x8 groups. t1 depth, t2 blurred occlusion, t3 bloom (1/8
++// res, blurred), t4 sky average. Colour: SP_INPLACE = read + write the colour
++// render target itself through u0 (typed UAV load, each pixel reads only its
++// own group's original colours, kept in groupshared memory before any write);
++// else t0 = colour SRV and u0 = the separate output (copied back afterwards).
++// u1 = 1/8 res bright pass of this frame for the next frame's bloom.
++groupshared float3 g_col[64];
++groupshared float4 g_bl[64];
++groupshared float4 g_sk[64];
++[numthreads(8, 8, 1)]
++void final_main(uint3 id : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID,
++                uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
++  bool inside = all(id.xy < size);
++  int2 p = min(int2(id.xy), int2(size) - 1);
++  int3 rp = int3(int2(origin) + p, 0);
++#ifdef SP_INPLACE
++  float4 c4 = u0[rp.xy];
++#else
++  float4 c4 = t0.Load(rp);
++#endif
++  float3 c = c4.rgb;
++  g_col[gi] = c;
++  GroupMemoryBarrierWithGroupSync();
++  float d = t1.Load(rp).r;
++  float z = d > 1e-6 ? LinZ(d) : 0.0;
++  bool is_void = z <= 0.0 && Luma(c) <= 0.03;
++  bool is_sky = z <= 0.0 && !is_void;
++  // Contrast-adaptive sharpening (geometry only; the sky stays smooth). The
++  // neighbours come from this group; at a group edge the opposite neighbour
++  // stands in (mirror), so no pixel of another group is needed.
++  if ((flags & 2048u) && z > 0.0) {
++    float3 n = g_col[gt.y > 0u ? gi - 8u : gi + 8u];
++    float3 s = g_col[gt.y < 7u ? gi + 8u : gi - 8u];
++    float3 e = g_col[gt.x < 7u ? gi + 1u : gi - 1u];
++    float3 w = g_col[gt.x > 0u ? gi - 1u : gi + 1u];
++    float3 mn = min(c, min(min(n, s), min(e, w))), mx = max(c, max(max(n, s), max(e, w)));
++    float amp = sqrt(saturate(min(mn.g, 1.0 - mx.g) / max(mx.g, 1e-4)));
++    float wgt = amp * (-1.0 / lerp(8.0, 4.5, saturate(sharpen)));
++    c = saturate((c + (n + s + e + w) * wgt) * (1.0 / (1.0 + 4.0 * wgt)));
++  }
++  float3 lin = ToLinear(c);
++  // This frame's sky pixels (unsharpened, before any change) -> 1/8 res sky
++  // sums for the next frame's sky average.
++  if (flags & 16384u) g_sk[gi] = (inside && is_sky) ? float4(lin, 1.0) : 0.0.xxxx;
++  float yf = (float(p.y) + 0.5) * inv_size.y;
++  float2 uv = (float2(p) + 0.5) * inv_size;
++
++  // Sky colour reference (smoothed): scales the configured gradient so night
++  // skies stay dark; no sky seen yet -> no sky / void / haze changes.
++  float4 sky_avg = float4(t4.Load(int3(0, 0, 0)).r, t4.Load(int3(1, 0, 0)).r,
++                          t4.Load(int3(2, 0, 0)).r, t4.Load(int3(3, 0, 0)).r);
++  float sky_l = Luma(sky_avg.rgb);
++  float have_sky = saturate(sky_l * 200.0);
++  float3 hor = float3(sky_hor_r, sky_hor_g, sky_hor_b) *
++               (sky_l / max(Luma(float3(sky_hor_r, sky_hor_g, sky_hor_b)), 1e-4));
++  // Haze colour: the horizon tint at the scene's sky brightness, leaning
++  // towards the real sky hue.
++  float3 haze_col = lerp(sky_avg.rgb, hor, 0.6);
++
++  float ao = 1.0, up = 0.0;
++  if ((flags & (1u | 8u)) && z > 0.0) {
++    uint2 ao_size;
++    t2.GetDimensions(ao_size.x, ao_size.y);
++    float2 hp = (float2(p) + 0.5) / float(ao_div);
++    float3 s = t2.SampleLevel(s0, hp / float2(ao_size), 0.0).xyz;
++    if (abs(s.y - z) > 0.05 * z) {
++      // Across a depth edge: the nearest texel of the four with a matching
++      // depth (else the nearest one).
++      // One gather of the four depths (w z x y = b + (0,0) (1,0) (0,1) (1,1)).
++      int2 b = int2(floor(hp - 0.5));
++      float2 f = hp - 0.5 - float2(b);
++      float4 gd = t2.GatherGreen(s0, (float2(b) + 1.0) / float2(ao_size));
++      float4 dz = float4(gd.w, gd.z, gd.x, gd.y);
++      bool4 ok = abs(dz - z) <= 0.05 * z;
++      uint ni = uint(f.x + 0.5) + 2u * uint(f.y + 0.5);
++      bool nok = ni == 0u ? ok.x : ni == 1u ? ok.y : ni == 2u ? ok.z : ok.w;
++      uint pick = nok ? ni : ok.x ? 0u : ok.y ? 1u : ok.z ? 2u : ok.w ? 3u : ni;
++      int2 q = clamp(b + int2(pick & 1u, pick >> 1), int2(0, 0), int2(ao_size) - 1);
++      s = t2.Load(int3(q, 0)).xyz;
++      // Previous frame's AO (lag mode): nothing at this depth -> no AO
++      // rather than a misplaced dark halo.
++      if ((flags & 65536u) && abs(s.y - z) > 0.05 * z) s = float3(1.0, 0.0, 0.0);
++    }
++    ao = s.y > 0.0 ? s.x : 1.0;
++    up = s.y > 0.0 ? s.z : 0.0;
++  }
++  // Occlusion with a cool tint (ambient sky light is what gets blocked).
++  if (flags & 1u) {
++    lin *= ao * lerp(1.0.xxx, float3(0.86, 0.95, 1.12), (1.0 - ao) * ao_color);
++    // Hemisphere sky light: up-facing surfaces get more (slightly cool) sky
++    // light, down-facing ones less; blocked by the occlusion like the sky is.
++    if (skylight > 0.0)
++      lin *= max(1.0 + skylight * ao * up * (up > 0.0 ? float3(0.92, 1.0, 1.12) : 0.8.xxx), 0.0);
++  }
++
++  float haze_f = 0.0;
++  if ((flags & 256u) && z > 0.0) {
++    haze_f = saturate((log2(z) - haze_log_start) * haze_log_inv_range);
++    haze_f = haze * haze_f * haze_f * (3.0 - 2.0 * haze_f) * have_sky;
++    lin = lerp(lin, haze_col, haze_f);
++  }
++  if ((flags & 64u) && is_sky) {
++    // Keep the clouds: detail = the game's sky brightness relative to its average.
++    float detail = pow(max(Luma(lin), 1e-5) / max(sky_l, 1e-4), 0.85);
++    float grad_scale = sky_l / max(Luma(SkyGradient(horizon * 0.5)), 1e-4);
++    float3 regraded = SkyGradient(yf) * grad_scale * detail;
++    lin = lerp(lin, regraded, sky * have_sky);
++  }
++  if ((flags & 128u) && is_void) {
++    // Fill the holes with distant haze: the horizon colour, a little darker
++    // towards the bottom of the screen.
++    lin = lerp(lin, haze_col * void_level * lerp(1.0, 0.8, yf), have_sky);
++  }
++
++  if (flags & 4096u) {
++    // Bright pass of this frame (soft knee) + luma, 8x8 box -> one 1/8 res texel.
++    float l = Luma(lin);
++    float knee = bloom_threshold * 0.5;
++    float soft = clamp(l - bloom_threshold + knee, 0.0, 2.0 * knee);
++    soft = soft * soft / (4.0 * knee + 1e-5);
++    float contribution = max(soft, l - bloom_threshold) / max(l, 1e-4);
++    g_bl[gi] = inside ? float4(lin * contribution, l) : 0.0.xxxx;
++  } else {
++    g_bl[gi] = 0.0.xxxx;
++  }
++  if (flags & (2u | 8192u)) {
++    // Blurred 1/8 res bloom + luma (previous frame), one bilinear sample.
++    uint2 bs;
++    t3.GetDimensions(bs.x, bs.y);
++    float4 bl = t3.SampleLevel(s0, (float2(p) + 0.5) / (8.0 * float2(bs)), 0.0);
++    if ((flags & 8192u) && z > 0.0) {
++      // Clarity: local contrast against the surrounding (blurred) brightness.
++      float ratio = clamp((Luma(lin) + 0.01) / (bl.a + 0.01), 0.5, 2.0);
++      lin *= exp2(clarity * log2(ratio));
++    }
++    if (flags & 2u) lin += bl.rgb * bloom_strength;
++  }
++  float3 o;
++  if (flags & 4u) {
++    // Grade (exposure ... filmic, lift) from the 32^3 LUT (lut_main).
++    float3 uvw = sqrt(saturate(lin * (1.0 / kLutMax))) * (31.0 / 32.0) + (0.5 / 32.0);
++    o = t5.SampleLevel(s0, uvw, 0.0).rgb;
++    float2 dv = (uv - 0.5) * float2(float(size.x) * inv_size.y, 1.0);
++    o *= 1.0 - vignette * smoothstep(0.45, 1.3, length(dv));
++    // Dither against banding in the smooth sky gradient (8-bit target).
++    uint k = (uint(p.x) & 3u) * 4u + (uint(p.y) & 3u);
++    o += (float(kBayer[k]) / 16.0 - 0.47) / 255.0;
++  } else {
++    o = ToGamma(lin);
++  }
++#ifdef SP_DEBUG
++  if (flags & 8u) o = ao.xxx;
++  if (flags & 16u) o = z > 0.0 ? frac(log2(z) * 0.5).xxx : float3(0.2, 0.4, 1.0);
++  if (flags & 512u) {
++    // log2(z) 6..24 as grey; marks at every 2 (start/end of the haze ramp in red/green).
++    float lz = log2(max(z, 1.0));
++    o = z > 0.0 ? saturate((lz - 6.0) / 18.0).xxx : float3(0.2, 0.4, 1.0);
++    if (z > 0.0 && abs(lz - haze_log_start) < 0.05) o = float3(1, 0, 0);
++    if (z > 0.0 && abs(lz - (haze_log_start + 1.0 / max(haze_log_inv_range, 1e-4))) < 0.05) o = float3(0, 1, 0);
++  }
++  if (flags & 1024u) o = is_void ? float3(1, 0, 1) : is_sky ? float3(0, 0, 1) : haze_f.xxx / max(haze, 1e-3);
++#endif
++#ifdef SP_INPLACE
++  if (inside) u0[rp.xy] = float4(saturate(o), c4.a);
++#else
++  if (inside) u0[p] = float4(saturate(o), c4.a);
++#endif
++  // Group sums of the bright pass and the sky (barriers outside any branch).
++  GroupMemoryBarrierWithGroupSync();
++  if (gi < 8u) {
++    float4 col = 0.0;
++    [unroll] for (uint r = 0; r < 8; ++r) col += g_bl[gi + r * 8u];
++    g_bl[gi] = col;
++    if (flags & 16384u) {
++      float4 sk = 0.0;
++      [unroll] for (uint r = 0; r < 8; ++r) sk += g_sk[gi + r * 8u];
++      g_sk[gi] = sk;
++    }
++  }
++  GroupMemoryBarrierWithGroupSync();
++  if (gi == 0u) {
++    if (flags & 4096u) {
++      float4 sum = 0.0;
++      [unroll] for (uint r = 0; r < 8; ++r) sum += g_bl[r];
++      u1[gid.xy] = sum * (1.0 / 64.0);
++    }
++    if (flags & 16384u) {
++      float4 sk = 0.0;
++      [unroll] for (uint r = 0; r < 8; ++r) sk += g_sk[r];
++      u2s[gid.xy] = sk.w > 0.0 ? float4(sk.rgb / sk.w, sk.w * (1.0 / 64.0)) : 0.0.xxxx;
++    }
++  }
++}
++
++// LIGHT19 final (default; option v15 = final_main above). Same maths as
++// final_main (no debug views), restructured for latency: every fetch that
++// does not depend on another one (colour, depth, AO, bloom) is issued at the
++// top, before the first barrier, so a thread waits for ONE memory round trip
++// instead of a chain of 4-5; the sky average and everything derived from it
++// is computed once per group (thread 0) into groupshared memory; texture
++// sizes come from the constants (no GetDimensions).
++groupshared float4 g_skyc[4];  // sky_avg | hor, have_sky | haze_col, sky_l | grad_scale
++[numthreads(8, 8, 1)]
++void final2_main(uint3 id : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID,
++                 uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
++  bool inside = all(id.xy < size);
++  int2 p = min(int2(id.xy), int2(size) - 1);
++  int3 rp = int3(int2(origin) + p, 0);
++#ifdef SP_INPLACE
++  float4 c4 = u0[rp.xy];
++#else
++  float4 c4 = t0.Load(rp);
++#endif
++  float d = t1.Load(rp).r;
++  float2 pcen = float2(p) + 0.5;
++  uint2 ao_size = (size + ao_div - 1u) / ao_div;
++  float2 hp = pcen / float(ao_div);
++  float3 s = float3(1.0, 0.0, 0.0);
++  if (flags & 1u) s = t2.SampleLevel(s0, hp / float2(ao_size), 0.0).xyz;
++  float4 bl = 0.0.xxxx;
++  if (flags & (2u | 8192u)) {
++    uint2 bs = (size + 7u) / 8u;
++    bl = t3.SampleLevel(s0, pcen / (8.0 * float2(bs)), 0.0);
++  }
++  if (gi == 0u) {
++    float4 sky_avg = 0.0.xxxx;
++    if (flags & (64u | 128u | 256u)) {
++      sky_avg = float4(t4.Load(int3(0, 0, 0)).r, t4.Load(int3(1, 0, 0)).r,
++                       t4.Load(int3(2, 0, 0)).r, t4.Load(int3(3, 0, 0)).r);
++    }
++    float sky_l = Luma(sky_avg.rgb);
++    float have_sky = saturate(sky_l * 200.0);
++    float3 hor = float3(sky_hor_r, sky_hor_g, sky_hor_b) *
++                 (sky_l / max(Luma(float3(sky_hor_r, sky_hor_g, sky_hor_b)), 1e-4));
++    float3 haze_col = lerp(sky_avg.rgb, hor, 0.6);
++    float grad_scale = sky_l / max(Luma(SkyGradient(horizon * 0.5)), 1e-4);
++    g_skyc[0] = sky_avg;
++    g_skyc[1] = float4(hor, have_sky);
++    g_skyc[2] = float4(haze_col, sky_l);
++    g_skyc[3] = float4(grad_scale, 0.0, 0.0, 0.0);
++  }
++  float3 c = c4.rgb;
++  g_col[gi] = c;
++  GroupMemoryBarrierWithGroupSync();
++  float z = d > 1e-6 ? LinZ(d) : 0.0;
++  bool is_void = z <= 0.0 && Luma(c) <= 0.03;
++  bool is_sky = z <= 0.0 && !is_void;
++  if ((flags & 2048u) && z > 0.0) {
++    float3 n = g_col[gt.y > 0u ? gi - 8u : gi + 8u];
++    float3 so = g_col[gt.y < 7u ? gi + 8u : gi - 8u];
++    float3 e = g_col[gt.x < 7u ? gi + 1u : gi - 1u];
++    float3 w = g_col[gt.x > 0u ? gi - 1u : gi + 1u];
++    float3 mn = min(c, min(min(n, so), min(e, w))), mx = max(c, max(max(n, so), max(e, w)));
++    float amp = sqrt(saturate(min(mn.g, 1.0 - mx.g) / max(mx.g, 1e-4)));
++    float wgt = amp * (-1.0 / lerp(8.0, 4.5, saturate(sharpen)));
++    c = saturate((c + (n + so + e + w) * wgt) * (1.0 / (1.0 + 4.0 * wgt)));
++  }
++  float3 lin = ToLinear(c);
++  if (flags & 16384u) g_sk[gi] = (inside && is_sky) ? float4(lin, 1.0) : 0.0.xxxx;
++  float yf = pcen.y * inv_size.y;
++  float2 uv = pcen * inv_size;
++  float have_sky = g_skyc[1].w;
++  float3 haze_col = g_skyc[2].rgb;
++  float sky_l = g_skyc[2].w;
++
++  float ao = 1.0, up = 0.0;
++  if ((flags & 1u) && z > 0.0) {
++    if (abs(s.y - z) > 0.05 * z) {
++      int2 b = int2(floor(hp - 0.5));
++      float2 f = hp - 0.5 - float2(b);
++      float4 gd = t2.GatherGreen(s0, (float2(b) + 1.0) / float2(ao_size));
++      float4 dz = float4(gd.w, gd.z, gd.x, gd.y);
++      bool4 ok = abs(dz - z) <= 0.05 * z;
++      uint ni = uint(f.x + 0.5) + 2u * uint(f.y + 0.5);
++      bool nok = ni == 0u ? ok.x : ni == 1u ? ok.y : ni == 2u ? ok.z : ok.w;
++      uint pick = nok ? ni : ok.x ? 0u : ok.y ? 1u : ok.z ? 2u : ok.w ? 3u : ni;
++      int2 q = clamp(b + int2(pick & 1u, pick >> 1), int2(0, 0), int2(ao_size) - 1);
++      s = t2.Load(int3(q, 0)).xyz;
++      if ((flags & 65536u) && abs(s.y - z) > 0.05 * z) s = float3(1.0, 0.0, 0.0);
++    }
++    ao = s.y > 0.0 ? s.x : 1.0;
++    up = s.y > 0.0 ? s.z : 0.0;
++    lin *= ao * lerp(1.0.xxx, float3(0.86, 0.95, 1.12), (1.0 - ao) * ao_color);
++    if (skylight > 0.0)
++      lin *= max(1.0 + skylight * ao * up * (up > 0.0 ? float3(0.92, 1.0, 1.12) : 0.8.xxx), 0.0);
++  }
++
++  if ((flags & 256u) && z > 0.0) {
++    float haze_f = saturate((log2(z) - haze_log_start) * haze_log_inv_range);
++    haze_f = haze * haze_f * haze_f * (3.0 - 2.0 * haze_f) * have_sky;
++    lin = lerp(lin, haze_col, haze_f);
++  }
++  if ((flags & 64u) && is_sky) {
++    float detail = pow(max(Luma(lin), 1e-5) / max(sky_l, 1e-4), 0.85);
++    float3 regraded = SkyGradient(yf) * g_skyc[3].x * detail;
++    lin = lerp(lin, regraded, sky * have_sky);
++  }
++  if ((flags & 128u) && is_void) {
++    lin = lerp(lin, haze_col * void_level * lerp(1.0, 0.8, yf), have_sky);
++  }
++
++  if (flags & 4096u) {
++    float l = Luma(lin);
++    float knee = bloom_threshold * 0.5;
++    float soft = clamp(l - bloom_threshold + knee, 0.0, 2.0 * knee);
++    soft = soft * soft / (4.0 * knee + 1e-5);
++    float contribution = max(soft, l - bloom_threshold) / max(l, 1e-4);
++    g_bl[gi] = inside ? float4(lin * contribution, l) : 0.0.xxxx;
++  } else {
++    g_bl[gi] = 0.0.xxxx;
++  }
++  if ((flags & 8192u) && z > 0.0) {
++    float ratio = clamp((Luma(lin) + 0.01) / (bl.a + 0.01), 0.5, 2.0);
++    lin *= exp2(clarity * log2(ratio));
++  }
++  if (flags & 2u) lin += bl.rgb * bloom_strength;
++  float3 o;
++  if (flags & 4u) {
++    float3 uvw = sqrt(saturate(lin * (1.0 / kLutMax))) * (31.0 / 32.0) + (0.5 / 32.0);
++    o = t5.SampleLevel(s0, uvw, 0.0).rgb;
++    float2 dv = (uv - 0.5) * float2(float(size.x) * inv_size.y, 1.0);
++    o *= 1.0 - vignette * smoothstep(0.45, 1.3, length(dv));
++    uint k = (uint(p.x) & 3u) * 4u + (uint(p.y) & 3u);
++    o += (float(kBayer[k]) / 16.0 - 0.47) / 255.0;
++  } else {
++    o = ToGamma(lin);
++  }
++#ifdef SP_INPLACE
++  if (inside) u0[rp.xy] = float4(saturate(o), c4.a);
++#else
++  if (inside) u0[p] = float4(saturate(o), c4.a);
++#endif
++  GroupMemoryBarrierWithGroupSync();
++  if (gi < 8u) {
++    float4 col = 0.0;
++    [unroll] for (uint r = 0; r < 8; ++r) col += g_bl[gi + r * 8u];
++    g_bl[gi] = col;
++    if (flags & 16384u) {
++      float4 sk = 0.0;
++      [unroll] for (uint r2 = 0; r2 < 8; ++r2) sk += g_sk[gi + r2 * 8u];
++      g_sk[gi] = sk;
++    }
++  }
++  GroupMemoryBarrierWithGroupSync();
++  if (gi == 0u) {
++    if (flags & 4096u) {
++      float4 sum = 0.0;
++      [unroll] for (uint r = 0; r < 8; ++r) sum += g_bl[r];
++      u1[gid.xy] = sum * (1.0 / 64.0);
++    }
++    if (flags & 16384u) {
++      float4 sk = 0.0;
++      [unroll] for (uint r = 0; r < 8; ++r) sk += g_sk[r];
++      u2s[gid.xy] = sk.w > 0.0 ? float4(sk.rgb / sk.w, sk.w * (1.0 / 64.0)) : 0.0.xxxx;
++    }
++  }
++}
++)";
++
++enum Pass {
++  kPassAo,
++  kPassAoBlur,
++  kPassAoFused,
++  kPassBloomBlur,
++  kPassSky,
++  kPassLut,
++  kPassFinal,
++  kPassFinalInPlace,
++  kPassFinalDebug,
++  kPassFinalInPlaceDebug,
++  kPassAoOld,
++  kPassFinal2,
++  kPassFinal2InPlace,
++  kPassBright,
++  kPassCount
++};
++const char* const kEntryPoints[kPassCount] = {
++    "ao_main",    "ao_blur_main", "ao_fused_main", "bloom_blur_main", "sky_main",
++    "lut_main",   "final_main",   "final_main",    "final_main",      "final_main",
++    "ao_main",    "final2_main",  "final2_main",   "bright_main"};
++
++struct Constants {
++  u32 origin[2], size[2], out_size[2];
++  float inv_size[2];
++  float focal, ao_radius, ao_strength, ao_max_px;
++  float bloom_threshold, bloom_strength;
++  float exposure, saturation, contrast, shoulder, white, lift;
++  float step, scale;
++  u32 flags, ao_samples, ao_div, frame;
++  float vibrance, filmic, split, temperature, tint, vignette, sharpen, black;
++  float sky, horizon;
++  float sky_top[3], sky_hor[3];
++  float void_level, haze, haze_log_start, haze_log_inv_range;
++  float ao_color, skylight, clarity;
++  float ao_far;
++  float ao_rel;
++};
++static_assert(sizeof(Constants) == 51 * 4, "constants");
++
++constexpr u32 kSrvCount = 6;
++constexpr u32 kUavCount = 3;
++constexpr u32 kLutSize = 32;
++
++struct Texture {
++  ComPtr<ID3D12Resource> resource;
++  D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
++  u32 width = 0, height = 0, depth = 1;
++};
++
++struct State {
++  bool init_tried = false, init_ok = false;
++  // In-place final compiled + typed UAV loads of RGBA8 supported.
++  bool in_place_ok = false;
++  // Ping-pong history ([parity] = written this apply, [parity ^ 1] = the previous apply's).
++  // streak = consecutive applies with the same feature set and textures: >= 1 -> [prev] holds
++  // valid outputs, >= 2 -> also the blur of the bloom pass from two applies ago (lag mode).
++  u32 parity = 0, streak = 0, history_key = ~0u;
++  bool logged_path = false;
++  bool logged_lag = false;
++  ComPtr<ID3D12RootSignature> root_signature;
++  ComPtr<ID3D12PipelineState> pipelines[kPassCount];
++  // ao: blurred AO (ao_raw only for ao_split); bright: 1/8 res bright pass written by final;
++  // blur: its blurred version; sum: 1/8 res sky sums written by final; sky: the smoothed sky
++  // average (4 x 1).
++  Texture ao_raw, ao[2], bright[2], blur[2], sum[2], sky[2], out, lut;
++  // Options text the LUT was baked for.
++  std::string lut_text;
++  bool lut_valid = false;
++  u64 last_submission = 0;
++  std::vector<std::pair<u64, ComPtr<ID3D12Resource>>> retired;
++  // GPU timestamps of the stages (only with the "gpu_timing" switch file): per apply 4 marks
++  // (start | after stage 1 | after the AO blur | after final) in one of kTqSlots ring slots,
++  // read back once the submission has completed.
++  static constexpr u32 kTqSlots = 8, kTqMarks = 4;
++  bool tq_on = false;
++  ComPtr<ID3D12QueryHeap> tq_heap;
++  ComPtr<ID3D12Resource> tq_readback;
++  const u64* tq_mapping = nullptr;
++  u64 tq_frequency = 0;
++  u64 tq_submission[kTqSlots] = {};
++  bool tq_busy[kTqSlots] = {};
++  u32 tq_next = 0;
++  double tq_sum[3] = {};
++  u32 tq_count = 0, tq_lines = 0;
++  std::chrono::steady_clock::time_point tq_last_log = std::chrono::steady_clock::now();
++};
++// Freed by Shutdown (render target cache shutdown).
++State* g_state = nullptr;
++
++bool Initialize(D3D12CommandProcessor& cp, State& s) {
++  HMODULE compiler = LoadLibraryW(L"d3dcompiler_47.dll");
++  auto compile =
++      compiler ? reinterpret_cast<pD3DCompile>(GetProcAddress(compiler, "D3DCompile")) : nullptr;
++  if (!compile) {
++    REXLOG_ERROR("Scene post: D3DCompile not available");
++    return false;
++  }
++  D3D12_DESCRIPTOR_RANGE ranges[kSrvCount + kUavCount] = {};
++  D3D12_ROOT_PARAMETER parameters[1 + kSrvCount + kUavCount] = {};
++  parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
++  parameters[0].Constants.Num32BitValues = sizeof(Constants) / 4;
++  parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
++  for (u32 i = 0; i < kSrvCount + kUavCount; ++i) {
++    ranges[i].RangeType =
++        i < kSrvCount ? D3D12_DESCRIPTOR_RANGE_TYPE_SRV : D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
++    ranges[i].NumDescriptors = 1;
++    ranges[i].BaseShaderRegister = i < kSrvCount ? i : i - kSrvCount;
++    parameters[1 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
++    parameters[1 + i].DescriptorTable.NumDescriptorRanges = 1;
++    parameters[1 + i].DescriptorTable.pDescriptorRanges = &ranges[i];
++    parameters[1 + i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
++  }
++  D3D12_STATIC_SAMPLER_DESC sampler = {};
++  sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
++  sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
++  sampler.MaxLOD = D3D12_FLOAT32_MAX;
++  sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
++  D3D12_ROOT_SIGNATURE_DESC desc = {};
++  desc.NumParameters = 1 + kSrvCount + kUavCount;
++  desc.pParameters = parameters;
++  desc.NumStaticSamplers = 1;
++  desc.pStaticSamplers = &sampler;
++  s.root_signature.Attach(objects::CreateRootSignature(cp.GetD3D12Provider(), desc));
++  if (!s.root_signature) {
++    REXLOG_ERROR("Scene post: could not create the root signature");
++    return false;
++  }
++  ID3D12Device* device = cp.GetD3D12Provider().GetDevice();
++  // Typed UAV loads of R8G8B8A8_UNORM (the in-place final pass reads the colour render target
++  // through its UAV).
++  bool typed_load = false;
++  {
++    D3D12_FEATURE_DATA_D3D12_OPTIONS options = {};
++    if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options,
++                                              sizeof(options))) &&
++        options.TypedUAVLoadAdditionalFormats) {
++      D3D12_FEATURE_DATA_FORMAT_SUPPORT format_support = {};
++      format_support.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
++      typed_load = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT,
++                                                         &format_support,
++                                                         sizeof(format_support))) &&
++                   (format_support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD) &&
++                   (format_support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE);
++    }
++  }
++  const D3D_SHADER_MACRO in_place_defines[] = {{"SP_INPLACE", "1"}, {nullptr, nullptr}};
++  const D3D_SHADER_MACRO debug_defines[] = {{"SP_DEBUG", "1"}, {nullptr, nullptr}};
++  const D3D_SHADER_MACRO in_place_debug_defines[] = {
++      {"SP_INPLACE", "1"}, {"SP_DEBUG", "1"}, {nullptr, nullptr}};
++  const D3D_SHADER_MACRO old_defines[] = {{"SP_OLD", "1"}, {nullptr, nullptr}};
++  for (u32 i = 0; i < kPassCount; ++i) {
++    const bool in_place_variant =
++        i == kPassFinalInPlace || i == kPassFinalInPlaceDebug || i == kPassFinal2InPlace;
++    // The in-place, v15 A/B and bright variants are optional (missing -> the others).
++    const bool optional = in_place_variant || i == kPassAoOld || i == kPassBright;
++    if (in_place_variant && !typed_load) {
++      continue;
++    }
++    const D3D_SHADER_MACRO* defines = i == kPassFinalInPlace        ? in_place_defines
++                                      : i == kPassFinalDebug        ? debug_defines
++                                      : i == kPassFinalInPlaceDebug ? in_place_debug_defines
++                                      : i == kPassFinal2InPlace     ? in_place_defines
++                                      : i == kPassAoOld             ? old_defines
++                                                                    : nullptr;
++    ID3DBlob* code = nullptr;
++    ID3DBlob* errors = nullptr;
++    HRESULT hr = compile(kShaders, sizeof(kShaders) - 1, "scene_post", defines, nullptr,
++                         kEntryPoints[i], "cs_5_1", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code,
++                         &errors);
++    if (errors) {
++      REXLOG_ERROR("Scene post: {}{}: {}", kEntryPoints[i], optional ? " (in place)" : "",
++                   std::string(static_cast<const char*>(errors->GetBufferPointer()),
++                               errors->GetBufferSize()));
++      errors->Release();
++    }
++    if (FAILED(hr) || !code) {
++      if (code) {
++        code->Release();
++      }
++      REXLOG_ERROR("Scene post: failed to compile {}{} (0x{:08X})", kEntryPoints[i],
++                   optional ? " (in place)" : "", static_cast<u32>(hr));
++      if (optional) {
++        continue;
++      }
++      return false;
++    }
++    D3D12_COMPUTE_PIPELINE_STATE_DESC pso = {};
++    pso.pRootSignature = s.root_signature.Get();
++    pso.CS.pShaderBytecode = code->GetBufferPointer();
++    pso.CS.BytecodeLength = code->GetBufferSize();
++    hr = device->CreateComputePipelineState(&pso, IID_PPV_ARGS(&s.pipelines[i]));
++    code->Release();
++    if (FAILED(hr)) {
++      REXLOG_ERROR("Scene post: failed to create the {} pipeline (0x{:08X})", kEntryPoints[i],
++                   static_cast<u32>(hr));
++      s.pipelines[i].Reset();
++      if (optional) {
++        continue;
++      }
++      return false;
++    }
++  }
++  s.in_place_ok = s.pipelines[kPassFinalInPlace].Get() != nullptr &&
++                  s.pipelines[kPassFinalInPlaceDebug].Get() != nullptr &&
++                  s.pipelines[kPassFinal2InPlace].Get() != nullptr;
++  {
++    // Stage timing with the "gpu_timing" switch file, like the command processor's timer.
++    std::string unused;
++    ID3D12CommandQueue* queue = cp.GetD3D12Provider().GetDirectQueue();
++    if (ReadSwitchFile("gpu_timing", unused) && queue &&
++        SUCCEEDED(queue->GetTimestampFrequency(&s.tq_frequency)) && s.tq_frequency) {
++      D3D12_QUERY_HEAP_DESC query_heap_desc = {};
++      query_heap_desc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
++      query_heap_desc.Count = State::kTqSlots * State::kTqMarks;
++      D3D12_RESOURCE_DESC buffer_desc;
++      objects::FillBufferResourceDesc(buffer_desc, sizeof(u64) * query_heap_desc.Count,
++                                      D3D12_RESOURCE_FLAG_NONE);
++      void* mapping = nullptr;
++      D3D12_RANGE read_range = {0, sizeof(u64) * query_heap_desc.Count};
++      if (SUCCEEDED(device->CreateQueryHeap(&query_heap_desc, IID_PPV_ARGS(&s.tq_heap))) &&
++          SUCCEEDED(device->CreateCommittedResource(
++              &objects::kHeapPropertiesReadback,
++              cp.GetD3D12Provider().GetHeapFlagCreateNotZeroed(), &buffer_desc,
++              D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&s.tq_readback))) &&
++          SUCCEEDED(s.tq_readback->Map(0, &read_range, &mapping))) {
++        s.tq_mapping = static_cast<const u64*>(mapping);
++        s.tq_on = true;
++      } else {
++        s.tq_heap.Reset();
++        s.tq_readback.Reset();
++      }
++    }
++  }
++  REXLOG_INFO("Scene post: initialized (in-place final pass {}, typed UAV loads {})",
++              s.in_place_ok ? "available" : "NOT available", typed_load);
++  return true;
++}
++
++bool EnsureTexture(D3D12CommandProcessor& cp, State& s, Texture& t, u32 width, u32 height,
++                   DXGI_FORMAT format, bool* created = nullptr, u32 depth = 1) {
++  if (t.resource && t.width == width && t.height == height && t.depth == depth) {
++    return true;
++  }
++  if (t.resource) {
++    s.retired.emplace_back(s.last_submission, std::move(t.resource));
++    t.resource.Reset();
++  }
++  D3D12_RESOURCE_DESC d = {};
++  d.Dimension =
++      depth > 1 ? D3D12_RESOURCE_DIMENSION_TEXTURE3D : D3D12_RESOURCE_DIMENSION_TEXTURE2D;
++  d.Width = width;
++  d.Height = height;
++  d.DepthOrArraySize = static_cast<UINT16>(depth);
++  d.MipLevels = 1;
++  d.Format = format;
++  d.SampleDesc.Count = 1;
++  d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
++  d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
++  const D3D12Provider& provider = cp.GetD3D12Provider();
++  if (FAILED(provider.GetDevice()->CreateCommittedResource(
++          &objects::kHeapPropertiesDefault, provider.GetHeapFlagCreateNotZeroed(), &d,
++          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&t.resource)))) {
++    t.resource.Reset();
++    return false;
++  }
++  t.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
++  t.width = width;
++  t.height = height;
++  t.depth = depth;
++  if (created) {
++    *created = true;
++  }
++  return true;
++}
++
++void Transition(D3D12CommandProcessor& cp, Texture& t, D3D12_RESOURCE_STATES state) {
++  if (t.state == state) {
++    return;
++  }
++  cp.PushTransitionBarrier(t.resource.Get(), t.state, state);
++  t.state = state;
++}
++
++// Stage timing: collect the slots whose submission has completed, log the averages every 10 s.
++void TqHarvest(D3D12CommandProcessor& cp, State& s) {
++  const u64 completed = cp.GetCompletedSubmission();
++  for (u32 i = 0; i < State::kTqSlots; ++i) {
++    if (!s.tq_busy[i] || s.tq_submission[i] > completed) {
++      continue;
++    }
++    s.tq_busy[i] = false;
++    const u64* m = s.tq_mapping + i * State::kTqMarks;
++    if (!(m[0] <= m[1] && m[1] <= m[2] && m[2] <= m[3]) || m[3] - m[0] > s.tq_frequency) {
++      continue;
++    }
++    for (int k = 0; k < 3; ++k) {
++      s.tq_sum[k] += static_cast<double>(m[k + 1] - m[k]) / static_cast<double>(s.tq_frequency);
++    }
++    ++s.tq_count;
++  }
++  const auto now = std::chrono::steady_clock::now();
++  if (now - s.tq_last_log < std::chrono::seconds(10)) {
++    return;
++  }
++  s.tq_last_log = now;
++  if (s.tq_count && s.tq_lines < 400) {
++    ++s.tq_lines;
++    const double f = 1000.0 / static_cast<double>(s.tq_count);
++    REXLOG_INFO(
++        "Scene post GPU ({} applies timed): stage 1 (AO, sky, bloom blur, LUT) {:.3f} ms | AO blur "
++        "{:.3f} | final + output {:.3f} | total {:.3f}",
++        s.tq_count, s.tq_sum[0] * f, s.tq_sum[1] * f, s.tq_sum[2] * f,
++        (s.tq_sum[0] + s.tq_sum[1] + s.tq_sum[2]) * f);
++  }
++  s.tq_sum[0] = s.tq_sum[1] = s.tq_sum[2] = 0.0;
++  s.tq_count = 0;
++}
++
++}  // namespace
++
++bool Enabled(u64 frame) {
++  if (frame < g_next_check_frame) {
++    return g_enabled;
++  }
++  g_next_check_frame = frame + 120;
++  std::string text;
++  bool on = false;
++  if (ReadSwitchFile("scene_post", text)) {
++    std::string unused;
++    on = !ReadSwitchFile("scene_post.off", unused);
++  }
++  if (on != g_enabled || (on && text != g_file_text)) {
++    g_file_text = text;
++    ParseOptions(text, g_options);
++    g_apply_index = 0;
++    g_history_reset = true;
++    const Options& o = g_options;
++    if (on) {
++      REXLOG_INFO(
++          "Scene post: ON ao {} (radius {} strength {} max {} px samples {} div {} fov {}) "
++          "bloom {} (threshold {} strength {} radius {}) tonemap {} (exposure {} contrast {} "
++          "saturation {} vibrance {} filmic {} split {} temperature {} tint {} shoulder {} "
++          "white {} lift {} black {} vignette {} sharpen {}) sky {} {} (horizon {} top {}/{}/{} "
++          "horizon {}/{}/{}) void {} {} haze {} {} ({}..{}) ao_color {} skylight {} clarity {} "
++          "uav {} ao_split {} ao_fused {} sky_sums {} lag {} ao_lag1 {} ao_far {} v15 {} "
++          "debug {} dest {:08X}",
++          o.ao, o.ao_radius, o.ao_strength, o.ao_max_px, o.ao_samples, o.ao_div, o.fov, o.bloom,
++          o.bloom_threshold, o.bloom_strength, o.bloom_radius, o.tonemap, o.exposure, o.contrast,
++          o.saturation, o.vibrance, o.filmic, o.split, o.temperature, o.tint, o.shoulder, o.white,
++          o.lift, o.black, o.vignette, o.sharpen, o.sky_on, o.sky, o.horizon, o.sky_top[0],
++          o.sky_top[1], o.sky_top[2], o.sky_horizon[0], o.sky_horizon[1], o.sky_horizon[2],
++          o.void_on, o.void_level, o.haze_on, o.haze, o.haze_start, o.haze_end, o.ao_color,
++          o.skylight, o.clarity, o.uav, o.ao_split, o.ao_fused, o.sky_sums, o.lag, o.ao_lag1,
++          o.ao_far, o.v15, o.debug, o.dest);
++    } else {
++      REXLOG_INFO("Scene post: off");
++    }
++  }
++  const bool report = (g_checks % 8) == 0;
++  if (on && g_frames && report) {
++    std::string skips;
++    for (const auto& skip : g_skips) {
++      skips += std::format(" | skipped {}x: {}", skip.second, skip.first);
++    }
++    REXLOG_INFO("Scene post: applied {} times in {} frames, scene resolves/frame {} ({} changes){}",
++                g_applied, g_frames, g_count_previous, g_count_changes, skips);
++    REXLOG_INFO(
++        "Scene post: picker (MAIN20) {} | frames picked by signature {} by count {} | "
++        "NOT picked {} | picked too early (another scene resolve after it) {} | signature {:08X}",
++        g_options.count_pick ? "count (option)" : "signature", g_pick_sig, g_pick_count,
++        g_pick_none, g_pick_early, g_sig_pred);
++  }
++  // Trace the scene resolves of one frame for the first few reports.
++  g_trace_left = (on && report && g_checks < 8 * 4) ? 3 : 0;
++  ++g_checks;
++  if (report) {
++    g_skips.clear();
++    g_applied = g_frames = 0;
++    g_count_changes = 0;
++    g_pick_sig = g_pick_count = g_pick_none = g_pick_early = 0;
++  }
++  g_enabled = on;
++  return on;
++}
++
++u32 SceneDestAddress() { return g_options.dest; }
++
++bool WantsTrace() { return g_trace_left != 0; }
++
++void Trace(const std::string& line) {
++  if (!g_trace_left) {
++    return;
++  }
++  --g_trace_left;
++  REXLOG_INFO("Scene post: resolve {}", line);
++}
++
++void NoteSkip(const char* reason) {
++  for (auto& skip : g_skips) {
++    if (skip.first == reason || std::strcmp(skip.first, reason) == 0) {
++      ++skip.second;
++      return;
++    }
++  }
++  if (g_skips.size() < 8) {
++    g_skips.emplace_back(reason, 1u);
++  }
++}
++
++bool IsLastSceneResolve(u64 frame, u32 prev_dest, bool clearing_color) {
++  if (frame != g_count_frame) {
++    if (g_count_frame != UINT64_MAX) {
++      // Learn the signature of the completed frame's final scene resolve.
++      const u32 learned = g_frame_last_clear ? 0u : g_frame_last_pred;
++      g_sig_ok = learned != 0 && learned == g_sig_pred;
++      g_sig_pred = learned;
++      if (!g_frame_picked) {
++        ++g_pick_none;
++      }
++      // The completed frame had another number of scene resolves than the one its apply was
++      // chosen with: with the index picker that apply may have seen an incomplete scene, so
++      // nothing it wrote is valid history. The signature picker does not depend on the count.
++      if (g_count != g_count_previous) {
++        ++g_count_changes;
++        if (!g_frame_sig) {
++          g_history_reset = true;
++        }
++      }
++      g_count_previous = g_count;
++    }
++    g_count_frame = frame;
++    g_count = 0;
++    ++g_frames;
++    g_frame_sig = g_sig_ok && !g_options.count_pick;
++    g_frame_picked = false;
++  }
++  ++g_count;
++  // A scene resolve after the picked one: the apply came too early.
++  if (g_frame_picked) {
++    ++g_pick_early;
++  }
++  g_frame_last_pred = prev_dest;
++  g_frame_last_clear = clearing_color;
++  bool last;
++  if (g_frame_sig) {
++    last = !g_frame_picked && !clearing_color && prev_dest == g_sig_pred;
++    if (last) {
++      ++g_pick_sig;
++    }
++  } else {
++    last = !g_frame_picked && g_count == g_count_previous;
++    if (last) {
++      ++g_pick_count;
++    }
++  }
++  if (last) {
++    g_frame_picked = true;
++  }
++  // A gap (frames without a successful apply) invalidates the history; the apply frame itself is
++  // recorded by NoteApplyResult.
++  if (last && frame != g_last_apply_frame + 1) {
++    g_history_reset = true;
++  }
++  return last;
++}
++
++void NoteApplyResult(u64 frame, bool applied) {
++  if (applied) {
++    g_last_apply_frame = frame;
++  } else {
++    g_history_reset = true;
++  }
++}
++
++void Shutdown() {
++  // Releases everything created on the old device; the next Apply starts over (initialization,
++  // textures, history).
++  delete g_state;
++  g_state = nullptr;
++  g_history_reset = true;
++  g_last_apply_frame = UINT64_MAX - 1;
++  g_apply_index = 0;
++  g_count_frame = UINT64_MAX;
++  g_count = g_count_previous = 0;
++  g_sig_pred = 0;
++  g_sig_ok = g_frame_sig = g_frame_picked = false;
++}
++
++bool WantsUavRenderTargets() {
++  // Decided once (render targets are created early and live long): the switch file must exist at
++  // the first call; "nouav" in it keeps the plain render targets (copy-back path).
++  static int wants = -1;
++  if (wants < 0) {
++    std::string text, unused;
++    wants = ReadSwitchFile("scene_post", text) && !ReadSwitchFile("scene_post.off", unused) ? 1 : 0;
++    if (wants) {
++      Options o;
++      ParseOptions(text, o);
++      wants = o.uav ? 1 : 0;
++    }
++    REXLOG_INFO("Scene post: plain 8888 colour render targets {} UAV access",
++                wants ? "with" : "without");
++  }
++  return wants != 0;
++}
++
++bool Apply(D3D12CommandProcessor& cp, const Target& target, D3D12_RESOURCE_STATES& color_state) {
++  if (!g_state) {
++    g_state = new State();
++  }
++  State& s = *g_state;
++  if (!s.init_tried) {
++    s.init_tried = true;
++    s.init_ok = Initialize(cp, s);
++  }
++  if (!s.init_ok || !target.color || !target.depth || !target.width || !target.height) {
++    return false;
++  }
++  const Options& o = g_options;
++
++  // Free textures replaced by a size change once the GPU is done with them.
++  const u64 completed = cp.GetCompletedSubmission();
++  s.retired.erase(std::remove_if(s.retired.begin(), s.retired.end(),
++                                 [&](const auto& r) { return r.first <= completed; }),
++                  s.retired.end());
++
++  const D3D12_RESOURCE_DESC color_desc = target.color->GetDesc();
++  const bool in_place = o.uav && s.in_place_ok &&
++                        (color_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) &&
++                        color_desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM;
++  if (!s.logged_path) {
++    s.logged_path = true;
++    REXLOG_INFO("Scene post: final pass {}", in_place ? "in place (colour UAV, no copy back)"
++                                                      : "into a copy (copied back)");
++  }
++
++  const u32 w = target.width, h = target.height;
++  const u32 ao_div = static_cast<u32>(
++      std::clamp(o.ao_div ? o.ao_div : static_cast<int>(2 * std::max(1u, target.scale)), 1, 8));
++  const u32 aw = (w + ao_div - 1) / ao_div, ah = (h + ao_div - 1) / ao_div;
++  // 1/8 res bloom = one texel per 8x8 final group.
++  const u32 ew = (w + 7) / 8, eh = (h + 7) / 8;
++  const DXGI_FORMAT f16 = DXGI_FORMAT_R16G16B16A16_FLOAT;
++  bool any_created = false, sky_created = false, lut_created = false;
++  bool ok = EnsureTexture(cp, s, s.ao_raw, aw, ah, f16, &any_created) &&
++            (in_place || EnsureTexture(cp, s, s.out, w, h, DXGI_FORMAT_R8G8B8A8_UNORM)) &&
++            EnsureTexture(cp, s, s.lut, kLutSize, kLutSize, f16, &lut_created, kLutSize);
++  for (int i = 0; i < 2 && ok; ++i) {
++    ok = EnsureTexture(cp, s, s.ao[i], aw, ah, f16, &any_created) &&
++         EnsureTexture(cp, s, s.bright[i], ew, eh, f16, &any_created) &&
++         EnsureTexture(cp, s, s.blur[i], ew, eh, f16, &any_created) &&
++         EnsureTexture(cp, s, s.sum[i], ew, eh, f16, &any_created) &&
++         EnsureTexture(cp, s, s.sky[i], 4, 1, DXGI_FORMAT_R32_FLOAT, &sky_created);
++  }
++  if (!ok) {
++    REXLOG_ERROR("Scene post: could not create its textures; switched off");
++    s.init_ok = false;
++    return false;
++  }
++  if (sky_created || any_created || g_history_reset) {
++    g_apply_index = 0;
++  }
++  if (lut_created) {
++    s.lut_valid = false;
++  }
++  if (any_created || sky_created || g_history_reset) {
++    s.streak = 0;
++  }
++  g_history_reset = false;
++  const u32 cur = s.parity, prv = cur ^ 1u;
++
++  // Descriptors (one-use, shader visible). Pairs: +0 / +1 = [0] / [1].
++  enum {
++    kSrvColor,
++    kSrvDepth,
++    kSrvAoRaw,
++    kSrvAo,
++    kSrvAo1,
++    kSrvBright,
++    kSrvBright1,
++    kSrvBlur,
++    kSrvBlur1,
++    kSrvSum,
++    kSrvSum1,
++    kSrvSky,
++    kSrvSky1,
++    kSrvLut,
++    kUavAoRaw,
++    kUavAo,
++    kUavAo1,
++    kUavBright,
++    kUavBright1,
++    kUavBlur,
++    kUavBlur1,
++    kUavSum,
++    kUavSum1,
++    kUavSky,
++    kUavSky1,
++    kUavOut,
++    kUavLut,
++    kDescriptorCount
++  };
++  objects::DescriptorCPUGPUHandlePair hd[kDescriptorCount];
++  if (!cp.RequestOneUseSingleViewDescriptors(kDescriptorCount, hd)) {
++    return false;
++  }
++  s.last_submission = cp.GetCurrentSubmission();
++  ID3D12Device* device = cp.GetD3D12Provider().GetDevice();
++  device->CopyDescriptorsSimple(1, hd[kSrvColor].first, target.color_srv,
++                                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++  device->CopyDescriptorsSimple(1, hd[kSrvDepth].first, target.depth_srv,
++                                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++  auto srv = [&](Texture& t, int index) {
++    D3D12_SHADER_RESOURCE_VIEW_DESC d = {};
++    d.Format = t.resource->GetDesc().Format;
++    d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
++    d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
++    d.Texture2D.MipLevels = 1;
++    device->CreateShaderResourceView(t.resource.Get(), &d, hd[index].first);
++  };
++  auto uav = [&](ID3D12Resource* r, DXGI_FORMAT format, int index) {
++    D3D12_UNORDERED_ACCESS_VIEW_DESC d = {};
++    d.Format = format;
++    d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
++    device->CreateUnorderedAccessView(r, nullptr, &d, hd[index].first);
++  };
++  auto uavt = [&](Texture& t, int index) {
++    uav(t.resource.Get(), t.resource->GetDesc().Format, index);
++  };
++  srv(s.ao_raw, kSrvAoRaw);
++  uavt(s.ao_raw, kUavAoRaw);
++  for (int i = 0; i < 2; ++i) {
++    srv(s.ao[i], kSrvAo + i);
++    srv(s.bright[i], kSrvBright + i);
++    srv(s.blur[i], kSrvBlur + i);
++    srv(s.sum[i], kSrvSum + i);
++    srv(s.sky[i], kSrvSky + i);
++    uavt(s.ao[i], kUavAo + i);
++    uavt(s.bright[i], kUavBright + i);
++    uavt(s.blur[i], kUavBlur + i);
++    uavt(s.sum[i], kUavSum + i);
++    uavt(s.sky[i], kUavSky + i);
++  }
++  {
++    D3D12_SHADER_RESOURCE_VIEW_DESC d = {};
++    d.Format = f16;
++    d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
++    d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
++    d.Texture3D.MipLevels = 1;
++    device->CreateShaderResourceView(s.lut.resource.Get(), &d, hd[kSrvLut].first);
++    D3D12_UNORDERED_ACCESS_VIEW_DESC u = {};
++    u.Format = f16;
++    u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
++    u.Texture3D.WSize = kLutSize;
++    device->CreateUnorderedAccessView(s.lut.resource.Get(), nullptr, &u, hd[kUavLut].first);
++  }
++  if (in_place) {
++    uav(target.color, DXGI_FORMAT_R8G8B8A8_UNORM, kUavOut);
++  } else {
++    uavt(s.out, kUavOut);
++  }
++
++  const bool debug_ao = o.debug == 1, debug_depth = o.debug == 2;
++  const bool debug_logz = o.debug == 3, debug_haze = o.debug == 4;
++  const bool debug_any = o.debug != 0;
++  const bool do_ao =
++      (o.ao && o.ao_strength > 0.0f && !debug_depth && !debug_logz && !debug_haze) || debug_ao;
++  const bool do_bloom = o.bloom && !debug_any && o.bloom_strength > 0.0f;
++  const bool do_clarity = o.clarity > 0.0f && !debug_any;
++  // The 1/8 res bright pass + luma of the previous frame (bloom, clarity).
++  const bool do_lowpass = do_bloom || do_clarity;
++  const bool do_sky = o.sky_on && o.sky > 0.0f;
++  const bool do_void = o.void_on && o.void_level > 0.0f;
++  const bool do_haze = o.haze_on && o.haze > 0.0f;
++  const bool need_sky_avg = do_sky || do_void || do_haze;
++  // Separate AO blur unless lag (one stage) or ao_fused is asked for.
++  const bool ao_split = do_ao && (o.ao_split || (!o.lag && !o.ao_fused));
++  // Sky average straight from the colour target (no sums written by final); lag needs the sums
++  // (its sky pass runs next to final).
++  const bool sky_direct = need_sky_avg && !o.lag && !o.sky_sums;
++  const bool tonemap = o.tonemap && !debug_any;
++  const bool bake_lut = tonemap && (!s.lut_valid || s.lut_text != g_file_text);
++  // History: the previous apply must have produced the same kinds of outputs.
++  const u32 key = (do_ao ? 1u : 0u) | (do_lowpass ? 2u : 0u) | (need_sky_avg ? 4u : 0u) |
++                  (in_place ? 8u : 0u) | (ao_div << 4);
++  if (key != s.history_key) {
++    s.streak = 0;
++  }
++  s.history_key = key;
++  // [prv] = valid outputs of the previous apply.
++  const bool hist1 = s.streak >= 1;
++  // Lag mode: ONE barrier stage. AO, sky average and bloom blur of this apply run next to final,
++  // which uses the previous apply's results ([prv]).
++  const bool lag = o.lag && s.streak >= 2 && !bake_lut && !ao_split && !debug_any;
++  // Bright pass of THIS frame (own pass before the blur) unless bloom_prev / lag or its pipeline
++  // is missing.
++  const bool bright_cur =
++      do_lowpass && !o.bloom_prev && !lag && s.pipelines[kPassBright].Get() != nullptr;
++  // blur bright[prv] (or bright[cur]) -> blur[cur]
++  const bool do_bloom_blur = do_lowpass && (hist1 || bright_cur);
++  // final reads blur[cur] (normal) or blur[prv] (lag, valid since streak >= 2).
++  const bool use_bloom = do_lowpass && (lag || hist1 || bright_cur);
++  // ao_lag1: needs the split AO path and a valid previous blurred AO.
++  const bool ao_lag1 = o.ao_lag1 && ao_split && hist1 && !lag && !debug_any;
++  Constants k = {};
++  k.origin[0] = target.x;
++  k.origin[1] = target.y;
++  k.size[0] = w;
++  k.size[1] = h;
++  k.inv_size[0] = 1.0f / static_cast<float>(w);
++  k.inv_size[1] = 1.0f / static_cast<float>(h);
++  k.focal = 0.5f * static_cast<float>(h) / std::tan(o.fov * 0.5f * 3.14159265f / 180.0f);
++  k.ao_radius = o.ao_radius;
++  k.ao_strength = o.ao_strength;
++  k.ao_max_px = o.ao_max_px * static_cast<float>(target.scale);
++  k.bloom_threshold = o.bloom_threshold;
++  k.bloom_strength = o.bloom_strength;
++  k.exposure = o.exposure;
++  k.saturation = o.saturation;
++  k.contrast = o.contrast;
++  k.shoulder = o.shoulder;
++  k.white = o.white;
++  k.lift = o.lift;
++  k.scale = static_cast<float>(target.scale);
++  k.ao_samples = static_cast<u32>(o.ao_samples);
++  k.ao_div = ao_div;
++  k.frame = g_apply_index;
++  k.vibrance = o.vibrance;
++  k.filmic = o.filmic;
++  k.split = o.split;
++  k.temperature = o.temperature;
++  k.tint = o.tint;
++  k.vignette = o.vignette;
++  k.sharpen = o.sharpen;
++  k.black = o.black;
++  k.sky = o.sky;
++  k.horizon = o.horizon;
++  for (int i = 0; i < 3; ++i) {
++    k.sky_top[i] = o.sky_top[i];
++    k.sky_hor[i] = o.sky_horizon[i];
++  }
++  k.void_level = o.void_level;
++  k.haze = o.haze;
++  k.haze_log_start = std::log2(o.haze_start);
++  k.haze_log_inv_range =
++      1.0f / std::max(1e-3f, std::log2(o.haze_end) - std::log2(o.haze_start));
++  k.ao_color = o.ao_color;
++  k.skylight = o.skylight;
++  k.clarity = o.clarity;
++  k.ao_far = o.ao_far;
++  k.ao_rel = o.ao_rel;
++  k.flags = (o.ao && !debug_any && do_ao ? kFlagAo : 0) |
++            (use_bloom && do_bloom ? kFlagBloom : 0) |
++            (use_bloom && do_clarity ? kFlagClarity : 0) |
++            (do_lowpass && !bright_cur ? kFlagBloomOut : 0) | (tonemap ? kFlagTonemap : 0) |
++            (debug_ao ? kFlagDebugAo : 0) | (debug_depth ? kFlagDebugDepth : 0) |
++            (debug_logz ? kFlagDebugLogZ : 0) | (debug_haze ? kFlagDebugHaze | kFlagHaze : 0) |
++            (!debug_any && do_sky ? kFlagSky : 0) | (!debug_any && do_void ? kFlagVoid : 0) |
++            (!debug_any && do_haze ? kFlagHaze : 0) |
++            (!debug_any && o.sharpen > 0.0f ? kFlagSharpen : 0) |
++            (need_sky_avg && !sky_direct ? kFlagSkyOut : 0) |
++            (need_sky_avg && hist1 ? kFlagSkyIn : 0) | (sky_direct ? kFlagSkyDirect : 0) |
++            ((lag || ao_lag1) && do_ao ? kFlagAoLag : 0);
++
++  DeferredCommandList& list = cp.GetDeferredCommandList();
++  // Stage timestamps (gpu_timing): a free ring slot or no timing this apply.
++  int tq = -1;
++  if (s.tq_on) {
++    TqHarvest(cp, s);
++    if (!s.tq_busy[s.tq_next]) {
++      tq = static_cast<int>(s.tq_next);
++      s.tq_next = (s.tq_next + 1) % State::kTqSlots;
++    }
++  }
++  auto tq_mark = [&](u32 m) {
++    if (tq >= 0) {
++      list.D3DEndQuery(s.tq_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
++                       static_cast<u32>(tq) * State::kTqMarks + m);
++    }
++  };
++  tq_mark(0);
++  list.D3DSetComputeRootSignature(s.root_signature.Get());
++  auto pass = [&](Pass p, int t0, int t1, int t2, int t3, int t4, int u0, int u1, u32 gx, u32 gy,
++                  u32 ow, u32 oh, float step, u32 gz = 1, int u2 = kUavLut) {
++    Constants c = k;
++    c.out_size[0] = ow;
++    c.out_size[1] = oh;
++    c.step = step;
++    list.D3DSetComputeRoot32BitConstants(0, sizeof(Constants) / 4, &c, 0);
++    list.D3DSetComputeRootDescriptorTable(1, hd[t0].second);
++    list.D3DSetComputeRootDescriptorTable(2, hd[t1].second);
++    list.D3DSetComputeRootDescriptorTable(3, hd[t2].second);
++    list.D3DSetComputeRootDescriptorTable(4, hd[t3].second);
++    list.D3DSetComputeRootDescriptorTable(5, hd[t4].second);
++    list.D3DSetComputeRootDescriptorTable(6, hd[kSrvLut].second);
++    list.D3DSetComputeRootDescriptorTable(7, hd[u0].second);
++    list.D3DSetComputeRootDescriptorTable(8, hd[u1].second);
++    list.D3DSetComputeRootDescriptorTable(9, hd[u2].second);
++    cp.SetExternalPipeline(s.pipelines[p].Get());
++    cp.SubmitBarriers();
++    list.D3DDispatch(gx, gy, gz);
++  };
++  const int c = kSrvColor;
++  // Bound where a pass has no second UAV.
++  const int u_dummy = kUavBright + static_cast<int>(cur);
++  auto pass2d = [&](Pass p, int t0, int t1, int t2, int t3, int t4, int u0, u32 ow, u32 oh,
++                    float step) {
++    pass(p, t0, t1, t2, t3, t4, u0, u_dummy, (ow + 7) / 8, (oh + 7) / 8, ow, oh, step);
++  };
++  const auto uav_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
++  const auto srv_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
++  // Normal: two dependency stages, each one barrier batch followed by independent dispatches:
++  // (1) AO + its blur (one fused pass) -> ao[cur], sky average (sky sums [prv] -> sky[cur]), blur
++  // of the previous bright pass (bright[prv] -> blur[cur]), LUT bake; (2) final reading
++  // ao/sky/blur[cur], writing bright[cur] and sum[cur]. ao_split = the separate AO blur stage in
++  // between. Lag: everything in ONE stage, final reads [prv].
++  // The set final reads.
++  const u32 rd = lag ? prv : cur;
++  const int icur = static_cast<int>(cur), iprv = static_cast<int>(prv);
++  if (bright_cur) {
++    Transition(cp, s.bright[cur], uav_state);
++    pass(kPassBright, c, c, c, c, c, kUavBright + icur, u_dummy, ew, eh, w, h, 0.0f);
++    Transition(cp, s.bright[cur], srv_state);
++  }
++  if (bake_lut) {
++    Transition(cp, s.lut, uav_state);
++  }
++  if (do_ao) {
++    Transition(cp, s.ao[cur], uav_state);
++  }
++  if (ao_split) {
++    Transition(cp, s.ao_raw, uav_state);
++  }
++  if (need_sky_avg) {
++    Transition(cp, s.sky[cur], uav_state);
++    Transition(cp, s.sky[prv], srv_state);
++    if (!sky_direct) {
++      Transition(cp, s.sum[prv], srv_state);
++    }
++  }
++  if (do_bloom_blur) {
++    if (!bright_cur) {
++      Transition(cp, s.bright[prv], srv_state);
++    }
++    Transition(cp, s.blur[cur], uav_state);
++  }
++  if (lag) {
++    // Everything final needs is already final-ready; its outputs too.
++    if (do_ao) {
++      Transition(cp, s.ao[prv], srv_state);
++    }
++    if (use_bloom) {
++      Transition(cp, s.blur[prv], srv_state);
++    }
++    if (do_lowpass) {
++      Transition(cp, s.bright[cur], uav_state);
++    }
++    if (need_sky_avg) {
++      Transition(cp, s.sum[cur], uav_state);
++    }
++    if (in_place) {
++      cp.PushTransitionBarrier(target.color, srv_state, uav_state);
++    } else {
++      Transition(cp, s.out, uav_state);
++    }
++  }
++  const Pass ao_pass =
++      o.v15 && s.pipelines[kPassAoOld].Get() != nullptr ? kPassAoOld : kPassAo;
++  if (ao_split) {
++    pass2d(ao_pass, kSrvDepth, c, c, c, c, kUavAoRaw, aw, ah, 0.0f);
++  }
++  if (do_ao && !ao_split) {
++    pass(kPassAoFused, kSrvDepth, c, c, c, c, kUavAo + icur, u_dummy, (aw + 15) / 16,
++         (ah + 15) / 16, aw, ah, 0.0f);
++  }
++  if (need_sky_avg) {
++    pass(kPassSky, sky_direct ? c : kSrvSum + iprv, kSrvDepth, kSrvSky + iprv, c, c,
++         kUavSky + icur, u_dummy, 1, 1, 4, 1, 0.0f);
++  }
++  if (do_bloom_blur) {
++    pass2d(kPassBloomBlur, kSrvBright + (bright_cur ? icur : iprv), c, c, c, c, kUavBlur + icur,
++           ew, eh, 0.9f * o.bloom_radius);
++  }
++  if (bake_lut) {
++    pass(kPassLut, c, c, c, c, c, kUavSky + icur, u_dummy, kLutSize / 4, kLutSize / 4, kLutSize,
++         kLutSize, 0.0f, kLutSize / 4);
++    Transition(cp, s.lut, srv_state);
++    s.lut_valid = true;
++    s.lut_text = g_file_text;
++  }
++  tq_mark(1);
++  if (ao_split && !ao_lag1) {
++    Transition(cp, s.ao_raw, srv_state);
++    pass2d(kPassAoBlur, kSrvAoRaw, c, c, c, c, kUavAo + icur, aw, ah, 0.0f);
++  }
++  if (!ao_lag1) {
++    tq_mark(2);
++  }
++  if (ao_lag1) {
++    // The AO blur of this apply runs in final's barrier batch; final reads the previous apply's
++    // blurred AO.
++    Transition(cp, s.ao_raw, srv_state);
++    Transition(cp, s.ao[prv], srv_state);
++  }
++  if (!lag) {
++    if (do_ao && !ao_lag1) {
++      Transition(cp, s.ao[cur], srv_state);
++    }
++    if (need_sky_avg) {
++      Transition(cp, s.sky[cur], srv_state);
++      if (!sky_direct) {
++        Transition(cp, s.sum[cur], uav_state);
++      }
++    }
++    if (use_bloom) {
++      Transition(cp, s.blur[cur], srv_state);
++    }
++    if (do_lowpass && !bright_cur) {
++      Transition(cp, s.bright[cur], uav_state);
++    }
++    if (in_place) {
++      cp.PushTransitionBarrier(target.color, srv_state, uav_state);
++    } else {
++      Transition(cp, s.out, uav_state);
++    }
++  }
++  if (ao_lag1) {
++    pass2d(kPassAoBlur, kSrvAoRaw, c, c, c, c, kUavAo + icur, aw, ah, 0.0f);
++    tq_mark(2);
++  }
++  // Debug views and v15 = final_main; else final2_main.
++  const bool final_old = debug_any || o.v15;
++  const Pass final_pass =
++      in_place ? (debug_any   ? kPassFinalInPlaceDebug
++                  : final_old ? kPassFinalInPlace
++                              : kPassFinal2InPlace)
++               : (debug_any ? kPassFinalDebug : final_old ? kPassFinal : kPassFinal2);
++  const int ird = static_cast<int>(rd);
++  pass(final_pass, kSrvColor, kSrvDepth, do_ao ? kSrvAo + (ao_lag1 ? iprv : ird) : c,
++       use_bloom ? kSrvBlur + ird : c, need_sky_avg ? kSrvSky + ird : c, kUavOut,
++       kUavBright + icur, (w + 7) / 8, (h + 7) / 8, w, h, 0.0f, 1, kUavSum + icur);
++  if (!s.logged_lag && lag) {
++    s.logged_lag = true;
++    REXLOG_INFO("Scene post: lag mode active (one barrier stage)");
++  }
++  ++s.streak;
++  s.parity ^= 1u;
++  if (in_place) {
++    // The resolve that follows transitions it from here (tracked state).
++    color_state = uav_state;
++  } else {
++    Transition(cp, s.out, D3D12_RESOURCE_STATE_COPY_SOURCE);
++    cp.PushTransitionBarrier(target.color, srv_state, D3D12_RESOURCE_STATE_COPY_DEST);
++    cp.SubmitBarriers();
++    D3D12_TEXTURE_COPY_LOCATION dst = {}, src = {};
++    dst.pResource = target.color;
++    dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++    src.pResource = s.out.resource.Get();
++    src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++    D3D12_BOX box = {0, 0, 0, w, h, 1};
++    list.D3DCopyTextureRegion(&dst, target.x, target.y, 0, &src, &box);
++    // s.out stays in COPY_SOURCE; it goes back to UAV in the next final batch.
++    color_state = D3D12_RESOURCE_STATE_COPY_DEST;
++  }
++  tq_mark(3);
++  if (tq >= 0) {
++    list.D3DResolveQueryData(s.tq_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
++                             static_cast<u32>(tq) * State::kTqMarks, State::kTqMarks,
++                             s.tq_readback.Get(),
++                             sizeof(u64) * static_cast<u32>(tq) * State::kTqMarks);
++    s.tq_submission[tq] = cp.GetCurrentSubmission();
++    s.tq_busy[tq] = true;
++  }
++  if (need_sky_avg) {
++    ++g_apply_index;
++  }
++  ++g_applied;
++  return true;
++}
++
++}  // namespace scene_post
++}  // namespace rex::gpu::d3d12
+diff --git a/src/gpu/xenos/d3d12/scene_post.h b/src/gpu/xenos/d3d12/scene_post.h
+new file mode 100644
+index 00000000..f1de4a85
+--- /dev/null
++++ b/src/gpu/xenos/d3d12/scene_post.h
+@@ -0,0 +1,110 @@
++/**
++ * Scene post-process (pre-HUD): screen-space ambient occlusion, bloom and a highlight-shoulder
++ * tonemap / grade, applied to the host colour render target of the main scene right before its
++ * final resolve to the scene texture, so the HUD (drawn later) is untouched. Reads the host depth
++ * render target (reversed-Z float depth, near = 1).
++ *
++ * Switch: file "scene_post" in the working directory (content = optional options, see
++ * scene_post.cpp); "scene_post.off" wins. Re-checked every 120 frames. Default off.
++ *
++ * Driven by D3D12RenderTargetCache::Resolve on the GPU command processor thread; it only records
++ * into the deferred command list. The HLSL is compiled at runtime through d3dcompiler_47.dll.
++ *
++ * @modified    whompay, 2026
++ */
++
++#pragma once
++
++#include <string>
++
++#include <rex/types.h>
++#include "gpu/xenos/host/d3d12/d3d12_api.h"
++
++namespace rex::gpu::d3d12 {
++
++class D3D12CommandProcessor;
++
++namespace scene_post {
++
++/**
++ * Cheap per-resolve gate: one cached flag, the switch files are re-read every 120 frames.
++ *
++ * @return True when the effect is on.
++ */
++bool Enabled(u64 frame);
++
++/** Guest address of the resolve destination that receives the finished scene. */
++u32 SceneDestAddress();
++
++/**
++ * Counts the qualifying scene resolves of the current frame and picks the one that finishes the
++ * scene (gets the post-process). The final scene resolve is recognised by its signature, the
++ * destination of the resolve right before it (the end of the game's bloom chain) and no colour
++ * clear, learned from the previous frames, so a changing number of scene resolves per frame
++ * (night lights add one each) does not move the apply. Falls back to "same index as the last one
++ * of the previous frame" while no stable signature is known, or with option count_pick.
++ *
++ * @param prev_dest Guest destination of the resolve before this one (any kind).
++ * @return True for the resolve that finishes the scene.
++ */
++bool IsLastSceneResolve(u64 frame, u32 prev_dest, bool clearing_color);
++
++/**
++ * Called for every resolve IsLastSceneResolve returned true for. A skipped or failed apply
++ * invalidates the history (bloom, sky sums, lag), so nothing older than one frame is reused.
++ *
++ * @param applied True when Apply succeeded.
++ */
++void NoteApplyResult(u64 frame, bool applied);
++
++/** Releases all resources and pipelines (device teardown); the next Apply initializes again. */
++void Shutdown();
++
++/** Diagnostics: the first scene resolves after switching on are logged. */
++bool WantsTrace();
++void Trace(const std::string& line);
++/**
++ * Counts why the last scene resolve was not post-processed, logged with the periodic summary.
++ *
++ * @param reason A string literal.
++ */
++void NoteSkip(const char* reason);
++
++struct Target {
++  /** Plain 8888 1x host render target. */
++  ID3D12Resource* color;
++  /** Non shader visible SRV. */
++  D3D12_CPU_DESCRIPTOR_HANDLE color_srv;
++  /** Host depth render target. */
++  ID3D12Resource* depth;
++  /** Non shader visible depth SRV. */
++  D3D12_CPU_DESCRIPTOR_HANDLE depth_srv;
++  /** Region in host (scaled) pixels. */
++  u32 x, y, width, height;
++  /** Draw resolution scale (1, 2, 3). */
++  u32 scale;
++};
++
++/**
++ * Records the passes. Expects color and depth in D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
++ * (barriers already pushed). Depth is left unchanged.
++ *
++ * @param color_state Receives the state the colour render target is left in on success:
++ * D3D12_RESOURCE_STATE_UNORDERED_ACCESS (in-place final pass, render target created with UAV
++ * access, see WantsUavRenderTargets) or D3D12_RESOURCE_STATE_COPY_DEST (final pass into a copy,
++ * copied back).
++ * @return False, with nothing recorded that touches the colour target, when it could not run.
++ */
++bool Apply(D3D12CommandProcessor& command_processor, const Target& target,
++           D3D12_RESOURCE_STATES& color_state);
++
++/**
++ * Asked when a render target is created: plain 8888 1x colour render targets get
++ * D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS when true, so the final pass can work in place
++ * without a copy back. Decided once, at the first call: switch file present and no "nouav"
++ * option. Off = render targets unchanged.
++ */
++bool WantsUavRenderTargets();
++
++}  // namespace scene_post
++}  // namespace rex::gpu::d3d12
+-- 
+2.55.0.windows.5
+

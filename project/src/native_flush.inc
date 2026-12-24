@@ -146,7 +146,7 @@ bool sr_native_copy68(PPCContext& ctx, uint8_t* base) {
                 std::string d;
                 for (u32 k = 0; k < 68; k += 4) {
                     u32 a, b2; std::memcpy(&a, want + k, 4); std::memcpy(&b2, G(base, dst + k), 4);
-                    if (a != b2) d += fmt::format(" +{}:{:08X}>{:08X}", k, __builtin_bswap32(a), __builtin_bswap32(b2));
+                    if (a != b2) d += std::format(" +{}:{:08X}>{:08X}", k, __builtin_bswap32(a), __builtin_bswap32(b2));
                 }
                 REXLOG_INFO("NATIVE FLUSH copy differs (dst {:08X} src {:08X}):{}", dst, src, d);
             }

@@ -1,0 +1,254 @@
+From 882be1c4a78e4a97f9b1ca320ec7524212806c5a Mon Sep 17 00:00:00 2001
+From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 22:39:04 -0700
+Subject: [PATCH 16/18] Saints Reborn: command processor robustness and queued
+ stream work (review)
+
+Unknown type-3 opcodes are skipped, a failed packet on the ring is skipped
+with a resync instead of dropping the rest of the span, indirect buffers
+nest at most 4 deep, and SCRATCH_ADDR/UMSK writes inside nested indirect
+buffers are dropped (CP11 as in v0.10, but Direct3D sets them up from a
+first-level indirect buffer, which v0.15 runs from the ring).
+
+A WAIT_REG_MEM runs only queued command streams, in order (other queued
+work, such as a ring buffer reset, waits for the end of the packet), and a
+stream run inside another starts with no indirect buffer state. The done
+mark still takes the highest finished stream: the waiting stream waits for
+memory the title writes after submitting later streams.
+---
+ src/gpu/xenos/command_processor.cpp | 77 ++++++++++++++++++++++-------
+ src/gpu/xenos/command_processor.h   | 17 +++++--
+ 2 files changed, 74 insertions(+), 20 deletions(-)
+
+diff --git a/src/gpu/xenos/command_processor.cpp b/src/gpu/xenos/command_processor.cpp
+index f975acdc..ab8f206d 100644
+--- a/src/gpu/xenos/command_processor.cpp
++++ b/src/gpu/xenos/command_processor.cpp
+@@ -282,6 +282,9 @@ void MaybeLogStats() {
+       sync_us / 1000.0 / seconds);
+ }
+ 
++// A stream run by the WAIT_REG_MEM of an earlier one finishes first, and done_seq takes it all the
++// same: the earlier stream may wait there for memory the title writes after submitting later
++// streams, so it must not hold the title back at the queue depth.
+ void MarkDone(u64 seq) {
+   bool notify = false;
+   {
+@@ -507,16 +510,21 @@ bool CommandProcessor::HasPendingFns() {
+   return !pending_fns_.empty();
+ }
+ 
+-void CommandProcessor::RunPendingFns() {
++void CommandProcessor::RunPendingFns(bool command_streams_only) {
+   while (true) {
+     rex::MoveOnlyFunction<void()> fn;
+     {
+       std::lock_guard lock(pending_mutex_);
+-      if (pending_fns_.empty()) {
++      auto it = pending_fns_.begin();
++      if (command_streams_only) {
++        it = std::find_if(pending_fns_.begin(), pending_fns_.end(),
++                          [](const PendingFn& pending) { return pending.command_stream; });
++      }
++      if (it == pending_fns_.end()) {
+         return;
+       }
+-      fn = std::move(pending_fns_.front());
+-      pending_fns_.pop();
++      fn = std::move(it->fn);
++      pending_fns_.erase(it);
+     }
+     // Saints Reborn: the idle wait reads the count without the lock.
+     pending_count_.fetch_sub(1, std::memory_order_seq_cst);
+@@ -525,6 +533,10 @@ void CommandProcessor::RunPendingFns() {
+ }
+ 
+ void CommandProcessor::CallInThread(rex::MoveOnlyFunction<void()> fn) {
++  QueueInThread(std::move(fn), false);
++}
++
++void CommandProcessor::QueueInThread(rex::MoveOnlyFunction<void()> fn, bool command_stream) {
+   // Saints Reborn: the thread check first, so other threads do not take the lock for it.
+   if (IsWorkerThread() && !HasPendingFns()) {
+     fn();
+@@ -532,7 +544,7 @@ void CommandProcessor::CallInThread(rex::MoveOnlyFunction<void()> fn) {
+   }
+   {
+     std::lock_guard lock(pending_mutex_);
+-    pending_fns_.push(std::move(fn));
++    pending_fns_.push_back(PendingFn{std::move(fn), command_stream});
+   }
+   // Saints Reborn: wake the worker only while it sleeps (see GetCpIdleConfig). Sequentially
+   // consistent with the worker's store to worker_sleeping_ and load of the count, so either the
+@@ -700,8 +712,8 @@ bool CommandProcessor::SubmitCommandStream(const u8* data, u32 size_bytes, u32 g
+   const u64 submit_start = NowUs();
+   stat_prep_us.fetch_add(submit_start - prep_start, std::memory_order_relaxed);
+   enqueue_us[seq % kEnqueueSlots].store(submit_start, std::memory_order_relaxed);
+-  CallInThread([this, bytes, stream_dwords, size_bytes, seq, snapshots, alu_hashes, stream_phys,
+-                meta]() {
++  QueueInThread([this, bytes, stream_dwords, size_bytes, seq, snapshots, alu_hashes, stream_phys,
++                 meta]() {
+     const u64 exec_start = NowUs();
+     memory::RingBuffer reader(reinterpret_cast<u8*>(bytes.get()), stream_dwords * sizeof(u32));
+     reader.SetWriteOffset(size_bytes);
+@@ -712,18 +724,24 @@ bool CommandProcessor::SubmitCommandStream(const u8* data, u32 size_bytes, u32 g
+     ib_snapshots = snapshots.get();
+     ib_alu_hashes = alu_hashes.get();
+     const u32 outer_stream_base = ib_stream_base;
++    const u32 outer_ib_ptr = ib_cur_ptr;
++    const int outer_ib_depth = indirect_buffer_depth;
+     ib_stream_base = stream_phys;
++    ib_cur_ptr = 0;
++    indirect_buffer_depth = 0;
+     const NativeMetaBatch* outer_meta = g_native_meta_active;
+     g_native_meta_active = meta.get();
+     ExecutePacketsResync(&reader);
+     g_native_meta_active = outer_meta;
++    indirect_buffer_depth = outer_ib_depth;
++    ib_cur_ptr = outer_ib_ptr;
+     ib_stream_base = outer_stream_base;
+     ib_snapshots = outer_snapshots;
+     ib_alu_hashes = outer_alu_hashes;
+     OnPrimaryBufferEnd();
+     stat_exec_us.fetch_add(NowUs() - exec_start, std::memory_order_relaxed);
+     MarkDone(seq);
+-  });
++  }, true);
+   stat_count.fetch_add(1, std::memory_order_relaxed);
+   stat_bytes.fetch_add(size_bytes, std::memory_order_relaxed);
+   // With a queue depth of N, return once everything up to N streams back has executed, so the
+@@ -937,6 +955,14 @@ u32 CommandProcessor::ReadRegisterValue(u32 index) const {
+ }
+ 
+ void CommandProcessor::WriteRegister(u32 index, u32 value) {
++  // Saints Reborn: nested indirect buffers never legitimately reprogram the scratch writeback;
++  // drop such writes (stale or recycled command memory would aim scratch writes at any address).
++  // Direct3D itself sets it up once from an indirect buffer the ring calls (depth 1).
++  if ((index == std::to_underlying(xenos::Register::SCRATCH_ADDR) ||
++       index == std::to_underlying(xenos::Register::SCRATCH_UMSK)) &&
++      indirect_buffer_depth > 1) {
++    return;
++  }
+   xenos::RegisterFile& regs = *register_file_;
+   if (index >= xenos::RegisterFile::kRegisterCount) {
+     auto [it, inserted] = extended_register_values_.insert_or_assign(index, value);
+@@ -1219,12 +1245,18 @@ u32 CommandProcessor::ExecutePrimaryBuffer(u32 read_index, u32 write_index) {
+   reader.SetWriteOffset(write_index * sizeof(u32));
+   const u32 ring_mask = static_cast<u32>(primary_buffer_size_ / sizeof(u32)) - 1;
+   primary_reader_ = &reader;
++  u32 resyncs = 0;
+   do {
+     primary_packet_start_ = static_cast<u32>(reader.GetReadOffset() / sizeof(u32));
+     if (!ExecutePacket(&reader)) {
+-      REXGPU_ERROR("primary ring buffer failed to execute a packet");
+-      REX_ASSERT_ALWAYS();
+-      break;
++      // Saints Reborn: skip the failed packet's header and go on (ExecutePacketsResync), so one
++      // garbled packet does not drop the rest of the span with its fence writes.
++      if (++resyncs >= kMaxPacketResyncsPerSpan) {
++        REXGPU_ERROR("primary ring buffer: {} packets failed, dropping the rest of the span",
++                     resyncs);
++        break;
++      }
++      continue;
+     }
+     // Between packets every dword up to the read offset has been consumed.
+     if (read_ptr_writeback_ptr_) {
+@@ -1265,6 +1297,11 @@ void CommandProcessor::ExecuteIndirectBuffer(u32 ptr, u32 count) {
+     REXGPU_ERROR("indirect buffer is outside physical memory");
+     return;
+   }
++  // Saints Reborn: a recycled indirect buffer that points at itself would recurse until the stack
++  // overflows; the title nests at most a few levels.
++  if (indirect_buffer_depth > 4) {
++    return;
++  }
+   struct SourceGuard {
+     u32 ptr = ib_cur_ptr;
+     ~SourceGuard() {
+@@ -1328,10 +1365,12 @@ void CommandProcessor::ExecutePacket(u32 ptr, u32 count) {
+   }
+   memory::RingBuffer reader(packet_buffer, count * sizeof(u32));
+   reader.SetWriteOffset(count * sizeof(u32));
++  // Saints Reborn: skip failed packets and go on with the rest (as the ring does). The ring is
++  // exactly as large as the data, so it reads as empty until the first packet is consumed.
++  u32 resyncs = 0;
+   do {
+-    if (!ExecutePacket(&reader)) {
+-      REXGPU_ERROR("ExecutePacket failed to execute a packet");
+-      REX_ASSERT_ALWAYS();
++    if (!ExecutePacket(&reader) && ++resyncs >= kMaxPacketResyncsPerSpan) {
++      REXGPU_ERROR("ExecutePacket: {} packets failed, dropping the rest", resyncs);
+       break;
+     }
+   } while (reader.GetReadCount());
+@@ -1576,9 +1615,11 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, u32 packet
+     }
+ 
+     default:
+-      REXGPU_DEV("Unimplemented GPU opcode 0x{:02X} with count {}\n", opcode, count);
+-      REX_ASSERT_ALWAYS();
++      // Saints Reborn: skip the unknown packet and go on with the rest of the buffer.
++      REXGPU_WARN_FIRST(20, "Unimplemented GPU opcode 0x{:02X} with count {}, skipped", opcode,
++                        count);
+       reader->AdvanceRead(count * sizeof(u32));
++      result = true;
+       break;
+   }
+ 
+@@ -1845,7 +1886,9 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
+       // behind this stream: run it while waiting. Give up after 3 s rather than hang the title.
+       const auto waited = std::chrono::steady_clock::now() - wait_start;
+       if (waited > std::chrono::microseconds(200)) {
+-        RunPendingFns();
++        // Only command streams: other queued work (a ring buffer reset, say) must not run in the
++        // middle of a packet; it runs after it.
++        RunPendingFns(true);
+       }
+       if (waited > std::chrono::seconds(3)) {
+         static std::atomic<u32> gave_up{0};
+diff --git a/src/gpu/xenos/command_processor.h b/src/gpu/xenos/command_processor.h
+index 7dcfb0f5..e82d3466 100644
+--- a/src/gpu/xenos/command_processor.h
++++ b/src/gpu/xenos/command_processor.h
+@@ -16,7 +16,7 @@
+ #include <cstring>
+ #include <memory>
+ #include <mutex>
+-#include <queue>
++#include <deque>
+ #include <thread>
+ #include <string>
+ #include <unordered_map>
+@@ -241,7 +241,12 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
+    */
+   void CallInThreadNoWait(rex::MoveOnlyFunction<void()> fn);
+   bool HasPendingFns();
+-  void RunPendingFns();
++  /**
++   * Runs the queued functions. With command_streams_only (a WAIT_REG_MEM inside a packet), only the
++   * queued command streams, in their order; other work stays queued for after the packet.
++   */
++  void RunPendingFns(bool command_streams_only = false);
++  void QueueInThread(rex::MoveOnlyFunction<void()> fn, bool command_stream);
+   virtual bool SetupContext() = 0;
+   virtual void ShutdownContext() = 0;
+ 
+@@ -436,7 +441,13 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
+   std::atomic<std::thread::id> worker_thread_id_;
+ 
+   std::mutex pending_mutex_;
+-  std::queue<rex::MoveOnlyFunction<void()>> pending_fns_;
++  struct PendingFn {
++    rex::MoveOnlyFunction<void()> fn;
++    // Saints Reborn: a queued command stream (SubmitCommandStream), the only work a WAIT_REG_MEM
++    // may run while it waits.
++    bool command_stream = false;
++  };
++  std::deque<PendingFn> pending_fns_;
+   /** Saints Reborn: functions queued and not yet taken by the worker, read without the lock. */
+   std::atomic<u32> pending_count_{0};
+   /** Saints Reborn: the worker sleeps on write_ptr_index_event_, so CallInThread sets it. */
+-- 
+2.55.0.windows.5
+

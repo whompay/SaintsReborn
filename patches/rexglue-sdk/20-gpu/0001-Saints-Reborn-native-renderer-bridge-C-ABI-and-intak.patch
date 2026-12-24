@@ -1,0 +1,476 @@
+From eff2c3c31c0ed168a57bfbd9cf50200bd38e428c Mon Sep 17 00:00:00 2001
+From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:45:13 -0700
+Subject: [PATCH 01/14] Saints Reborn: native renderer bridge C ABI and intake
+ exports
+
+Step 1 of the renderer bridge port (stage 4). The C ABI shared with the
+game (include/rex/graphics/native_frame_bridge.h on v0.10) moves to the
+D3D12 driver as gpu/xenos/native_frame_bridge.h, and the driver module
+rexgpu-xenos-d3d12 exports the eleven RexNativeRenderer* entry points the
+game resolves. They answer 0 for now (verification off, nothing published,
+M3 capabilities 0), so the game finds the intake and still renders through
+the emulated path.
+---
+ src/gpu/xenos/CMakeLists.txt                  |   1 +
+ src/gpu/xenos/d3d12/native_bridge_exports.cpp | 123 +++++++
+ src/gpu/xenos/native_frame_bridge.h           | 305 ++++++++++++++++++
+ 3 files changed, 429 insertions(+)
+ create mode 100644 src/gpu/xenos/d3d12/native_bridge_exports.cpp
+ create mode 100644 src/gpu/xenos/native_frame_bridge.h
+
+diff --git a/src/gpu/xenos/CMakeLists.txt b/src/gpu/xenos/CMakeLists.txt
+index 958fff92..d92580df 100644
+--- a/src/gpu/xenos/CMakeLists.txt
++++ b/src/gpu/xenos/CMakeLists.txt
+@@ -67,6 +67,7 @@ if (REXGLUE_GPU_D3D12)
+       d3d12/texture_cache.cpp
+       d3d12/deferred_command_list.cpp
+       d3d12/pipeline_cache.cpp
++      d3d12/native_bridge_exports.cpp
+   )
+ endif ()
+ 
+diff --git a/src/gpu/xenos/d3d12/native_bridge_exports.cpp b/src/gpu/xenos/d3d12/native_bridge_exports.cpp
+new file mode 100644
+index 00000000..ac4906e5
+--- /dev/null
++++ b/src/gpu/xenos/d3d12/native_bridge_exports.cpp
+@@ -0,0 +1,123 @@
++/**
++ ******************************************************************************
++ * Native-frame engine capture bridge: the C exports of the D3D12 Xenos driver.
++ ******************************************************************************
++ *
++ * @modified    Saints Reborn, 2026 - Bridge intake on the rexglue v0.15 driver
++ *              module (rexgpu-xenos-d3d12)
++ */
++
++#include <cstdint>
++
++#include "gpu/xenos/native_frame_bridge.h"
++
++// The game finds these with GetProcAddress on the driver module (see
++// native_frame_bridge.h for the record layouts and the meaning of each call).
++// Return values: 1 = accepted / published / stored, 0 = verification off, not
++// published or not stored (the game then keeps calling its original writers),
++// < 0 = malformed input.
++//
++// The intake is not wired to the command processor yet: every call answers 0,
++// so a game that finds the exports renders through the emulated path exactly
++// as one that does not.
++#if defined(_WIN32)
++#define REX_NATIVE_BRIDGE_EXPORT extern "C" __declspec(dllexport)
++#else
++#define REX_NATIVE_BRIDGE_EXPORT extern "C" __attribute__((visibility("default")))
++#endif
++
++REX_NATIVE_BRIDGE_EXPORT int RexNativeRendererSubmitMeshRecordV1(const void* record,
++                                                                 uint32_t record_size) {
++  (void)record;
++  (void)record_size;
++  return 0;
++}
++
++REX_NATIVE_BRIDGE_EXPORT int RexNativeRendererFrameBoundaryV1(uint64_t frame_id) {
++  (void)frame_id;
++  return 0;
++}
++
++REX_NATIVE_BRIDGE_EXPORT int RexNativeRendererSubmitDrawRecordV2(const void* record,
++                                                                 uint32_t record_size) {
++  (void)record;
++  (void)record_size;
++  return 0;
++}
++
++// Record v3 (v2 + used float-constant values), verification intake.
++REX_NATIVE_BRIDGE_EXPORT int RexNativeRendererSubmitDrawRecordV3(const void* record,
++                                                                 uint32_t record_size) {
++  (void)record;
++  (void)record_size;
++  return 0;
++}
++
++// M3b marker record (v3) or M3 executor record (v4): 1 + nonzero *out_record_id when stored, 0 = not
++// ready (the game calls the original writer).
++REX_NATIVE_BRIDGE_EXPORT int RexNativeRendererSubmitOwnedDrawRecordV3(const void* record,
++                                                                      uint32_t record_size,
++                                                                      uint32_t* out_record_id) {
++  (void)record;
++  (void)record_size;
++  if (out_record_id) {
++    *out_record_id = 0;
++  }
++  return 0;
++}
++
++// Used float-constant group masks of (VS, PS, vertex declaration): 1 = published, 0 = not (yet).
++REX_NATIVE_BRIDGE_EXPORT int RexNativeRendererGetConstantMasks(uint32_t vs_guest, uint32_t ps_guest,
++                                                               uint32_t vertex_decl_guest,
++                                                               uint64_t* out_masks,
++                                                               uint32_t* out_generation) {
++  (void)vs_guest;
++  (void)ps_guest;
++  (void)vertex_decl_guest;
++  (void)out_masks;
++  (void)out_generation;
++  return 0;
++}
++
++// Masks v2 (float groups + fetch units + SHADOW / OWNABLE flags): 1 = published, 0 = not (yet),
++// -1 = bad pointer. out is a RexNativeDrawMasksV2 (40 bytes).
++REX_NATIVE_BRIDGE_EXPORT int RexNativeRendererGetDrawMasksV2(uint32_t vs_guest, uint32_t ps_guest,
++                                                             uint32_t vertex_decl_guest, void* out) {
++  (void)vs_guest;
++  (void)ps_guest;
++  (void)vertex_decl_guest;
++  return out ? 0 : -1;
++}
++
++// M3 capabilities of this build (bit 0 = v4 CALL_WORDS shadow intake, bit 1 = OWNED NOP-span
++// execution). 0 keeps the game's M3 path off.
++REX_NATIVE_BRIDGE_EXPORT uint32_t RexNativeRendererM3CapsV1() { return 0u; }
++
++// Batches of v3 (V3Batch) or v3 / v4 (V4Batch) VERIFY_ONLY records, each at the next 8-byte
++// boundary. Returns the number of records accepted.
++REX_NATIVE_BRIDGE_EXPORT int RexNativeRendererSubmitDrawRecordsV3Batch(const void* blob,
++                                                                       uint32_t bytes,
++                                                                       uint32_t count) {
++  (void)blob;
++  (void)bytes;
++  (void)count;
++  return 0;
++}
++
++REX_NATIVE_BRIDGE_EXPORT int RexNativeRendererSubmitDrawRecordsV4Batch(const void* blob,
++                                                                       uint32_t bytes,
++                                                                       uint32_t count) {
++  (void)blob;
++  (void)bytes;
++  (void)count;
++  return 0;
++}
++
++// Draw metadata v1 batch for the next SubmitCommandStream of the calling thread. Returns the number
++// of records accepted (>= 0) or < 0 for a malformed batch.
++REX_NATIVE_BRIDGE_EXPORT int RexNativeRendererSubmitDrawMetadataV1Batch(const void* batch,
++                                                                        uint32_t batch_size) {
++  (void)batch;
++  (void)batch_size;
++  return 0;
++}
+diff --git a/src/gpu/xenos/native_frame_bridge.h b/src/gpu/xenos/native_frame_bridge.h
+new file mode 100644
+index 00000000..51a742b7
+--- /dev/null
++++ b/src/gpu/xenos/native_frame_bridge.h
+@@ -0,0 +1,305 @@
++/**
++ ******************************************************************************
++ * Native-frame engine capture bridge: the C ABI between the game and the
++ * D3D12 Xenos driver (rexgpu-xenos-d3d12).
++ ******************************************************************************
++ *
++ * @modified    Saints Reborn, 2026 - Moved from include/rex/graphics (rexglue
++ *              v0.10) to the D3D12 driver module of v0.15
++ */
++
++#pragma once
++
++#include <stdint.h>
++#include <stddef.h>
++
++// Plain C ABI shared by the recompiled game and the D3D12 Xenos driver module
++// (rexgpu-xenos-d3d12.dll; rexgpu-xenos.dll before rexglue v0.11). The game
++// resolves the RexNativeRenderer* exports with GetProcAddress and keeps its own
++// copy of these layouts; a missing export leaves the emulated path unchanged.
++// Records are copied by the callee; the caller may release or reuse its storage
++// as soon as RexNativeRendererSubmitMeshRecordV1 returns.
++#define REX_NATIVE_MESH_RECORD_VERSION_1 1u
++#define REX_NATIVE_MESH_RECORD_FLAG_VERIFY_ONLY 1u
++
++typedef struct RexNativeMeshRecordV1 {
++  uint32_t size;
++  uint32_t version;
++  uint64_t frame_id;
++  uint32_t sequence;
++  uint32_t pass_id;
++  uint32_t flags;
++  uint32_t thread_id;
++  uint32_t primitive_type;
++  uint32_t index_count;
++  uint32_t start_index;
++  int32_t base_vertex;
++  uint32_t mesh_guest;
++  uint32_t instance_guest;
++  uint32_t device_guest;
++  uint32_t vertex_shader_guest;
++  uint32_t pixel_shader_guest;
++  uint32_t index_buffer_guest;
++  uint32_t vertex_decl_guest;
++  uint32_t surface_info;
++  uint32_t color_mask;
++  uint32_t depth_control;
++} RexNativeMeshRecordV1;
++
++#if defined(__cplusplus)
++static_assert(sizeof(RexNativeMeshRecordV1) == 88, "native mesh record ABI changed");
++static_assert(offsetof(RexNativeMeshRecordV1, frame_id) == 8, "native mesh frame_id ABI changed");
++static_assert(offsetof(RexNativeMeshRecordV1, sequence) == 16, "native mesh sequence ABI changed");
++static_assert(offsetof(RexNativeMeshRecordV1, depth_control) == 84,
++              "native mesh depth_control ABI changed");
++#endif
++
++
++// Verification ABI v2 (AGENT_FRAME 2026-10-23): one record per actual draw packet of every hooked engine
++// draw writer (not just mesh pass 8), keyed by the guest address just past the DRAW_INDX / DRAW_INDX_2
++// packet in the device's command buffer. The command processor sees the same address for the packet it
++// executes, so each CP draw maps to exactly one record (no state search, no ambiguity) and the record's
++// state can be checked field by field. Still verification-only: nothing is skipped or replaced.
++// Hashes: uint32 values in host order (registers / byteswapped device shadow), hashed with
++// RexNativeBridgeHashWords below, VS/PS float constants per group of 4 constants (16 words), fetch
++// constants per 2-word unit (texture slot s = units 3s..3s+2, vertex fetch k = unit k).
++#define REX_NATIVE_DRAW_RECORD_VERSION_2 2u
++#define REX_NATIVE_DRAW_FLAG_VERIFY_ONLY 1u
++#define REX_NATIVE_DRAW_FLAG_HAS_PACKET 2u     // packet_end valid
++#define REX_NATIVE_DRAW_FLAG_PM4_GEOMETRY 4u   // primitive/count decoded from the packet (not engine args)
++#define REX_NATIVE_DRAW_FLAG_INDEXED 8u        // DMA index source
++#define REX_NATIVE_DRAW_FLAG_STATE 16u         // device-shadow fields + hashes valid
++#define REX_NATIVE_DRAW_FLAG_BACKSCAN 32u      // packet found by scanning back from the write pointer
++#define REX_NATIVE_DRAW_FLAG_ENGINE_BASE 64u   // base_vertex is the engine's (DrawIndexed) value
++#define REX_NATIVE_DRAW_FLAG_STREAM_CONSTS 128u  // some constant hashes come from the game's stream mirror
++#define REX_NATIVE_DRAW_FLAG_STREAM_STATE 256u   // reserved1 = render-state hash, reserved2 = known-register mask
++
++// M3 render state checked with REX_NATIVE_DRAW_FLAG_STREAM_STATE: these 64 registers in this order (same list
++// as kNativeStateRegs in the game's native_renderer_bridge.h). reserved1 = RexNativeBridgeHashWords over the
++// 64 values, a register whose bit in the 64-bit mask (reserved2[0] | reserved2[1] << 32) is clear counting as 0.
++#define REX_NATIVE_STATE_REGS                                                                       \
++  0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x200E, 0x200F, 0x2080, 0x2081, 0x2082, 0x2100, \
++      0x2101, 0x2102, 0x2103, 0x2104, 0x2105, 0x2106, 0x2107, 0x2108, 0x210C, 0x210D, 0x210E,     \
++      0x210F, 0x2110, 0x2111, 0x2112, 0x2113, 0x2114, 0x2180, 0x2181, 0x2200, 0x2201, 0x2202,     \
++      0x2204, 0x2205, 0x2206, 0x2208, 0x2209, 0x220A, 0x220B, 0x2280, 0x2282, 0x2312, 0x2380,     \
++      0x2381, 0x2382, 0x2383, 0x4900, 0x4901, 0x4902, 0x4903, 0x4904, 0x4905, 0x4906, 0x4907,     \
++      0x4908, 0x4909, 0x490A, 0x490B, 0x490C, 0x490D, 0x490E, 0x490F
++#define REX_NATIVE_STATE_REG_COUNT 64u
++
++// path_id values (engine draw writer that produced the packet).
++#define REX_NATIVE_PATH_DRAW_INDEXED 1u       // 825D2478
++#define REX_NATIVE_PATH_DRAW_UP 2u            // 825D1680
++#define REX_NATIVE_PATH_DRAW_1B78 3u          // 825D1B78
++#define REX_NATIVE_PATH_DRAW_2070 4u          // 825D2070
++#define REX_NATIVE_PATH_DRAW_VERTICES 5u      // 825D15D0
++#define REX_NATIVE_PATH_DRAW_7620 6u          // 825D7620
++#define REX_NATIVE_PATH_RESOLVE 7u            // 825D8490
++#define REX_NATIVE_PATH_CLEAR 8u              // 825E49C0
++#define REX_NATIVE_PATH_GAP 9u              // draws outside the hooked writers (kick walk, game kPathGap)
++#define REX_NATIVE_PATH_COUNT 10u
++
++typedef struct RexNativeDrawRecordV2 {
++  uint32_t size;            // 0
++  uint32_t version;         // 4
++  uint64_t frame_id;        // 8
++  uint32_t sequence;        // 16 per recording thread, within the frame
++  uint32_t pass_id;         // 20 8223E8D8 mesh pass, 0xFFFFFFFF outside a mesh
++  uint32_t flags;           // 24
++  uint32_t thread_id;       // 28
++  uint32_t path_id;         // 32
++  uint32_t caller;          // 36 return address into the engine caller of the writer
++  uint32_t packet_end;      // 40 guest address just past the draw packet (as written, CPU virtual)
++  uint32_t draw_initiator;  // 44 VGT_DRAW_INITIATOR as written
++  uint32_t dma_base;        // 48 VGT_DMA_BASE as written (indexed)
++  uint32_t primitive_type;  // 52
++  uint32_t index_count;     // 56
++  uint32_t start_index;     // 60
++  int32_t base_vertex;      // 64
++  uint32_t mesh_guest;      // 68
++  uint32_t instance_guest;  // 72
++  uint32_t device_guest;    // 76
++  uint32_t vertex_shader_guest;  // 80
++  uint32_t pixel_shader_guest;   // 84
++  uint32_t index_buffer_guest;   // 88
++  uint32_t vertex_decl_guest;    // 92
++  uint32_t surface_info;    // 96
++  uint32_t color_mask;      // 100
++  uint32_t depth_control;   // 104
++  uint32_t mode_control;    // 108
++  uint32_t reserved0;       // 112
++  uint32_t reserved1;       // 116
++  uint32_t vs_const_hash[64];    // 120
++  uint32_t ps_const_hash[64];    // 376
++  uint32_t fetch_hash[96];       // 632
++  uint32_t reserved2[2];         // 1016
++} RexNativeDrawRecordV2;
++
++#if defined(__cplusplus)
++static_assert(sizeof(RexNativeDrawRecordV2) == 1024, "native draw record v2 ABI changed");
++static_assert(offsetof(RexNativeDrawRecordV2, packet_end) == 40, "native draw record v2 ABI changed");
++static_assert(offsetof(RexNativeDrawRecordV2, vs_const_hash) == 120, "native draw record v2 ABI changed");
++static_assert(offsetof(RexNativeDrawRecordV2, fetch_hash) == 632, "native draw record v2 ABI changed");
++#endif
++
++static inline uint32_t RexNativeBridgeHashWords(const uint32_t* words, uint32_t count) {
++  uint64_t h = 0xCBF29CE484222325ull;
++  for (uint32_t i = 0; i + 1 < count; i += 2) {
++    h ^= (uint64_t)words[i] | ((uint64_t)words[i + 1] << 32);
++    h *= 0x100000001B3ull;
++    h ^= h >> 29;
++  }
++  return (uint32_t)(h ^ (h >> 32));
++}
++
++// Record v3 (agreed 2026-10-24, "v3b"): the v2 record unchanged + the used float-constant VALUES.
++// RexNativeRendererSubmitDrawRecordV3(record, size): verification intake (VERIFY_ONLY v3 records only).
++// RexNativeRendererSubmitOwnedDrawRecordV3(record, size, uint32_t* out_record_id): M3b marker records; 1 + nonzero id
++//   only when the SDK stored the record (OWNED: only once a pinned executable entry exists), 0 = not ready -> call
++//   the original writer.
++// RexNativeRendererGetConstantMasks(vs, ps, decl, uint64_t out_masks[2], uint32_t* out_generation): used group masks
++//   of (record VS, record PS, vertex declaration), a hint; 1 = published.
++// Parse with memcpy into an aligned local, never by casting the caller's pointer.
++#define REX_NATIVE_DRAW_RECORD_VERSION_3 3u
++// values[] are complete for the mask snapshot (vs/ps_group_mask + mask_generation); valid with 0 groups / 0 words.
++// Clear = diagnostic only: the masks and value_words must then be 0.
++#define REX_NATIVE_DRAW_FLAG_CONST_VALUES 512u
++// M3b live: the engine writer was not called (marker only). Exactly one of VERIFY_ONLY / OWNED is set in a v3 record.
++#define REX_NATIVE_DRAW_FLAG_OWNED 1024u
++#define REX_NATIVE_DRAW_RECORD_V3_HEADER_SIZE 1056u
++#define REX_NATIVE_DRAW_RECORD_V3_MAX_WORDS 2048u
++#define REX_NATIVE_DRAW_RECORD_V3_MAX_SIZE (1056u + 4u * 2048u)
++// M3b marker packet: type-3 NOP, count 2, predicate bit = the replaced DRAW header's bit 0; body magic + record id.
++#define REX_NATIVE_MARKER_MAGIC 0x4E524433u
++
++#pragma pack(push, 8)
++typedef struct RexNativeDrawRecordV3Header {
++  RexNativeDrawRecordV2 v2;   // 0    v2.version = 3, v2.size = 1056 + 4 * value_words (== record_size)
++  uint64_t vs_group_mask;     // 1024 bit g: VS constants c(4g)..c(4g+3) present in values[]
++  uint64_t ps_group_mask;     // 1032 bit g: PS constants c(256+4g)..c(256+4g+3) present
++  uint32_t value_words;       // 1040 16 * (popcount(vs_group_mask) + popcount(ps_group_mask)), <= 2048
++  uint32_t mask_generation;   // 1044 from RexNativeRendererGetConstantMasks (0 = none); with CONST_VALUES it must be
++                              //      the key's current generation
++  uint32_t draw_header;       // 1048 type-3 header of the DRAW_INDX / DRAW_INDX_2 packet the record stands for
++                              //      (bit 0 = predicate), 0 = unknown
++  uint32_t reserved3;         // 1052 0
++  // uint32_t values[value_words] at 1056: VS groups ascending, then PS groups ascending, 16 host-order words each.
++} RexNativeDrawRecordV3Header;
++#pragma pack(pop)
++
++#if defined(__cplusplus)
++static_assert(sizeof(RexNativeDrawRecordV3Header) == REX_NATIVE_DRAW_RECORD_V3_HEADER_SIZE,
++              "native draw record v3 ABI changed");
++static_assert(alignof(RexNativeDrawRecordV3Header) == 8, "native draw record v3 ABI changed");
++static_assert(offsetof(RexNativeDrawRecordV3Header, vs_group_mask) == 1024, "native draw record v3 ABI changed");
++static_assert(offsetof(RexNativeDrawRecordV3Header, ps_group_mask) == 1032, "native draw record v3 ABI changed");
++static_assert(offsetof(RexNativeDrawRecordV3Header, value_words) == 1040, "native draw record v3 ABI changed");
++static_assert(offsetof(RexNativeDrawRecordV3Header, mask_generation) == 1044, "native draw record v3 ABI changed");
++static_assert(offsetof(RexNativeDrawRecordV3Header, draw_header) == 1048, "native draw record v3 ABI changed");
++static_assert(offsetof(RexNativeDrawRecordV3Header, reserved3) == 1052, "native draw record v3 ABI changed");
++#endif
++
++// Record v4 (agreed session 23 'M3.0' + session 29 'capture v4-full', AGENT_NATIVE29A/29B 2026-11-16): the v3 header (v2.version 4)
++// + its const values, then RexNativeDrawRecordV4Ext, then fetch_values[fetch_value_words], then (CALL_WORDS only) uint32_t
++// call_word_count + call_words. v2.size == 1056 + 4 * value_words + ext_size. Moved here from d3d12/native_m3_exec.inc (which
++// keeps an identical guarded copy). Intake: RexNativeRendererSubmitDrawRecordsV4Batch(blob, bytes, count) = the V3Batch framing
++// (records back to back, each at the next 8-byte boundary), records version 3 or 4, VERIFY_ONLY; the SDK checks every v4 field
++// against the register file at IssueDraw (log 'NATIVE CAPTURE V4 VERIFY').
++#ifndef REX_NATIVE_DRAW_RECORD_VERSION_4
++#define REX_NATIVE_DRAW_RECORD_VERSION_4 4u
++#define REX_NATIVE_DRAW_FLAG_REG_VALUES 2048u      // state_values[64] = the REX_NATIVE_STATE_REGS values, all known
++#define REX_NATIVE_DRAW_FLAG_MARKER_BEFORE 4096u
++#define REX_NATIVE_DRAW_FLAG_CALL_WORDS 8192u
++#define REX_NATIVE_DRAW_V4_EXT_MAGIC 0x34584D33u
++#define REX_NATIVE_MASKS_FLAG_SHADOW 1u
++#define REX_NATIVE_MASKS_FLAG_OWNABLE 2u
++#define REX_NATIVE_M3_MAX_CALL_WORDS 1024u
++#pragma pack(push, 8)
++typedef struct RexNativeDrawRecordV4Ext {
++  uint32_t magic;               // 0   REX_NATIVE_DRAW_V4_EXT_MAGIC
++  uint32_t ext_size;            // 4   336 + 4 * fetch_value_words (+ 4 + 4 * call_word_count with CALL_WORDS)
++  uint32_t state_values[64];    // 8   (REG_VALUES only; 0 otherwise)
++  uint32_t fetch_unit_mask[3];  // 264 2-word fetch units 0..95 included in fetch_values (ascending)
++  uint32_t fetch_value_words;   // 276 2 * popcount(fetch_unit_mask)
++  uint32_t draw_packet_words;   // 280 the DRAW packet (header first)
++  uint32_t draw_packet[8];      // 284
++  uint32_t reserved[5];         // 316
++} RexNativeDrawRecordV4Ext;
++typedef struct RexNativeDrawMasksV2 {
++  uint64_t vs_groups, ps_groups;
++  uint32_t fetch_units[3];
++  uint32_t generation;
++  uint32_t flags;
++  uint32_t reserved;
++} RexNativeDrawMasksV2;
++#pragma pack(pop)
++#if defined(__cplusplus)
++static_assert(sizeof(RexNativeDrawRecordV4Ext) == 336, "native draw record v4 ext ABI changed");
++static_assert(offsetof(RexNativeDrawRecordV4Ext, fetch_unit_mask) == 264, "native draw record v4 ext ABI changed");
++static_assert(offsetof(RexNativeDrawRecordV4Ext, draw_packet) == 284, "native draw record v4 ext ABI changed");
++static_assert(sizeof(RexNativeDrawMasksV2) == 40, "native draw masks v2 ABI changed");
++#endif
++#endif  // REX_NATIVE_DRAW_RECORD_VERSION_4
++// SELF_SUFFICIENT (29B proposal, agreed 29A 2026-11-16): REG_VALUES && every used const group from the stream mirror (no
++// device-shadow fallback) && fetch values complete for the used fetch units = everything a record-driven executor reads.
++#ifndef REX_NATIVE_DRAW_FLAG_SELF_SUFFICIENT
++#define REX_NATIVE_DRAW_FLAG_SELF_SUFFICIENT 16384u
++#endif
++
++// Draw metadata v1 (EXEC9 / FRAME9, agreed 2026-10-24, codex13_meta_capture section 1): production engine metadata,
++// advisory only (the SDK derives every render fact from the CP). The game calls
++// RexNativeRendererSubmitDrawMetadataV1Batch(batch, size) on the submitting thread IMMEDIATELY before each
++// SubmitCommandStream (one batch per stream, an empty header when there are no records; tile-control streams send an
++// empty TILE_CONTROL batch). The SDK binds the batch to that stream and looks records up at IssueDraw by packet_end
++// (not consumed: replays of the same packet find it again). Returns the number of records accepted (>= 0) or < 0 for a
++// malformed batch (-1 size/version/stride, -2 reserved field not 0, -3 conflicting duplicate packet_end; the stream
++// then has a poisoned batch = no metadata).
++#define REX_NATIVE_DRAW_META_VERSION_1 1u
++#define REX_NATIVE_DRAW_META_BATCH_HEADER_SIZE 48u
++#define REX_NATIVE_DRAW_META_RECORD_SIZE 48u
++#define REX_NATIVE_DRAW_META_FLAG_ENGINE_ARGS_VALID 0x0001u
++#define REX_NATIVE_DRAW_META_FLAG_DIRECT_ROOT 0x0002u
++#define REX_NATIVE_DRAW_META_FLAG_MULTI_DRAW_WRITER 0x0004u
++#define REX_NATIVE_DRAW_META_BATCH_INCOMPLETE 0x00000001u
++#define REX_NATIVE_DRAW_META_BATCH_TILE_CONTROL 0x00000002u
++
++#pragma pack(push, 8)
++typedef struct RexNativeDrawMetaBatchV1 {
++  uint32_t size;             // 0: 48 + record_count * 48
++  uint32_t version;          // 4: REX_NATIVE_DRAW_META_VERSION_1
++  uint32_t record_size;      // 8: 48
++  uint32_t record_count;     // 12
++  uint64_t kick_epoch;       // 16: process-wide monotonically increasing
++  uint32_t stream_base;      // 24: physical root-stream base, or 0 for tile-control streams
++  uint32_t stream_dwords;    // 28
++  uint32_t producer_thread;  // 32: diagnostics only
++  uint32_t flags;            // 36: REX_NATIVE_DRAW_META_BATCH_*
++  uint64_t reserved0;        // 40: must be zero
++  // RexNativeDrawMetaRecordV1 records[record_count] follows at offset 48.
++} RexNativeDrawMetaBatchV1;
++
++typedef struct RexNativeDrawMetaRecordV1 {
++  uint32_t packet_end;       // 0: physical address immediately after DRAW (NativeBridgeGpu form)
++  uint32_t pass_id;          // 4: 0xFFFFFFFF outside MeshScope
++  uint32_t mesh_guest;       // 8
++  uint32_t instance_guest;   // 12
++  uint32_t caller;           // 16: writer caller LR
++  int32_t base_vertex;       // 20: engine value if ENGINE_ARGS_VALID
++  uint32_t start_index;      // 24: engine value if ENGINE_ARGS_VALID
++  uint32_t engine_count;     // 28: engine value if ENGINE_ARGS_VALID
++  uint16_t path_id;          // 32: REX_NATIVE_PATH_*
++  uint16_t flags;            // 34: REX_NATIVE_DRAW_META_FLAG_*
++  uint32_t writer_sequence;  // 36: diagnostic/order counter within producer epoch
++  uint32_t reserved0;        // 40: zero
++  uint32_t reserved1;        // 44: zero
++} RexNativeDrawMetaRecordV1;
++#pragma pack(pop)
++
++#if defined(__cplusplus)
++static_assert(sizeof(RexNativeDrawMetaBatchV1) == 48, "native draw meta v1 ABI changed");
++static_assert(sizeof(RexNativeDrawMetaRecordV1) == 48, "native draw meta v1 ABI changed");
++static_assert(offsetof(RexNativeDrawMetaBatchV1, kick_epoch) == 16, "native draw meta v1 ABI changed");
++static_assert(offsetof(RexNativeDrawMetaBatchV1, reserved0) == 40, "native draw meta v1 ABI changed");
++static_assert(offsetof(RexNativeDrawMetaRecordV1, packet_end) == 0, "native draw meta v1 ABI changed");
++static_assert(offsetof(RexNativeDrawMetaRecordV1, path_id) == 32, "native draw meta v1 ABI changed");
++static_assert(offsetof(RexNativeDrawMetaRecordV1, reserved1) == 44, "native draw meta v1 ABI changed");
++#endif
+-- 
+2.55.0.windows.5
+

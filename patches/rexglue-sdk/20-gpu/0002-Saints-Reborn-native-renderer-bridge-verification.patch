@@ -1,0 +1,3261 @@
+From 4ba10056b852b0f0f8bb3f653adffcb5bca818c8 Mon Sep 17 00:00:00 2001
+From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:51:19 -0700
+Subject: [PATCH 02/14] Saints Reborn: native renderer bridge verification
+
+Step 2 of the renderer bridge port (stage 4), read-only paths.
+
+- d3d12/flag_files.h: cached checks of the dist switch files (as on v0.10;
+  opens with fopen_s for the v0.15 warning set).
+- d3d12/native_frame_bridge_verify.inc: the v0.10 file with the v0.15 names
+  (rex::gpu, xenos::Register, Shader::Get*, std::format). Records v2 / v3 /
+  v4 and draw metadata are taken in, matched to the draw packet the command
+  processor executes and checked against the register file at IssueDraw;
+  the exports move here from native_bridge_exports.cpp, as on v0.10.
+- Base command processor: the bridge's SDK-internal globals
+  (native_frame_bridge.h), INDIRECT_BUFFER address and depth tracking, the
+  draw packet's address around IssueDraw, the packet hook, the marker NOP
+  hooks (M3b verify markers, M3 executor, owned runs) and
+  ExecutePacketsResync.
+- D3D12 command processor: the verification call in IssueDraw, the shader
+  guest addresses in LoadShader, the 10 s log in IssueSwap.
+
+Not ported yet: M3a (native_frame_exec_verify.inc) and the M3 executor
+(native_m3_exec.inc); their entry points are stubs and RexNativeRendererM3CapsV1
+answers 0, so the game keeps M3 off.
+---
+ src/gpu/xenos/CMakeLists.txt                  |    1 -
+ src/gpu/xenos/command_processor.cpp           |  187 +-
+ src/gpu/xenos/command_processor.h             |    5 +
+ src/gpu/xenos/d3d12/command_processor.cpp     |   65 +-
+ src/gpu/xenos/d3d12/flag_files.h              |  120 +
+ src/gpu/xenos/d3d12/native_bridge_exports.cpp |  123 -
+ .../d3d12/native_frame_bridge_verify.inc      | 2478 +++++++++++++++++
+ src/gpu/xenos/native_frame_bridge.h           |   76 +
+ 8 files changed, 2924 insertions(+), 131 deletions(-)
+ create mode 100644 src/gpu/xenos/d3d12/flag_files.h
+ delete mode 100644 src/gpu/xenos/d3d12/native_bridge_exports.cpp
+ create mode 100644 src/gpu/xenos/d3d12/native_frame_bridge_verify.inc
+
+diff --git a/src/gpu/xenos/CMakeLists.txt b/src/gpu/xenos/CMakeLists.txt
+index d92580df..958fff92 100644
+--- a/src/gpu/xenos/CMakeLists.txt
++++ b/src/gpu/xenos/CMakeLists.txt
+@@ -67,7 +67,6 @@ if (REXGLUE_GPU_D3D12)
+       d3d12/texture_cache.cpp
+       d3d12/deferred_command_list.cpp
+       d3d12/pipeline_cache.cpp
+-      d3d12/native_bridge_exports.cpp
+   )
+ endif ()
+ 
+diff --git a/src/gpu/xenos/command_processor.cpp b/src/gpu/xenos/command_processor.cpp
+index f37f346f..2533b482 100644
+--- a/src/gpu/xenos/command_processor.cpp
++++ b/src/gpu/xenos/command_processor.cpp
+@@ -26,6 +26,7 @@
+ #include <rex/logging/log_category.h>
+ #include <rex/chrono.h>
+ #include "gpu/xenos/command_processor.h"
++#include "gpu/xenos/native_frame_bridge.h"
+ #include "gpu/xenos/xenos_graphics_driver_base.h"
+ #include "gpu/xenos/physical_memory.h"
+ #include "gpu/xenos/xenos_counters.h"
+@@ -46,8 +47,40 @@ namespace rex::gpu {
+ 
+ using namespace rex::xenos;
+ 
++// Native-frame bridge (verification only; d3d12/native_frame_bridge_verify.inc): GPU address just past the draw
++// packet being executed, set right before IssueDraw (0 = unknown, e.g. a draw in the primary ring). The engine-side
++// draw records carry the same address.
++thread_local u32 g_native_bridge_packet_end = 0;
++thread_local u32 g_native_bridge_ib_depth = 0;
++thread_local u32 g_native_bridge_packet_header = 0;
++std::atomic<RexNativeMarkerHook> g_native_marker_hook{nullptr};
++std::atomic<RexM3MarkerHook> g_m3_marker_hook{nullptr};
++std::atomic<RexOwnedRunHook> g_owned_run_hook{nullptr};
++thread_local bool g_owned_run_executing = false;
++std::atomic<RexNativePacketHook> g_native_packet_hook{nullptr};
++std::atomic<bool> g_native_alu_src_check{false};
++// EXEC9: draw metadata v1 batches (native_frame_bridge.h).
++thread_local std::shared_ptr<NativeMetaBatch> g_native_meta_pending;
++thread_local const NativeMetaBatch* g_native_meta_active = nullptr;
++std::atomic<bool> g_native_meta_seen{false};
++std::atomic<u64> g_native_meta_claim_stat[4];
++std::atomic<u64> g_native_alu_src_checked[5], g_native_alu_src_changed[5], g_native_alu_src_unknown{0};
++std::atomic<u32> g_native_alu_src_example[4][3], g_native_alu_src_example_n{0};
++
+ namespace {
+ 
++// Maximum number of failed packets tolerated in one PM4 span before the rest of the span is treated as
++// garbage.
++constexpr u32 kMaxPacketResyncsPerSpan = 64;
++
++// Nesting depth of INDIRECT_BUFFER execution on the command processor thread.
++thread_local int indirect_buffer_depth = 0;
++// GPU address of the indirect buffer being executed (0 = primary ring), for the bridge's draw packet keys.
++thread_local u32 ib_cur_ptr = 0;
++// GPU address of the top-level stream being executed when it is not the ring (a submitted command
++// stream), 0 otherwise.
++thread_local u32 ib_stream_base = 0;
++
+ ReadbackResolveMode ParseReadbackResolveMode(std::string_view value) {
+   if (value == "fast") {
+     return ReadbackResolveMode::kFast;
+@@ -728,6 +761,15 @@ void CommandProcessor::ExecuteIndirectBuffer(u32 ptr, u32 count) {
+     REXGPU_ERROR("indirect buffer is outside physical memory");
+     return;
+   }
++  struct SourceGuard {
++    u32 ptr = ib_cur_ptr;
++    ~SourceGuard() {
++      ib_cur_ptr = ptr;
++      --indirect_buffer_depth;
++    }
++  } source_guard;
++  ib_cur_ptr = ptr;
++  ++indirect_buffer_depth;
+   memory::RingBuffer reader(indirect_buffer, count * sizeof(u32));
+   reader.SetWriteOffset(count * sizeof(u32));
+   do {
+@@ -756,7 +798,29 @@ void CommandProcessor::ExecutePacket(u32 ptr, u32 count) {
+   } while (reader.GetReadCount());
+ }
+ 
++u32 CommandProcessor::ExecutePacketsResync(memory::RingBuffer* reader) {
++  // ExecutePacket() always consumes at least the header dword, so skipping a failed packet always
++  // makes forward progress.
++  u32 resyncs = 0;
++  while (reader->GetReadCount()) {
++    if (ExecutePacket(reader)) {
++      continue;
++    }
++    if (++resyncs >= kMaxPacketResyncsPerSpan) {
++      break;
++    }
++  }
++  return resyncs;
++}
++
+ bool CommandProcessor::ExecutePacket(memory::RingBuffer* reader) {
++  // Native-frame verification (register-write attribution): null unless the driver's verify is on.
++  const RexNativePacketHook trace = g_native_packet_hook.load(std::memory_order_relaxed);
++  u32 trace_address = 0;
++  if (trace) {
++    const u32 base = ib_cur_ptr ? ib_cur_ptr : ib_stream_base;
++    trace_address = base ? base + static_cast<u32>(reader->GetReadOffset()) : 0;
++  }
+   const u32 packet = reader->ReadAndSwap<u32>();
+   const u32 packet_type = packet >> 30;
+   if (packet == 0) {
+@@ -767,19 +831,28 @@ bool CommandProcessor::ExecutePacket(memory::RingBuffer* reader) {
+     REXGPU_WARN("GPU packet is CDCDCDCD, which probably means uninitialized memory was read");
+   }
+ 
++  bool result;
+   switch (packet_type) {
+     case 0x00:
+-      return ExecutePacketType0(reader, packet);
++      result = ExecutePacketType0(reader, packet);
++      break;
+     case 0x01:
+-      return ExecutePacketType1(reader, packet);
++      result = ExecutePacketType1(reader, packet);
++      break;
+     case 0x02:
+-      return ExecutePacketType2(reader, packet);
++      result = ExecutePacketType2(reader, packet);
++      break;
+     case 0x03:
+-      return ExecutePacketType3(reader, packet);
++      result = ExecutePacketType3(reader, packet);
++      break;
+     default:
+       REX_UNHANDLED_CASE(packet_type);
+       return false;
+   }
++  if (trace) {
++    trace(packet, trace_address, static_cast<u32>(indirect_buffer_depth));
++  }
++  return result;
+ }
+ 
+ bool CommandProcessor::ExecutePacketType0(memory::RingBuffer* reader, u32 packet) {
+@@ -987,6 +1060,103 @@ bool CommandProcessor::ExecutePacketType3_ME_INIT(memory::RingBuffer* reader,
+ 
+ bool CommandProcessor::ExecutePacketType3_NOP(memory::RingBuffer* reader,
+                                               [[maybe_unused]] u32 packet, u32 count) {
++  // Native-frame bridge markers (the driver sets the hooks only while their dist switches are on):
++  // M3b verify markers (count 2), M3 executor markers (id bit 31) and owned runs (count 3).
++  if (count >= 2) {
++    RexM3MarkerHook m3 = g_m3_marker_hook.load(std::memory_order_relaxed);
++    RexNativeMarkerHook hook =
++        count == 2 ? g_native_marker_hook.load(std::memory_order_relaxed) : nullptr;
++    RexOwnedRunHook own = count == 3 ? g_owned_run_hook.load(std::memory_order_relaxed) : nullptr;
++    if (m3 || hook || own) {
++      const u32 magic = reader->ReadAndSwap<u32>();
++      const u32 id = reader->ReadAndSwap<u32>();
++      const u32 body = count - 2;
++      if (own && magic == REX_NATIVE_RUN_MARKER_MAGIC && !g_owned_run_executing) {
++        const u32 n = reader->ReadAndSwap<u32>();
++        const RexOwnedRunStep* steps = nullptr;
++        const u32 k = own(id, n, &steps);
++        if (k && steps) {
++          static thread_local std::vector<u32> stamp;
++          static thread_local std::vector<u32> saved;  // (index, value) pairs
++          static thread_local u32 cur = 0;
++          if (stamp.empty()) {
++            stamp.assign(xenos::RegisterFile::kRegisterCount, 0u);
++          }
++          if (++cur == 0) {
++            std::fill(stamp.begin(), stamp.end(), 0u);
++            cur = 1;
++          }
++          saved.clear();
++          xenos::RegisterFile& regs = *register_file_;
++          Shader* const vs0 = active_vertex_shader_;
++          Shader* const ps0 = active_pixel_shader_;
++          const u32 saved_ptr = ib_cur_ptr, saved_base = ib_stream_base;
++          ib_cur_ptr = 0;
++          ib_stream_base = 0;
++          g_owned_run_executing = true;
++          for (u32 i = 0; i < k; ++i) {
++            const RexOwnedRunStep& s = steps[i];
++            for (u32 j = 0; j < s.pair_count; ++j) {
++              const u32 r = s.pairs[2 * j], v = s.pairs[2 * j + 1];
++              if (r >= xenos::RegisterFile::kRegisterCount || regs.values[r] == v) {
++                continue;
++              }
++              if (stamp[r] != cur) {
++                stamp[r] = cur;
++                saved.push_back(r);
++                saved.push_back(regs.values[r]);
++              }
++              WriteRegister(r, v);
++            }
++            active_vertex_shader_ = s.vs;
++            active_pixel_shader_ = s.ps;
++            memory::RingBuffer ring(reinterpret_cast<u8*>(const_cast<u32*>(s.draw)),
++                                    (size_t(s.draw_words) + 1) * sizeof(u32));
++            ring.SetWriteOffset(size_t(s.draw_words) * sizeof(u32));
++            ExecutePacketsResync(&ring);
++          }
++          g_owned_run_executing = false;
++          for (size_t j = 0; j < saved.size(); j += 2) {
++            WriteRegister(saved[j], saved[j + 1]);
++          }
++          active_vertex_shader_ = vs0;
++          active_pixel_shader_ = ps0;
++          ib_cur_ptr = saved_ptr;
++          ib_stream_base = saved_base;
++        }
++        return true;
++      }
++      if (magic == REX_NATIVE_MARKER_MAGIC) {
++        // M3 ids have bit 31 set (id 0 = a reserved marker left unused = plain NOP); M3b verify ids are small.
++        if (m3 && (id & 0x80000000u)) {
++          // + a spare dword: the ring's capacity must exceed the data.
++          static thread_local u32 replay_words[4096 + 1];
++          static thread_local u32 depth = 0;
++          const u32 n = depth ? 0u : m3(id, packet, reader, body, replay_words, 4096u);
++          reader->AdvanceRead(size_t(body) * sizeof(u32));
++          if (n) {
++            memory::RingBuffer replay(reinterpret_cast<u8*>(replay_words),
++                                      (size_t(n) + 1) * sizeof(u32));
++            replay.SetWriteOffset(size_t(n) * sizeof(u32));
++            const u32 saved_ptr = ib_cur_ptr, saved_base = ib_stream_base;
++            ib_cur_ptr = 0;
++            ib_stream_base = 0;
++            ++depth;
++            ExecutePacketsResync(&replay);
++            --depth;
++            ib_cur_ptr = saved_ptr;
++            ib_stream_base = saved_base;
++          }
++          return true;
++        }
++        if (hook && id) {
++          hook(id, packet);
++        }
++      }
++      reader->AdvanceRead(size_t(body) * sizeof(u32));
++      return true;
++    }
++  }
+   reader->AdvanceRead(count * sizeof(u32));
+   return true;
+ }
+@@ -1424,6 +1594,14 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader,
+   }
+ 
+   reader->AdvanceRead(count_remaining * sizeof(u32));
++  {
++    // Inside an indirect buffer: its address; at the top level of a submitted stream: the stream's.
++    const u32 bridge_base = ib_cur_ptr ? ib_cur_ptr : ib_stream_base;
++    g_native_bridge_packet_end =
++        bridge_base ? bridge_base + static_cast<u32>(reader->GetReadOffset()) : 0;
++    g_native_bridge_ib_depth = static_cast<u32>(indirect_buffer_depth);
++    g_native_bridge_packet_header = packet;
++  }
+ 
+   if (draw_succeeded) {
+     auto viz_query = register_file_->Get<xenos::reg::PA_SC_VIZ_QUERY>();
+@@ -1448,6 +1626,7 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader,
+       }
+     }
+   }
++  g_native_bridge_packet_end = 0;
+ 
+   // Keep processing after a skipped draw, as ending the buffer early breaks the title more often.
+   return true;
+diff --git a/src/gpu/xenos/command_processor.h b/src/gpu/xenos/command_processor.h
+index a255c1e2..e45dc4a8 100644
+--- a/src/gpu/xenos/command_processor.h
++++ b/src/gpu/xenos/command_processor.h
+@@ -299,6 +299,11 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
+   u32 ExecutePrimaryBuffer(u32 start_index, u32 end_index);
+   virtual void OnPrimaryBufferEnd() {}
+   void ExecuteIndirectBuffer(u32 ptr, u32 length);
++  /**
++   * Executes all packets in `reader`, skipping a dword and continuing when a packet fails instead of
++   * dropping the rest of the span. Returns the number of failed packets (capped).
++   */
++  u32 ExecutePacketsResync(memory::RingBuffer* reader);
+   bool ExecutePacket(memory::RingBuffer* reader);
+   bool ExecutePacketType0(memory::RingBuffer* reader, u32 packet);
+   bool ExecutePacketType1(memory::RingBuffer* reader, u32 packet);
+diff --git a/src/gpu/xenos/d3d12/command_processor.cpp b/src/gpu/xenos/d3d12/command_processor.cpp
+index 73cab1f3..cc942d1d 100644
+--- a/src/gpu/xenos/d3d12/command_processor.cpp
++++ b/src/gpu/xenos/d3d12/command_processor.cpp
+@@ -38,6 +38,17 @@
+ #include "gpu/xenos/host/present_policy.h"
+ #include "gpu/xenos/host/d3d12/d3d12_objects.h"
+ #include "gpu/xenos/host/renderdoc_api.h"
++#include "gpu/xenos/native_frame_bridge.h"
++#include "gpu/xenos/d3d12/flag_files.h"  // cached dist switch-file checks
++
++#include <chrono>
++#include <cstdio>
++#include <deque>
++#include <format>
++#include <mutex>
++#include <string>
++#include <unordered_map>
++#include <vector>
+ 
+ namespace rex::gpu::d3d12 {
+ 
+@@ -88,6 +99,25 @@ bool IsGPUDebugMarkersEnabled(const D3D12Settings& settings) {
+ 
+ }  // namespace
+ 
++// Native-frame engine bridge (verification only, dist native_bridge_verify; Saints Reborn).
++#include "native_frame_bridge_verify.inc"
++
++// The M3 executor (native_m3_exec.inc) is not ported to v0.15 yet: no v4 intake, no masks v2.
++static int M3Submit(const void* /*data*/, uint32_t /*size*/, uint32_t* out_id) {
++  if (out_id) {
++    *out_id = 0;
++  }
++  return 0;
++}
++static int M3GetMasksExport(uint32_t /*vs*/, uint32_t /*ps*/, uint32_t /*decl*/, void* out) {
++  return out ? 0 : -1;
++}
++// M3a (native_frame_exec_verify.inc) is not ported to v0.15 yet: a marker's record finds no draw entry.
++static void M3aMarkerProbe(NativeMarkerPending& pm) {
++  pm.entry_found = false;
++  pm.entry_hash = 0;
++}
++
+ void D3D12CommandProcessor::UpdateDebugMarkersEnabled() {
+   debug_markers_enabled_ = IsGPUDebugMarkersEnabled(GetD3D12Settings());
+ }
+@@ -1803,6 +1833,7 @@ void D3D12CommandProcessor::OnGammaRampPWLValueWritten() {
+ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32 frontbuffer_width,
+                                       u32 frontbuffer_height) {
+   REX_PROFILE_SCOPE("gpu");
++  NativeBridgeMaybeLog();  // native-frame bridge: 10 s verification log (when on)
+   vertex_buffers_in_sync_[0] = 0;
+   vertex_buffers_in_sync_[1] = 0;
+ 
+@@ -2148,10 +2179,17 @@ void D3D12CommandProcessor::OnPrimaryBufferEnd() {
+   }
+ }
+ 
+-Shader* D3D12CommandProcessor::LoadShader(xenos::ShaderType shader_type,
+-                                          [[maybe_unused]] u32 guest_address,
++Shader* D3D12CommandProcessor::LoadShader(xenos::ShaderType shader_type, u32 guest_address,
+                                           const u32* host_address, u32 dword_count) {
+-  return pipeline_cache_->LoadShader(shader_type, host_address, dword_count);
++  Shader* shader = pipeline_cache_->LoadShader(shader_type, host_address, dword_count);
++  // Native-frame bridge, only while native_bridge_verify is on. IM_LOAD_IMMEDIATE (microcode embedded
++  // in the stream) passes the truncated host pointer, not a guest address: unknown address = 0 = the
++  // bridge's shader check is skipped for that stage.
++  if (shader && NativeBridgeEnabled()) {
++    const bool immediate = guest_address == static_cast<u32>(reinterpret_cast<uintptr_t>(host_address));
++    g_native_bridge_shader_guest[shader] = immediate ? 0u : guest_address;
++  }
++  return shader;
+ }
+ 
+ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType primitive_type,
+@@ -2162,6 +2200,15 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+ 
+   const xenos::RegisterFile& regs = *register_file_;
+ 
++  // Native-frame bridge (verification only): this draw against the game's record for its packet.
++  NativeBridgeVerifyDraw(primitive_type, index_count, index_buffer_info != nullptr,
++                         index_buffer_info ? index_buffer_info->guest_base : 0,
++                         index_buffer_info && index_buffer_info->format == xenos::IndexFormat::kInt32
++                             ? 4u
++                             : 2u,
++                         regs, GetActiveVertexShader(), GetActivePixelShader());
++  NativeMetaOnDraw(regs);  // EXEC9: draw metadata v1 lookup + counters (one TLS load when unused)
++
+   xenos::EDRAMMode edram_mode = regs.Get<xenos::reg::RB_MODECONTROL>().edram_mode;
+   if (edram_mode == xenos::EDRAMMode::kCopy) {
+     return IssueCopy();
+@@ -4836,3 +4883,15 @@ void D3D12CommandProcessor::WriteGammaRampSRV(bool is_pwl,
+ }
+ 
+ }  // namespace rex::gpu::d3d12
++
++// Native-frame bridge v1 intake and frame boundaries (the v2+ exports are in
++// native_frame_bridge_verify.inc). Return 1 when accepted, 0 when the opt-in is off, < 0 for an
++// invalid record or a full queue.
++extern "C" __declspec(dllexport) int RexNativeRendererSubmitMeshRecordV1(const void* record,
++                                                                        uint32_t record_size) {
++  return rex::gpu::d3d12::NativeBridgeSubmit(record, record_size);
++}
++
++extern "C" __declspec(dllexport) int RexNativeRendererFrameBoundaryV1(uint64_t frame_id) {
++  return rex::gpu::d3d12::NativeBridgeFrameBoundary(frame_id);
++}
+diff --git a/src/gpu/xenos/d3d12/flag_files.h b/src/gpu/xenos/d3d12/flag_files.h
+new file mode 100644
+index 00000000..5d5911b7
+--- /dev/null
++++ b/src/gpu/xenos/d3d12/flag_files.h
+@@ -0,0 +1,120 @@
++// AGENT_NATIVE27A (session 27): cached existence checks for the dist switch files.
++// The renderer polls dozens of optional switch files ("cp_pipe_key", "native_clear", ...) every
++// 0.5-1 s, mostly on the GPU command thread, with std::fopen(name, "rb") / GetFileAttributesW; almost
++// none exist, and each failed check is a full file-system call (filter drivers, Desktop folder):
++// perf_profile at dtc showed ~2 % of the CP thread in _sopen_s / ZwCreateFile.
++// RexFlagFopen(name) == fopen(name, "rb") (fopen_s) and RexFlagExistsW(name) == (GetFileAttributesW(name)
++// != INVALID_FILE_ATTRIBUTES), except that a name already found MISSING is answered from a cache with
++// no system call until a file name in the current directory changes (FindFirstChangeNotification,
++// re-armed before the cache is dropped; an insert is refused if the cache was dropped or the handle is
++// signalled meanwhile) -> exact: a switch file created / renamed at any time is seen at the next poll.
++// Names with a path separator always go to the file system.
++// OPT-IN (session 28, codexNV21): the cache is active only while dist file "flag_cache" exists at the first
++// check (raw GetFileAttributesW, read once); absent = every check goes to the file system as before.
++#pragma once
++// Needs the Win32 declarations (<windows.h>): include after the D3D12 / platform headers.
++#include <atomic>
++#include <cstdint>
++#include <cstdio>
++#include <cwchar>
++#include <cstring>
++#include <mutex>
++#include <string>
++#include <unordered_set>
++
++namespace rex_flagfile {
++struct State {
++  std::mutex mutex;
++  std::unordered_set<std::string> missing;
++  std::unordered_set<std::wstring> missing_w;
++  void* change = nullptr;  // HANDLE; nullptr = no cache
++  bool init = false;
++  uint64_t gen = 0;  // bumped whenever the cache is dropped
++  std::atomic<uint64_t> calls{0}, cached{0}, real{0}, real_ticks{0};
++};
++inline State& Get() {
++  static State s;
++  return s;
++}
++// Under s.mutex: init once, drop the cache when the directory changed. Returns the generation.
++inline uint64_t Refresh(State& s) {
++  if (!s.init) {
++    s.init = true;
++    if (GetFileAttributesW(L"flag_cache") != INVALID_FILE_ATTRIBUTES) {
++      HANDLE h = FindFirstChangeNotificationW(L".", FALSE, FILE_NOTIFY_CHANGE_FILE_NAME);
++      if (h != INVALID_HANDLE_VALUE) s.change = h;
++    }
++  }
++  if (s.change && WaitForSingleObject(HANDLE(s.change), 0) == WAIT_OBJECT_0) {
++    // Re-arm first, then drop the cache: a change after the re-arm signals again.
++    if (!FindNextChangeNotification(HANDLE(s.change))) {
++      FindCloseChangeNotification(HANDLE(s.change));
++      s.change = nullptr;
++    }
++    s.missing.clear();
++    s.missing_w.clear();
++    ++s.gen;
++  }
++  return s.gen;
++}
++// Under s.mutex: may a miss seen at generation gen be cached now?
++inline bool MayInsert(State& s, uint64_t gen) {
++  return s.change && s.gen == gen && WaitForSingleObject(HANDLE(s.change), 0) != WAIT_OBJECT_0;
++}
++template <typename Clock>
++inline void CountReal(State& s, Clock a) {
++  LARGE_INTEGER b;
++  QueryPerformanceCounter(&b);
++  s.real.fetch_add(1, std::memory_order_relaxed);
++  s.real_ticks.fetch_add(uint64_t(b.QuadPart - a.QuadPart), std::memory_order_relaxed);
++}
++}  // namespace rex_flagfile
++
++inline FILE* RexFlagFopen(const char* name) {
++  rex_flagfile::State& s = rex_flagfile::Get();
++  s.calls.fetch_add(1, std::memory_order_relaxed);
++  const bool plain = name && !std::strpbrk(name, "/\\:");
++  uint64_t gen = 0;
++  if (plain) {
++    std::lock_guard<std::mutex> lock(s.mutex);
++    gen = rex_flagfile::Refresh(s);
++    if (s.change && s.missing.count(name)) {
++      s.cached.fetch_add(1, std::memory_order_relaxed);
++      return nullptr;
++    }
++  }
++  LARGE_INTEGER a;
++  QueryPerformanceCounter(&a);
++  FILE* f = nullptr;
++  if (fopen_s(&f, name, "rb") != 0) f = nullptr;
++  rex_flagfile::CountReal(s, a);
++  if (!f && plain) {
++    std::lock_guard<std::mutex> lock(s.mutex);
++    if (rex_flagfile::MayInsert(s, gen)) s.missing.insert(name);
++  }
++  return f;
++}
++
++inline bool RexFlagExistsW(const wchar_t* name) {
++  rex_flagfile::State& s = rex_flagfile::Get();
++  s.calls.fetch_add(1, std::memory_order_relaxed);
++  const bool plain = name && !std::wcspbrk(name, L"/\\:");
++  uint64_t gen = 0;
++  if (plain) {
++    std::lock_guard<std::mutex> lock(s.mutex);
++    gen = rex_flagfile::Refresh(s);
++    if (s.change && s.missing_w.count(name)) {
++      s.cached.fetch_add(1, std::memory_order_relaxed);
++      return false;
++    }
++  }
++  LARGE_INTEGER a;
++  QueryPerformanceCounter(&a);
++  const bool exists = GetFileAttributesW(name) != INVALID_FILE_ATTRIBUTES;
++  rex_flagfile::CountReal(s, a);
++  if (!exists && plain) {
++    std::lock_guard<std::mutex> lock(s.mutex);
++    if (rex_flagfile::MayInsert(s, gen)) s.missing_w.insert(name);
++  }
++  return exists;
++}
+diff --git a/src/gpu/xenos/d3d12/native_bridge_exports.cpp b/src/gpu/xenos/d3d12/native_bridge_exports.cpp
+deleted file mode 100644
+index ac4906e5..00000000
+--- a/src/gpu/xenos/d3d12/native_bridge_exports.cpp
++++ /dev/null
+@@ -1,123 +0,0 @@
+-/**
+- ******************************************************************************
+- * Native-frame engine capture bridge: the C exports of the D3D12 Xenos driver.
+- ******************************************************************************
+- *
+- * @modified    Saints Reborn, 2026 - Bridge intake on the rexglue v0.15 driver
+- *              module (rexgpu-xenos-d3d12)
+- */
+-
+-#include <cstdint>
+-
+-#include "gpu/xenos/native_frame_bridge.h"
+-
+-// The game finds these with GetProcAddress on the driver module (see
+-// native_frame_bridge.h for the record layouts and the meaning of each call).
+-// Return values: 1 = accepted / published / stored, 0 = verification off, not
+-// published or not stored (the game then keeps calling its original writers),
+-// < 0 = malformed input.
+-//
+-// The intake is not wired to the command processor yet: every call answers 0,
+-// so a game that finds the exports renders through the emulated path exactly
+-// as one that does not.
+-#if defined(_WIN32)
+-#define REX_NATIVE_BRIDGE_EXPORT extern "C" __declspec(dllexport)
+-#else
+-#define REX_NATIVE_BRIDGE_EXPORT extern "C" __attribute__((visibility("default")))
+-#endif
+-
+-REX_NATIVE_BRIDGE_EXPORT int RexNativeRendererSubmitMeshRecordV1(const void* record,
+-                                                                 uint32_t record_size) {
+-  (void)record;
+-  (void)record_size;
+-  return 0;
+-}
+-
+-REX_NATIVE_BRIDGE_EXPORT int RexNativeRendererFrameBoundaryV1(uint64_t frame_id) {
+-  (void)frame_id;
+-  return 0;
+-}
+-
+-REX_NATIVE_BRIDGE_EXPORT int RexNativeRendererSubmitDrawRecordV2(const void* record,
+-                                                                 uint32_t record_size) {
+-  (void)record;
+-  (void)record_size;
+-  return 0;
+-}
+-
+-// Record v3 (v2 + used float-constant values), verification intake.
+-REX_NATIVE_BRIDGE_EXPORT int RexNativeRendererSubmitDrawRecordV3(const void* record,
+-                                                                 uint32_t record_size) {
+-  (void)record;
+-  (void)record_size;
+-  return 0;
+-}
+-
+-// M3b marker record (v3) or M3 executor record (v4): 1 + nonzero *out_record_id when stored, 0 = not
+-// ready (the game calls the original writer).
+-REX_NATIVE_BRIDGE_EXPORT int RexNativeRendererSubmitOwnedDrawRecordV3(const void* record,
+-                                                                      uint32_t record_size,
+-                                                                      uint32_t* out_record_id) {
+-  (void)record;
+-  (void)record_size;
+-  if (out_record_id) {
+-    *out_record_id = 0;
+-  }
+-  return 0;
+-}
+-
+-// Used float-constant group masks of (VS, PS, vertex declaration): 1 = published, 0 = not (yet).
+-REX_NATIVE_BRIDGE_EXPORT int RexNativeRendererGetConstantMasks(uint32_t vs_guest, uint32_t ps_guest,
+-                                                               uint32_t vertex_decl_guest,
+-                                                               uint64_t* out_masks,
+-                                                               uint32_t* out_generation) {
+-  (void)vs_guest;
+-  (void)ps_guest;
+-  (void)vertex_decl_guest;
+-  (void)out_masks;
+-  (void)out_generation;
+-  return 0;
+-}
+-
+-// Masks v2 (float groups + fetch units + SHADOW / OWNABLE flags): 1 = published, 0 = not (yet),
+-// -1 = bad pointer. out is a RexNativeDrawMasksV2 (40 bytes).
+-REX_NATIVE_BRIDGE_EXPORT int RexNativeRendererGetDrawMasksV2(uint32_t vs_guest, uint32_t ps_guest,
+-                                                             uint32_t vertex_decl_guest, void* out) {
+-  (void)vs_guest;
+-  (void)ps_guest;
+-  (void)vertex_decl_guest;
+-  return out ? 0 : -1;
+-}
+-
+-// M3 capabilities of this build (bit 0 = v4 CALL_WORDS shadow intake, bit 1 = OWNED NOP-span
+-// execution). 0 keeps the game's M3 path off.
+-REX_NATIVE_BRIDGE_EXPORT uint32_t RexNativeRendererM3CapsV1() { return 0u; }
+-
+-// Batches of v3 (V3Batch) or v3 / v4 (V4Batch) VERIFY_ONLY records, each at the next 8-byte
+-// boundary. Returns the number of records accepted.
+-REX_NATIVE_BRIDGE_EXPORT int RexNativeRendererSubmitDrawRecordsV3Batch(const void* blob,
+-                                                                       uint32_t bytes,
+-                                                                       uint32_t count) {
+-  (void)blob;
+-  (void)bytes;
+-  (void)count;
+-  return 0;
+-}
+-
+-REX_NATIVE_BRIDGE_EXPORT int RexNativeRendererSubmitDrawRecordsV4Batch(const void* blob,
+-                                                                       uint32_t bytes,
+-                                                                       uint32_t count) {
+-  (void)blob;
+-  (void)bytes;
+-  (void)count;
+-  return 0;
+-}
+-
+-// Draw metadata v1 batch for the next SubmitCommandStream of the calling thread. Returns the number
+-// of records accepted (>= 0) or < 0 for a malformed batch.
+-REX_NATIVE_BRIDGE_EXPORT int RexNativeRendererSubmitDrawMetadataV1Batch(const void* batch,
+-                                                                        uint32_t batch_size) {
+-  (void)batch;
+-  (void)batch_size;
+-  return 0;
+-}
+diff --git a/src/gpu/xenos/d3d12/native_frame_bridge_verify.inc b/src/gpu/xenos/d3d12/native_frame_bridge_verify.inc
+new file mode 100644
+index 00000000..17c7bccb
+--- /dev/null
++++ b/src/gpu/xenos/d3d12/native_frame_bridge_verify.inc
+@@ -0,0 +1,2478 @@
++// Native-frame engine bridge, verification only (included by d3d12/command_processor.cpp inside
++// namespace rex::gpu::d3d12). Accepting or matching a record never changes, skips or replaces the
++// emulated draw.
++//
++// v2 (AGENT_FRAME 2026-10-23, replaces the v1 block of AGENT_GAME_FIX / AGENT_GPU_FIX):
++// * The game submits one record per actual draw packet of every hooked engine draw writer (825D2478,
++//   825D1680, 825D1B78, 825D2070, 825D15D0, 825D7620, resolve 825D8490, clear 825E49C0), keyed by the
++//   guest address just past the DRAW_INDX / DRAW_INDX_2 packet in its command buffer.
++//   CommandProcessor::ExecutePacketType3Draw publishes the same address (g_native_bridge_packet_end) for
++//   the packet it executes, so every CP draw maps to exactly one record: no state search, no
++//   ambiguity. v1 matched pass-8 records by state inside (primitive, count) buckets; the bench br4
++//   steady state had 367 main-colour CP draws per frame without a record (= thread A HUD / sprites /
++//   mesh passes 0, 3, 10 / 82249C3C / thread B 8251Bxxx sky, which the game did not record because
++//   only pass 8 was in scope) and 664 "ambiguous" matches per frame (the same mesh in consecutive frames,
++//   because the CP trails the engine by about a frame).
++// * Each matched record is then checked field by field against the register file at IssueDraw:
++//   primitive, count, index buffer (+start), base vertex, shaders, render-target state, the float
++//   constants the translated VS / PS actually read (per group of 4) and the fetch constants they use
++//   (texture slots + vertex fetches). That is the per-draw data an engine-fed executor (M3) needs.
++// * All draws are verified (main colour pass, depth pre-pass, copies, other), reported per class.
++// Cost when dist\native_bridge_verify is absent: the cached gate check per draw / shader load.
++// The v1 export still works (records without a packet address are counted, not matched).
++
++struct NativeBridgeRecord {
++  RexNativeDrawRecordV2 r;
++  // Record v3 (RexNativeRendererSubmitDrawRecordV3): float-constant values of the groups in vmask (VS groups
++  // ascending, then PS groups ascending, 16 words each). Empty for v2 records.
++  uint64_t vmask[2] = {};
++  uint32_t mask_generation = 0;
++  uint32_t draw_header = 0;  // v3: type-3 header of the DRAW packet the record stands for (0 = unknown)
++  std::vector<uint32_t> values;
++  // Record v4 (AGENT_NATIVE29A session 29, 'capture v4-full'): ext fields, checked at IssueDraw by NativeBridgeCheckV4.
++  bool v4 = false;
++  uint32_t fetch_units[3] = {};
++  std::vector<uint32_t> fetch_values;  // 2 words per unit of fetch_units, ascending
++  std::vector<uint32_t> state_values;  // 64 words with REG_VALUES, else empty
++  uint32_t draw_packet_words = 0;
++  uint32_t draw_packet[8] = {};
++};
++
++// Values of float-constant group g (16 words) of stage 0 (VS) / 1 (PS) in a v3 record, nullptr if absent.
++static inline const uint32_t* NativeBridgeRecordGroup(const uint64_t* vmask, const std::vector<uint32_t>& values,
++                                                      uint32_t stage, uint32_t g) {
++  if (!((vmask[stage] >> g) & 1)) return nullptr;
++  const uint32_t before = (stage ? uint32_t(std::popcount(vmask[0])) : 0u) +
++                          uint32_t(std::popcount(vmask[stage] & ((uint64_t(1) << g) - 1)));
++  const size_t off = size_t(before) * 16;
++  return off + 16 <= values.size() ? values.data() + off : nullptr;
++}
++
++enum NativeBridgeClass : uint32_t { kNbMain = 0, kNbPrepass, kNbCopy, kNbOther, kNbClassCount };
++enum NativeBridgeField : uint32_t {
++  kNbFPrim = 0, kNbFCount, kNbFIb, kNbFBase, kNbFShader, kNbFRt, kNbFVsConst, kNbFPsConst, kNbFFetch,
++  kNbFState, kNbFieldCount
++};
++static const char* const kNbClassName[kNbClassCount] = {"main", "prepass", "copy", "other"};
++static const char* const kNbFieldName[kNbFieldCount] = {"prim", "count", "ib",  "base", "shader",
++                                                        "rt",   "vsc",   "psc", "fetch", "state"};
++
++struct NativeBridgeWindow {  // counters of the current 10 s log window
++  uint64_t submitted = 0, submitted_no_packet = 0, v1_records = 0;
++  uint64_t submitted_path[REX_NATIVE_PATH_COUNT] = {};
++  uint64_t cp_draws[kNbClassCount] = {}, matched[kNbClassCount] = {}, no_key[kNbClassCount] = {},
++           no_record[kNbClassCount] = {};
++  uint64_t matched_path[REX_NATIVE_PATH_COUNT] = {};
++  uint64_t stale_path[REX_NATIVE_PATH_COUNT] = {};
++  uint64_t addr_reuse = 0, addr_offset_hits[3] = {};
++  uint64_t field_mismatch[kNbFieldCount] = {};
++  uint64_t exact = 0;  // matched with every checked field equal
++  uint64_t vs_groups = 0, ps_groups = 0, fetch_units = 0, vs_groups_bad = 0, ps_groups_bad = 0,
++           fetch_units_bad = 0;
++  uint64_t bad_size = 0, bad_version = 0, bad_flags = 0, dropped_full = 0;
++  // M3 diagnostics (matched main-class draws): per float-constant group of 4, checked / mismatched.
++  uint32_t vs_g_checked[64] = {}, vs_g_bad[64] = {}, ps_g_checked[64] = {}, ps_g_bad[64] = {};
++  uint64_t main_matched_state = 0, main_const_only_bad = 0;
++  // M3 render state (records with REX_NATIVE_DRAW_FLAG_STREAM_STATE): checked / bad, known registers summed.
++  uint64_t state_checked = 0, state_bad = 0, state_known_regs = 0, state_full = 0, main_exact_all = 0,
++           main_with_state = 0;
++  std::string examples_unmatched, examples_field, examples_stale;
++  uint32_t n_unmatched = 0, n_field = 0, n_stale = 0;
++  // Expected (CP register file) vs recorded examples per mismatch class (rt / vsc / psc / fetch / state).
++  std::vector<std::string> ex[kNbFieldCount];
++  // Record v3 intake.
++  uint64_t v3_records = 0, v3_with_values = 0, v3_value_words = 0, v3_bad = 0, v3_hash_bad_groups = 0,
++           v3_stale_masks = 0, v3_no_values = 0, v3_dropped_bytes = 0;
++  uint64_t v3_batches = 0, v3_batch_records = 0;  // EXEC8 x8c batch intake
++  // Record v4 intake + per-field verify (AGENT_NATIVE29A session 29), per class kNbMain..kNbOther.
++  uint64_t v4_batches = 0, v4_records = 0, v4_bad = 0, v4_reg_values = 0, v4_self = 0;
++  uint64_t v4_checked[4] = {}, v4_exact[4] = {}, v4_self_checked[4] = {}, v4_self_exact[4] = {};
++  uint64_t v4_state_checked = 0, v4_state_bad_draws = 0, v4_state_bad_regs = 0, v4_fetch_units = 0,
++           v4_fetch_units_bad = 0, v4_fetch_missing = 0, v4_const_missing = 0, v4_self_incomplete = 0,
++           v4_draw_packet_bad = 0;
++  uint32_t v4_reg_bad[64] = {};
++  std::string v4_examples;
++  uint32_t v4_n_examples = 0;
++  // v3 draw_header vs the DRAW packet header the CP executed (matched records with draw_header != 0).
++  uint64_t hdr_checked = 0, hdr_bad = 0, hdr_pred_bad = 0;
++  // NATIVE7 dry mode (g_nb_dry).
++  uint64_t dry_taken = 0, dry_with_values = 0, dry_full_state = 0, dry_hdr_bad = 0, dry_masks_published = 0;
++  std::string hdr_examples;
++  uint32_t n_hdr_examples = 0;
++};
++
++// M3b (verification only, dist\native_frame_exec_verify): marker records (RexNativeRendererSubmitOwnedDrawRecordV3) and
++// the CP NOP markers that name them. Nothing is drawn natively yet: at a marker the record is looked up by id and its
++// draw entry probed (M3a L2); the record is then checked against the original draw that follows it in the stream.
++struct NativeMarkerRecord {
++  NativeBridgeRecord rec;
++  uint64_t submit_swap = 0, last_exec_swap = 0;
++  uint32_t execs = 0;
++};
++struct NativeMarkerWindow {
++  uint64_t submitted = 0, owned_refused = 0, refused_novalues = 0, refused_stale = 0, refused_state = 0,
++           refused_header = 0, refused_full = 0, refused_bad = 0;
++  uint64_t markers = 0, id_hit = 0, id_miss = 0, replays = 0, pred_bad = 0, marker_no_draw = 0, draws_after = 0,
++           back_checked = 0, back_other_draw = 0, back_no_draw = 0,
++           exact = 0, entry_ready = 0, entry_missing = 0, entry_same = 0, entry_other = 0, retired = 0, expired = 0;
++  uint64_t field_bad[kNbFieldCount] = {};
++  std::string examples;
++  uint32_t n_examples = 0;
++};
++
++struct NativeBridgeState {
++  std::mutex mutex;
++  // key = physical address just past the draw packet
++  std::unordered_map<uint32_t, std::vector<NativeBridgeRecord>> pending;
++  size_t pending_count = 0;
++  size_t pending_value_bytes = 0;  // v3 values held in pending (budget kNativeBridgeMaxValueBytes)
++  // M3b marker records by id (verify only).
++  std::unordered_map<uint32_t, NativeMarkerRecord> markers;
++  size_t marker_value_bytes = 0;
++  uint32_t next_marker_id = 1;
++  uint64_t cp_swaps = 0;
++  NativeMarkerWindow mw;
++  std::atomic<bool> enabled{false};
++  std::atomic<uint64_t> next_enable_poll{0};
++  uint64_t newest_frame = 0;
++  uint64_t last_log_tick = 0;
++  NativeBridgeWindow w;
++};
++static NativeBridgeState g_native_bridge;
++static inline uint32_t NativeBridgePhys(uint32_t address) { return address & 0x1FFFFFFFu; }
++// Engine-side (CPU virtual) address -> GPU physical, the way the game converts its own command buffer,
++// index buffer and DMA addresses (825D2478: 0xE0000000-range pages carry +0x1000).
++static inline uint32_t NativeBridgeGpu(uint32_t address) {
++  return (address & 0x1FFFFFFFu) + (address >= 0xE0000000u ? 0x1000u : 0u);
++}
++static std::unordered_map<const Shader*, uint32_t> g_native_bridge_shader_guest;
++static constexpr size_t kNativeBridgeMaxPending = 65536;
++static constexpr size_t kNativeBridgeMaxValueBytes = size_t(64) << 20;
++static constexpr size_t kNativeMarkerMaxRecords = 16384;
++
++// M3a "would execute natively" verify (native_frame_exec_verify.inc): on while dist\native_frame_exec_verify
++// AND dist\native_bridge_verify exist. g_m3a_cur = the current CP draw's matched record (CP thread only).
++static std::atomic<bool> g_m3a_on{false};
++// NATIVE7 s2 (M3b step 1 = Codex codex7_m3b_exec step 1+2): dist\native_frame_exec_dry WITHOUT native_bridge_verify = the
++// production-like record path. Records are taken by packet address at IssueDraw (oldest first, as in verify) and only
++// counted; constant masks are published from the active shaders (the game then sends v3 values, as an executor would
++// need); nothing is compared, nothing is drawn natively. Measures what the record path itself costs. Default off.
++static std::atomic<bool> g_nb_dry{false};
++struct NbDryMask {
++  const Shader* vs = nullptr;
++  const Shader* ps = nullptr;
++  uint64_t vsm = 0, psm = 0;
++  uint32_t fu[3] = {};  // AGENT_NATIVE30A: used fetch units (vertex fetches + 3 units per texture fetch constant)
++  bool published = false;
++};
++static std::unordered_map<uint64_t, NbDryMask> g_nb_dry_masks;  // CP thread, bridge mutex
++struct NativeBridgeM3aCur {
++  bool active = false;   // M3a on for this IssueDraw
++  bool matched = false;  // r valid
++  bool done = false;     // compared at the vertex-buffer stage
++  uint32_t stage = 0;    // IssueDraw progress (see M3aFinish)
++  uint32_t cls = 0;
++  uint32_t bad = 0;      // NativeBridgeCheck mismatch mask
++  uint32_t outcome = 0;  // 0 no key, 1 no record, 2 matched
++  uint32_t ib_depth = 0; // INDIRECT_BUFFER nesting depth of the draw packet
++  uint32_t hdr_state = 0; // EXEC8 x8d: record draw_header 0 = equals the executed DRAW header, 1 missing, 2 differs
++  RexNativeDrawRecordV2 r;
++  bool has_values = false;  // record v3 with float-constant values
++  uint64_t vmask[2] = {};
++  std::vector<uint32_t> values;
++};
++static NativeBridgeM3aCur g_m3a_cur;
++// Record v3: the values are complete for the record's group masks (REX_NATIVE_DRAW_FLAG_CONST_VALUES).
++static constexpr uint32_t kNbFlagConstValues = REX_NATIVE_DRAW_FLAG_CONST_VALUES;
++// M3b marker of the current CP draw (CP thread only): set by the marker NOP, consumed by the next IssueDraw.
++struct NativeMarkerPending {
++  bool active = false;
++  uint32_t id = 0, header = 0;
++  NativeBridgeRecord rec;
++  bool entry_found = false;   // M3a L2 draw entry existed for the record at the marker
++  uint64_t entry_hash = 0;
++  bool compare_entry = false; // set for the draw that follows: M3aCompare compares its entry hash
++};
++static NativeMarkerPending g_m3b;
++// NATIVE7 s1: the last CP draw seen by NativeBridgeVerifyDraw (CP thread, bridge mutex). VERIFY_ONLY markers are
++// APPENDED after the writer call's packets (game frame6e) and refer BACK to this draw: at the marker the record is
++// checked against it (register file unchanged since: only bin-mask / event packets follow the DRAW).
++struct NativeBridgeLastDraw {
++  bool valid = false;
++  uint32_t packet_end = 0, header = 0;
++  xenos::PrimitiveType prim{};
++  uint32_t index_count = 0, ib_base = 0, index_size = 0;
++  bool has_ib = false;
++  const Shader* vs = nullptr;
++  const Shader* ps = nullptr;
++  bool entry_valid = false;  // M3a L2 entry hash of this draw's record (set by M3aCompare)
++  uint64_t entry_hash = 0;
++};
++static NativeBridgeLastDraw g_nb_last;
++
++// Used float-constant group masks per (record VS address, record PS address, vertex declaration), published by
++// the CP thread (M3a, single writer) under a per-slot seqlock and read lock-free by the game
++// (RexNativeRendererGetConstantMasks) to decide which groups' values a v3 record carries. Masks only grow.
++struct NativeBridgeMaskSlot {
++  std::atomic<uint32_t> seq{0};
++  std::atomic<uint32_t> vs{0}, ps{0}, decl{0}, gen{0};
++  std::atomic<uint64_t> vsm{0}, psm{0};
++  std::atomic<uint32_t> fu[3];  // AGENT_NATIVE30A (static storage = zero): used fetch units, published for RexNativeRendererGetDrawMasksV2
++};
++static constexpr uint32_t kNbMaskSlots = 4096, kNbMaskProbe = 32;
++static NativeBridgeMaskSlot g_nb_masks[kNbMaskSlots];
++static std::atomic<uint32_t> g_nb_mask_gen{0};
++static std::atomic<uint64_t> g_nb_mask_published{0}, g_nb_mask_full{0}, g_nb_mask_queries{0},
++    g_nb_mask_hits{0};
++static inline uint32_t NativeBridgeMaskHash(uint32_t vs, uint32_t ps, uint32_t decl) {
++  uint64_t h = (uint64_t(vs) << 32 | ps) ^ (uint64_t(decl) * 0x9E3779B97F4A7C15ull);
++  h ^= h >> 29;
++  h *= 0xBF58476D1CE4E5B9ull;
++  h ^= h >> 32;
++  return uint32_t(h) & (kNbMaskSlots - 1);
++}
++// CP thread only. vs / ps already physical (& 0x1FFFFFFF), decl as in the record.
++static void NativeBridgePublishMasks(uint32_t vs, uint32_t ps, uint32_t decl, uint64_t vsm, uint64_t psm,
++                                     const uint32_t* fu = nullptr) {
++  uint32_t i = NativeBridgeMaskHash(vs, ps, decl);
++  for (uint32_t probe = 0; probe < kNbMaskProbe; ++probe, i = (i + 1) & (kNbMaskSlots - 1)) {
++    NativeBridgeMaskSlot& sl = g_nb_masks[i];
++    const bool used = sl.gen.load(std::memory_order_relaxed) != 0;
++    if (used && (sl.vs.load(std::memory_order_relaxed) != vs || sl.ps.load(std::memory_order_relaxed) != ps ||
++                 sl.decl.load(std::memory_order_relaxed) != decl)) {
++      continue;
++    }
++    const uint64_t ov = used ? sl.vsm.load(std::memory_order_relaxed) : 0;
++    const uint64_t op = used ? sl.psm.load(std::memory_order_relaxed) : 0;
++    uint32_t of[3] = {}, nf[3] = {};
++    bool fu_same = true;
++    for (uint32_t k = 0; k < 3; ++k) {
++      of[k] = used ? sl.fu[k].load(std::memory_order_relaxed) : 0;
++      nf[k] = of[k] | (fu ? fu[k] : 0u);
++      fu_same = fu_same && nf[k] == of[k];
++    }
++    if (used && (ov | vsm) == ov && (op | psm) == op && fu_same) return;
++    const uint32_t q = sl.seq.load(std::memory_order_relaxed);
++    sl.seq.store(q + 1, std::memory_order_relaxed);
++    std::atomic_thread_fence(std::memory_order_release);
++    sl.vs.store(vs, std::memory_order_relaxed);
++    sl.ps.store(ps, std::memory_order_relaxed);
++    sl.decl.store(decl, std::memory_order_relaxed);
++    sl.vsm.store(ov | vsm, std::memory_order_relaxed);
++    sl.psm.store(op | psm, std::memory_order_relaxed);
++    for (uint32_t k = 0; k < 3; ++k) sl.fu[k].store(nf[k], std::memory_order_relaxed);
++    sl.gen.store(g_nb_mask_gen.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_relaxed);
++    sl.seq.store(q + 2, std::memory_order_release);
++    g_nb_mask_published.fetch_add(1, std::memory_order_relaxed);
++    return;
++  }
++  g_nb_mask_full.fetch_add(1, std::memory_order_relaxed);
++}
++// Any thread. 1 = published (out_masks[0] VS, [1] PS), 0 = not (yet) published.
++static int NativeBridgeGetMasks(uint32_t vs, uint32_t ps, uint32_t decl, uint64_t* out_masks,
++                                uint32_t* out_generation, uint32_t* out_fetch_units = nullptr) {
++  if (!out_masks) return -1;
++  g_nb_mask_queries.fetch_add(1, std::memory_order_relaxed);
++  vs = NativeBridgePhys(vs);
++  ps = NativeBridgePhys(ps);
++  uint32_t i = NativeBridgeMaskHash(vs, ps, decl);
++  for (uint32_t probe = 0; probe < kNbMaskProbe; ++probe, i = (i + 1) & (kNbMaskSlots - 1)) {
++    const NativeBridgeMaskSlot& sl = g_nb_masks[i];
++    bool stable = false, match = false, empty = false;
++    uint64_t vm = 0, pm = 0;
++    uint32_t gen = 0, fu[3] = {};
++    for (int tries = 0; tries < 16 && !stable; ++tries) {
++      const uint32_t q0 = sl.seq.load(std::memory_order_acquire);
++      if (q0 & 1) continue;
++      gen = sl.gen.load(std::memory_order_relaxed);
++      const uint32_t a = sl.vs.load(std::memory_order_relaxed), b = sl.ps.load(std::memory_order_relaxed),
++                     d = sl.decl.load(std::memory_order_relaxed);
++      vm = sl.vsm.load(std::memory_order_relaxed);
++      pm = sl.psm.load(std::memory_order_relaxed);
++      for (uint32_t k = 0; k < 3; ++k) fu[k] = sl.fu[k].load(std::memory_order_relaxed);
++      std::atomic_thread_fence(std::memory_order_acquire);
++      if (sl.seq.load(std::memory_order_relaxed) != q0) continue;
++      stable = true;
++      empty = gen == 0;
++      match = !empty && a == vs && b == ps && d == decl;
++    }
++    if (!stable || empty) return 0;
++    if (match) {
++      out_masks[0] = vm;
++      out_masks[1] = pm;
++      if (out_generation) *out_generation = gen;
++      if (out_fetch_units) std::memcpy(out_fetch_units, fu, sizeof(fu));
++      g_nb_mask_hits.fetch_add(1, std::memory_order_relaxed);
++      return 1;
++    }
++  }
++  return 0;
++}
++
++// Mismatch examples: the register file of the previous CP draw, so an example can say whether the record holds
++// the previous draw's value ("=prev"); one draw later the next draw's values are checked too ("next").
++static constexpr uint32_t kNbExamplesPerField = 3;
++struct NativeBridgeSnap {
++  bool valid = false;
++  uint32_t c[512 * 4];
++  uint32_t f[96 * 2];
++  uint32_t st[REX_NATIVE_STATE_REG_COUNT];
++  uint32_t rt[4];
++};
++static NativeBridgeSnap g_nb_prev;
++struct NativeBridgeNextCheck {
++  uint32_t field = 0, example = 0;
++  uint32_t first_reg = 0, words = 0, rec_hash = 0;  // const group / fetch unit
++  uint64_t known = 0;                               // state: known registers; rt: differing registers
++  uint32_t cur[REX_NATIVE_STATE_REG_COUNT] = {};    // state: this draw's values; rt: recorded values
++};
++static std::vector<NativeBridgeNextCheck> g_nb_next;
++static const uint32_t kNbRtRegs[4] = {std::to_underlying(xenos::Register::RB_SURFACE_INFO), std::to_underlying(xenos::Register::RB_COLOR_MASK),
++                                      std::to_underlying(xenos::Register::RB_DEPTHCONTROL), std::to_underlying(xenos::Register::RB_MODECONTROL)};
++static const char* const kNbRtName[4] = {"surf", "cmask", "depth", "mode"};
++// Examples (and the per-draw register snapshot / packet trace they need) are on with the verify switches unless
++// dist\native_bridge_examples.off exists (to measure their cost).
++static std::atomic<bool> g_nb_examples_on{true};
++
++// Register-write attribution (CP thread, via rex::gpu::g_native_packet_hook after every packet while examples
++// are wanted): for the 64 render-state registers the last two values and the packet that wrote each.
++struct NativeBridgeRegWrite {
++  uint32_t value = 0, header = 0, address = 0, depth = 0;
++  bool valid = false;
++};
++struct NativeBridgeRegTrace {
++  bool valid = false;
++  uint32_t shadow[REX_NATIVE_STATE_REG_COUNT] = {};
++  NativeBridgeRegWrite last[REX_NATIVE_STATE_REG_COUNT], before[REX_NATIVE_STATE_REG_COUNT];
++  uint64_t packets = 0;
++};
++static NativeBridgeRegTrace g_nb_trace;
++static const xenos::RegisterFile* g_nb_trace_regs = nullptr;  // the CP's register file (set by NativeBridgeVerifyDraw)
++static void NativePacketHook(uint32_t header, uint32_t address, uint32_t depth) {
++  static constexpr uint32_t kRegs[REX_NATIVE_STATE_REG_COUNT] = {REX_NATIVE_STATE_REGS};
++  const xenos::RegisterFile* rf = g_nb_trace_regs;
++  if (!rf) return;
++  NativeBridgeRegTrace& t = g_nb_trace;
++  ++t.packets;
++  if (!t.valid) {
++    for (uint32_t i = 0; i < REX_NATIVE_STATE_REG_COUNT; ++i) t.shadow[i] = (*rf)[kRegs[i]];
++    t.valid = true;
++    return;
++  }
++  for (uint32_t i = 0; i < REX_NATIVE_STATE_REG_COUNT; ++i) {
++    const uint32_t v = (*rf)[kRegs[i]];
++    if (v == t.shadow[i]) continue;
++    t.before[i] = t.last[i];
++    t.last[i] = {v, header, address, depth, true};
++    t.shadow[i] = v;
++  }
++}
++static std::string NativeBridgeWriterText(const NativeBridgeRegWrite& wr) {
++  if (!wr.valid) return std::string("?");
++  const uint32_t type = wr.header >> 30;
++  const std::string what = type == 0   ? std::format("t0 {:04X}", wr.header & 0x7FFF)
++                           : type == 3 ? std::format("t3 op {:02X}{}", (wr.header >> 8) & 0x7F, wr.header & 1 ? " pred" : "")
++                                       : std::format("t{}", type);
++  return std::format("{:08X} by {} @{:08X} d{}", wr.value, what, wr.address, wr.depth);
++}
++
++static void NativeMarkerHook(uint32_t id, uint32_t packet_header);
++// =====================================================================================================================
++// AGENT_NATIVE30A2 (session 30) EXECUTOR STEP 2 = OWNED RUNS (record-driven execution, the run's emulated packets are gone).
++// Contract: 29A 18:30 proposal + 29B/30B exe side (project/src native_capture_full.inc 'STEP 2'): the exe submits a run's
++// records in ONE RexNativeRendererSubmitDrawRecordsV4Batch call (all v4, OWNED | REG_VALUES | SELF_SUFFICIENT, v2.reserved0 =
++// run_id with bit 31, v2.sequence = index) and rewrites the run's PM4 region as NOP {'NRN4', run_id, n} + coalesced restore
++// ONLY when the call returned n. At the marker the generic CP (command_processor.cpp ExecutePacketType3_NOP) asks
++// NativeOwnRunHook for the steps and executes them (register diffs, record shaders, DRAW packet -> IssueDraw).
++// dist 'native_exec_own' (polled with native_bridge_verify; needs it): keys (record VS, PS, vertex decl) become EXECUTABLE
++// (RexNativeRendererGetDrawMasksV2 flags bit 2) after kOwnProve exact v4-verified draws that all ran with the SAME translated
++// shader objects (that pair is what the run executes with) - only the native depth family (no PS, city depth VS hashes)
++// unless dist 'native_exec_own_all' also exists. OWNED batches are all-or-nothing (n or 0).
++// Log 'NATIVE OWN RUNS (30A2, 10 s)'.
++// =====================================================================================================================
++// (RexOwnedRunStep, g_owned_run_hook: gpu/xenos/native_frame_bridge.h.)
++static constexpr uint32_t kOwnProve = 16;
++static constexpr uint32_t kOwnHintSlots = 8192, kOwnHintProbe = 64;
++static std::atomic<bool> g_own_on{false}, g_own_all{false};
++// MAIN31: dist native_exec_own_anyps = a depth-family key whose VS object matches but PS object differs is NOT a conflict
++// (IssueDraw drops the PS of depth-only draws). Game-thread mask-query counters (published / bit-2 hint hits).
++static std::atomic<bool> g_own_anyps{false};
++static std::atomic<bool> g_own_pred{false};  // MAIN31: dist native_exec_own_pred
++static std::atomic<bool> g_own_dry{false};  // MAIN31: dist native_exec_own_dry (own runs in native_frame_exec_dry mode)
++static std::atomic<uint64_t> g_own_q_pub{0}, g_own_q_hit{0};
++static std::atomic<uint64_t> g_own_hint[kOwnHintSlots];  // executable keys (0 empty, 1 tombstone), lock-free for the game
++struct NbOwnKey {
++  const Shader* vs = nullptr;
++  const Shader* ps = nullptr;
++  uint32_t exact = 0;
++  bool conflict = false, exec = false;
++};
++struct NbOwnRec {
++  uint32_t pair_begin = 0, pair_count = 0;
++  Shader* vs = nullptr;
++  Shader* ps = nullptr;
++  uint32_t draw[9] = {};  // guest byte order + spare dword
++  uint32_t draw_words = 0;
++};
++struct NbOwnRun {
++  std::vector<uint32_t> pairs;
++  std::vector<NbOwnRec> recs;
++  uint64_t submit_swap = 0, last_exec_swap = 0;
++  uint32_t execs = 0;
++};
++struct NbOwnStats {
++  uint64_t batches = 0, accepted_runs = 0, accepted_draws = 0, refused_runs = 0, refused_draws = 0;
++  uint64_t why[8] = {};  // refusal reasons
++  uint64_t exec_runs = 0, exec_draws = 0, reexec_runs = 0, holes = 0, hole_draws = 0, expired = 0;
++  uint64_t keys_exec = 0, keys_conflict = 0, pairs = 0;
++  uint64_t conf_vs = 0, conf_ps = 0, ps_tolerated = 0;  // MAIN31 (cumulative)
++};
++static const char* const kOwnWhyName[8] = {"off", "malformed", "mixed", "not-self-sufficient", "bad-draw-packet",
++                                           "key-not-executable", "masks-not-covered", "run-ids"};
++static std::unordered_map<uint64_t, NbOwnKey> g_own_keys;                   // bridge mutex
++static std::unordered_map<uint32_t, std::shared_ptr<NbOwnRun>> g_own_runs;  // bridge mutex
++static NbOwnStats g_own_st;                                                 // bridge mutex
++static uint64_t g_own_native_draws = 0;  // CP thread: owned draws that IssueDraw drew natively (NEXEC / native fast)
++
++static inline uint64_t NativeOwnKey(uint32_t vs, uint32_t ps, uint32_t decl) {
++  const uint64_t k = ((uint64_t(NativeBridgePhys(vs)) << 32) | NativeBridgePhys(ps)) ^ (uint64_t(decl) * 0x9E3779B97F4A7C15ull);
++  return k < 2 ? k + 2 : k;
++}
++static inline uint32_t NativeOwnHintSlot(uint64_t k) {
++  uint64_t h = k ^ (k >> 31);
++  h *= 0xBF58476D1CE4E5B9ull;
++  return uint32_t(h >> 40) & (kOwnHintSlots - 1);
++}
++static void NativeOwnHintSet(uint64_t k, bool on) {
++  uint32_t i = NativeOwnHintSlot(k);
++  for (uint32_t p = 0; p < kOwnHintProbe; ++p, i = (i + 1) & (kOwnHintSlots - 1)) {
++    const uint64_t v = g_own_hint[i].load(std::memory_order_relaxed);
++    if (v == k) {
++      if (!on) g_own_hint[i].store(1, std::memory_order_release);
++      return;
++    }
++    if (v == 0) {
++      if (on) g_own_hint[i].store(k, std::memory_order_release);
++      return;
++    }
++  }
++}
++// Any thread, lock-free.
++[[maybe_unused]] static bool NativeOwnHint(uint32_t vs, uint32_t ps, uint32_t decl) {
++  if (!g_own_on.load(std::memory_order_relaxed)) return false;
++  const uint64_t k = NativeOwnKey(vs, ps, decl);
++  uint32_t i = NativeOwnHintSlot(k);
++  for (uint32_t p = 0; p < kOwnHintProbe; ++p, i = (i + 1) & (kOwnHintSlots - 1)) {
++    const uint64_t v = g_own_hint[i].load(std::memory_order_acquire);
++    if (v == k) return true;
++    if (v == 0) return false;
++  }
++  return false;
++}
++// Scope limiter only (any key is exact by construction: IssueDraw runs on the record state). VS hash = the native depth
++// family (NativeShaderFor); the raw PS is not checked (IssueDraw drops it for depth-only draws itself).
++static bool NativeOwnDepthFamily(const Shader* vs, const Shader* /*ps*/) {
++  if (!vs) return false;
++  switch (vs->GetUcodeDataHash()) {
++    case 0x56532B4CC70CFBA4ull:
++    case 0xE68A5DAFE68EDB9Dull:
++    case 0x139392D599EB4A31ull:
++    case 0x153C1F0F3197CCE7ull:
++    case 0x254CEA85F505D6CAull:
++    case 0x154771C771CC1A5Cull:
++      return true;
++  }
++  return false;
++}
++// CP thread, bridge mutex held: a v4 record matched a draw and every v3 + v4 field was equal.
++static void NativeOwnLearn(const NativeBridgeRecord& rec, const Shader* vs, const Shader* ps) {
++  if (!g_own_on.load(std::memory_order_relaxed)) return;
++  const RexNativeDrawRecordV2& r = rec.r;
++  if (!r.vertex_shader_guest || !vs || !(r.flags & REX_NATIVE_DRAW_FLAG_SELF_SUFFICIENT) ||
++      rec.state_values.size() != REX_NATIVE_STATE_REG_COUNT) {
++    return;
++  }
++  const uint64_t k = NativeOwnKey(r.vertex_shader_guest, r.pixel_shader_guest, r.vertex_decl_guest);
++  NbOwnKey& e = g_own_keys[k];
++  if (e.conflict) return;
++  if (!e.exact) {
++    e.vs = vs;
++    e.ps = ps;
++  } else if (e.vs != vs || e.ps != ps) {
++    if (e.vs == vs && g_own_anyps.load(std::memory_order_relaxed) && NativeOwnDepthFamily(vs, ps)) {
++      ++g_own_st.ps_tolerated;  // MAIN31: PS-only difference on a depth-family key
++    } else {
++      ++(e.vs != vs ? g_own_st.conf_vs : g_own_st.conf_ps);
++      e.conflict = true;
++      ++g_own_st.keys_conflict;
++      if (e.exec) {
++        e.exec = false;
++        NativeOwnHintSet(k, false);
++      }
++      return;
++    }
++  }
++  ++e.exact;
++  if (!e.exec && e.exact >= kOwnProve && (g_own_all.load(std::memory_order_relaxed) || NativeOwnDepthFamily(vs, ps))) {
++    e.exec = true;
++    ++g_own_st.keys_exec;
++    NativeOwnHintSet(k, true);
++  }
++}
++// Game thread (SubmitV4Batch): an all-OWNED batch = one run. Returns n when stored, 0 when refused.
++// MAIN31: build one run (records [0, n) of recs), no lock. Returns 8 when ok, else the refusal reason.
++static uint32_t NativeOwnBuild(const NativeBridgeRecord* recs, uint32_t n, std::shared_ptr<NbOwnRun>& run, uint32_t& run_id) {
++  uint32_t own_pred_bit = 0;  // MAIN31
++  uint32_t why = 8;
++  auto refuse = [&](uint32_t w) {
++    if (why == 8) why = w;
++  };
++  if (!g_own_on.load(std::memory_order_relaxed)) refuse(0);
++  run_id = n ? recs[0].r.reserved0 : 0;
++  if (!n || !(run_id & 0x80000000u)) refuse(7);
++  static constexpr uint32_t kRegs[REX_NATIVE_STATE_REG_COUNT] = {REX_NATIVE_STATE_REGS};
++  run = std::make_shared<NbOwnRun>();
++  run->recs.resize(n);
++  run->pairs.reserve(size_t(n) * 2 * 200);
++  for (uint32_t i = 0; i < n && why == 8; ++i) {
++    const NativeBridgeRecord& rec = recs[i];
++    const RexNativeDrawRecordV2& r = rec.r;
++    if (!rec.v4 || !(r.flags & REX_NATIVE_DRAW_FLAG_OWNED)) {
++      refuse(2);
++      break;
++    }
++    if (r.reserved0 != run_id || r.sequence != i) {
++      refuse(7);
++      break;
++    }
++    if (!(r.flags & REX_NATIVE_DRAW_FLAG_SELF_SUFFICIENT) || !(r.flags & REX_NATIVE_DRAW_FLAG_REG_VALUES) ||
++        rec.state_values.size() != REX_NATIVE_STATE_REG_COUNT) {
++      refuse(3);
++      break;
++    }
++    const uint32_t h = rec.draw_packet[0], op = (h >> 8) & 0x7Fu;
++    // MAIN31: predicated DRAWs allowed with dist native_exec_own_pred when every draw of the run has the same predicate
++    // bit (the exe writes the run marker with that bit; the generic CP applies predication before the NOP handler).
++    if (i == 0) own_pred_bit = h & 1u;
++    const bool pred_bad = (h & 1u) && (!g_own_pred.load(std::memory_order_relaxed) || (h & 1u) != own_pred_bit);
++    const bool pred_mix = !(h & 1u) && own_pred_bit;
++    if (rec.draw_packet_words < 2 || rec.draw_packet_words > 8 || (h >> 30) != 3u || pred_bad || pred_mix ||
++        (op != 0x22u && op != 0x36u) || ((h >> 16) & 0x3FFFu) + 2u != rec.draw_packet_words) {
++      refuse(4);
++      break;
++    }
++    NbOwnRec& o = run->recs[i];
++    o.draw_words = rec.draw_packet_words;
++    for (uint32_t j = 0; j < o.draw_words; ++j) o.draw[j] = rex::byte_swap(rec.draw_packet[j]);
++    o.pair_begin = uint32_t(run->pairs.size() / 2);
++    for (uint32_t j = 0; j < REX_NATIVE_STATE_REG_COUNT; ++j) {
++      run->pairs.push_back(kRegs[j]);
++      run->pairs.push_back(rec.state_values[j]);
++    }
++    size_t v = 0;
++    for (uint32_t stage = 0; stage < 2; ++stage) {
++      const uint32_t first = stage ? std::to_underlying(xenos::Register::SHADER_CONSTANT_256_X) : std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X);
++      for (uint32_t g = 0; g < 64; ++g) {
++        if (!((rec.vmask[stage] >> g) & 1)) continue;
++        for (uint32_t w = 0; w < 16 && v < rec.values.size(); ++w, ++v) {
++          run->pairs.push_back(first + g * 16 + w);
++          run->pairs.push_back(rec.values[v]);
++        }
++      }
++    }
++    size_t f = 0;
++    for (uint32_t u = 0; u < 96; ++u) {
++      if (!((rec.fetch_units[u >> 5] >> (u & 31)) & 1)) continue;
++      for (uint32_t w = 0; w < 2 && f < rec.fetch_values.size(); ++w, ++f) {
++        run->pairs.push_back(std::to_underlying(xenos::Register::SHADER_CONSTANT_FETCH_00_0) + u * 2 + w);
++        run->pairs.push_back(rec.fetch_values[f]);
++      }
++    }
++    o.pair_count = uint32_t(run->pairs.size() / 2) - o.pair_begin;
++    // The published masks of the key (what the translated pair reads) must be covered by the record.
++    uint64_t gm[2] = {};
++    uint32_t gen = 0, fu[3] = {};
++    if (NativeBridgeGetMasks(r.vertex_shader_guest, r.pixel_shader_guest, r.vertex_decl_guest, gm, &gen, fu) != 1 ||
++        (gm[0] & ~rec.vmask[0]) || (gm[1] & ~rec.vmask[1]) || (fu[0] & ~rec.fetch_units[0]) ||
++        (fu[1] & ~rec.fetch_units[1]) || (fu[2] & ~rec.fetch_units[2])) {
++      refuse(6);
++      break;
++    }
++  }
++  return why;
++}
++// MAIN31: an all-OWNED batch = one or more runs (each starts at sequence 0). All runs accepted or none (the exe rewrites
++// the regions only when the call returned the batch's record count). One mutex acquisition per batch.
++static int NativeOwnIntake(std::vector<NativeBridgeRecord>& recs) {
++  struct Seg {
++    uint32_t b = 0, n = 0, run_id = 0;
++    std::shared_ptr<NbOwnRun> run;
++  };
++  thread_local std::vector<Seg> segs;
++  segs.clear();
++  const uint32_t total = uint32_t(recs.size());
++  uint32_t why = total ? 8u : 7u;
++  for (uint32_t i = 0; i < total && why == 8;) {
++    uint32_t j = i + 1;
++    while (j < total && recs[j].r.sequence != 0) ++j;
++    Seg sg;
++    sg.b = i;
++    sg.n = j - i;
++    why = NativeOwnBuild(recs.data() + i, sg.n, sg.run, sg.run_id);
++    segs.push_back(std::move(sg));
++    i = j;
++  }
++  std::lock_guard<std::mutex> lock(g_native_bridge.mutex);
++  ++g_own_st.batches;
++  for (size_t si = 0; si < segs.size() && why == 8; ++si) {
++    Seg& sg = segs[si];
++    for (uint32_t i = 0; i < sg.n; ++i) {
++      const RexNativeDrawRecordV2& r = recs[sg.b + i].r;
++      auto it = g_own_keys.find(NativeOwnKey(r.vertex_shader_guest, r.pixel_shader_guest, r.vertex_decl_guest));
++      if (it == g_own_keys.end() || !it->second.exec) {
++        why = 5;
++        break;
++      }
++      sg.run->recs[i].vs = const_cast<Shader*>(it->second.vs);
++      sg.run->recs[i].ps = const_cast<Shader*>(it->second.ps);
++    }
++  }
++  if (why != 8) {
++    g_own_st.refused_runs += segs.empty() ? 1 : segs.size();
++    g_own_st.refused_draws += total;
++    ++g_own_st.why[why];
++    segs.clear();
++    return 0;
++  }
++  for (Seg& sg : segs) {
++    sg.run->submit_swap = g_native_bridge.cp_swaps;
++    g_own_st.pairs += sg.run->pairs.size() / 2;
++    g_own_runs[sg.run_id] = std::move(sg.run);
++    ++g_own_st.accepted_runs;
++    g_own_st.accepted_draws += sg.n;
++  }
++  segs.clear();
++  return int(total);
++}
++// CP thread, at the NRN4 marker.
++static uint32_t NativeOwnRunHook(uint32_t run_id, uint32_t n, const rex::gpu::RexOwnedRunStep** out_steps) {
++  thread_local std::shared_ptr<NbOwnRun> held;
++  thread_local std::vector<rex::gpu::RexOwnedRunStep> steps;
++  *out_steps = nullptr;
++  {
++    std::lock_guard<std::mutex> lock(g_native_bridge.mutex);
++    auto it = g_own_runs.find(run_id);
++    if (it == g_own_runs.end() || it->second->recs.size() != n) {
++      ++g_own_st.holes;
++      g_own_st.hole_draws += n;
++      return 0;
++    }
++    held = it->second;
++    if (held->execs++) ++g_own_st.reexec_runs;
++    held->last_exec_swap = g_native_bridge.cp_swaps;
++    ++g_own_st.exec_runs;
++    g_own_st.exec_draws += n;
++  }
++  steps.resize(n);
++  for (uint32_t i = 0; i < n; ++i) {
++    const NbOwnRec& o = held->recs[i];
++    rex::gpu::RexOwnedRunStep& s = steps[i];
++    s.pairs = held->pairs.data() + size_t(o.pair_begin) * 2;
++    s.pair_count = o.pair_count;
++    s.vs = o.vs;
++    s.ps = o.ps;
++    s.draw = o.draw;
++    s.draw_words = o.draw_words;
++  }
++  *out_steps = steps.data();
++  return n;
++}
++// IssueSwap (bridge mutex held): executed runs live until 8 swaps after their last execution (re-executed buffers),
++// unexecuted ones 16 swaps.
++static void NativeOwnOnSwap() {
++  for (auto it = g_own_runs.begin(); it != g_own_runs.end();) {
++    const NbOwnRun& r = *it->second;
++    const bool drop = r.execs ? r.last_exec_swap + 8 < g_native_bridge.cp_swaps
++                              : r.submit_swap + 16 < g_native_bridge.cp_swaps;
++    if (drop) {
++      if (!r.execs) ++g_own_st.expired;
++      it = g_own_runs.erase(it);
++    } else {
++      ++it;
++    }
++  }
++}
++// Bridge mutex held, every 10 s with the bridge log.
++static void NativeOwnLog(double seconds) {
++  if (!g_own_on.load(std::memory_order_relaxed) && !g_own_st.batches && !g_own_st.exec_runs) return;
++  NbOwnStats& s = g_own_st;
++  std::string why;
++  for (uint32_t i = 0; i < 8; ++i) {
++    if (s.why[i]) why += std::format(" {} {}", kOwnWhyName[i], s.why[i]);
++  }
++  REXLOG_INFO("NATIVE OWN RUNS (30A2, 10 s){}: batches {} | accepted runs {} draws {} | refused runs {} draws {} ({}) | "
++              "EXECUTED runs {} draws {} ({:.0f} draws/s; drawn natively {} = {:.1f} %) re-executed runs {} | HOLES runs {} "
++              "draws {} | expired {} | keys executable {} conflict {} (known {}) | pairs/draw {:.0f} | runs pending {}",
++              g_own_on.load(std::memory_order_relaxed) ? (g_own_all.load(std::memory_order_relaxed) ? " ON all keys" : " ON depth family")
++                                                       : " off",
++              s.batches, s.accepted_runs, s.accepted_draws, s.refused_runs, s.refused_draws, why.empty() ? "-" : why.c_str() + 1,
++              s.exec_runs, s.exec_draws, seconds > 0 ? double(s.exec_draws) / seconds : 0.0, g_own_native_draws,
++              s.exec_draws ? 100.0 * double(g_own_native_draws) / double(s.exec_draws) : 0.0, s.reexec_runs, s.holes,
++              s.hole_draws, s.expired, s.keys_exec, s.keys_conflict, g_own_keys.size(),
++              s.accepted_draws ? double(s.pairs) / double(s.accepted_draws) : 0.0, g_own_runs.size());
++  {  // MAIN31
++    uint64_t live = 0, exact_draws_live = 0;
++    for (const auto& kv : g_own_keys) {
++      if (kv.second.exec) {
++        ++live;
++        exact_draws_live += kv.second.exact;
++      }
++    }
++    REXLOG_INFO("NATIVE OWN KEYS (MAIN31, cumulative): live executable {} (their exact draws {}) | conflicts VS {} PS-only {} | "
++                "PS-only tolerated {} (anyps {}) | game mask queries (10 s): published {} bit-2 set {}",
++                live, exact_draws_live, s.conf_vs, s.conf_ps, s.ps_tolerated, g_own_anyps.load(std::memory_order_relaxed) ? 1 : 0,
++                g_own_q_pub.exchange(0, std::memory_order_relaxed), g_own_q_hit.exchange(0, std::memory_order_relaxed));
++  }
++  const uint64_t ke = s.keys_exec, kc = s.keys_conflict, cv = s.conf_vs, cp = s.conf_ps, pt = s.ps_tolerated;
++  s = NbOwnStats{};
++  s.keys_exec = ke;
++  s.keys_conflict = kc;
++  s.conf_vs = cv;
++  s.conf_ps = cp;
++  s.ps_tolerated = pt;
++  g_own_native_draws = 0;
++}
++
++// NATIVE23A2 M3 executor (native_m3_exec.inc, included after this file).
++static int M3Submit(const void* data, uint32_t size, uint32_t* out_id);
++static int M3GetMasksExport(uint32_t vs, uint32_t ps, uint32_t decl, void* out);
++
++static void NativePacketHook(uint32_t header, uint32_t address, uint32_t depth);
++
++static bool NativeBridgeEnabled() {
++  const uint64_t now = GetTickCount64();
++  uint64_t next = g_native_bridge.next_enable_poll.load(std::memory_order_relaxed);
++  if (now >= next && g_native_bridge.next_enable_poll.compare_exchange_strong(
++                         next, now + 1000, std::memory_order_relaxed)) {
++    FILE* file = RexFlagFopen("native_bridge_verify");
++    bool dry = false;
++    if (!file) {
++      if (FILE* fd = RexFlagFopen("native_frame_exec_dry")) {
++        std::fclose(fd);
++        dry = true;
++      }
++    }
++    g_nb_dry.store(dry, std::memory_order_relaxed);
++    g_native_bridge.enabled.store(file != nullptr || dry, std::memory_order_release);
++    bool m3a = false;
++    if (file) {
++      std::fclose(file);
++      if (FILE* f2 = RexFlagFopen("native_frame_exec_verify")) {
++        std::fclose(f2);
++        m3a = true;
++      }
++    }
++    g_m3a_on.store(m3a, std::memory_order_relaxed);
++    {  // AGENT_NATIVE30A2 step 2: dist native_exec_own (+ native_exec_own_all), only with native_bridge_verify.
++      // MAIN31: or in dry mode with dist native_exec_own_dry (learning in NativeBridgeDryTake).
++      bool own = false, own_all = false, own_dry = false;
++      if (!file && dry) {
++        if (FILE* fy = RexFlagFopen("native_exec_own_dry")) {
++          std::fclose(fy);
++          own_dry = true;
++        }
++      }
++      g_own_dry.store(own_dry, std::memory_order_relaxed);
++      if (file || own_dry) {
++        if (FILE* fo = RexFlagFopen("native_exec_own")) {
++          std::fclose(fo);
++          own = true;
++          if (FILE* fa = RexFlagFopen("native_exec_own_all")) {
++            std::fclose(fa);
++            own_all = true;
++          }
++        }
++      }
++      if (own != g_own_on.load(std::memory_order_relaxed) || own_all != g_own_all.load(std::memory_order_relaxed)) {
++        REXLOG_INFO("NATIVE OWN RUNS (AGENT_NATIVE30A2 executor step 2): {}", own ? (own_all ? "ON (all proven keys)" : "ON (depth family)") : "off");
++      }
++      g_own_on.store(own, std::memory_order_relaxed);
++      g_own_all.store(own_all, std::memory_order_relaxed);
++      {  // MAIN31
++        bool anyps = false;
++        if (own) {
++          if (FILE* fp = RexFlagFopen("native_exec_own_anyps")) {
++            std::fclose(fp);
++            anyps = true;
++          }
++        }
++        g_own_anyps.store(anyps, std::memory_order_relaxed);
++        bool pred = false;
++        if (own) {
++          if (FILE* fq = RexFlagFopen("native_exec_own_pred")) {
++            std::fclose(fq);
++            pred = true;
++          }
++        }
++        g_own_pred.store(pred, std::memory_order_relaxed);
++      }
++      // Installed once and kept: markers already written by the exe must still be executed after a switch-off.
++      if (own) rex::gpu::g_owned_run_hook.store(&NativeOwnRunHook, std::memory_order_relaxed);
++    }
++    rex::gpu::g_native_marker_hook.store(m3a ? &NativeMarkerHook : nullptr, std::memory_order_relaxed);
++    bool examples = file != nullptr;
++    if (examples) {
++      if (FILE* f3 = RexFlagFopen("native_bridge_examples.off")) {
++        std::fclose(f3);
++        examples = false;
++      }
++    }
++    g_nb_examples_on.store(examples, std::memory_order_relaxed);
++    rex::gpu::g_native_packet_hook.store(examples ? &NativePacketHook : nullptr, std::memory_order_relaxed);
++    rex::gpu::g_native_alu_src_check.store(file != nullptr, std::memory_order_relaxed);
++    if (!examples) g_nb_trace.valid = false;
++  }
++  return g_native_bridge.enabled.load(std::memory_order_acquire);
++}
++
++static int NativeBridgeQueue(NativeBridgeRecord& rec, uint32_t expected_version);
++
++static int NativeBridgeSubmitV2(const void* data, uint32_t size) {
++  if (!NativeBridgeEnabled()) return 0;
++  NativeBridgeWindow& w = g_native_bridge.w;
++  if (!data || size != sizeof(RexNativeDrawRecordV2)) {
++    std::lock_guard<std::mutex> lock(g_native_bridge.mutex);
++    ++w.bad_size;
++    return -1;
++  }
++  NativeBridgeRecord rec;
++  std::memcpy(&rec.r, data, sizeof(rec.r));
++  return NativeBridgeQueue(rec, REX_NATIVE_DRAW_RECORD_VERSION_2);
++}
++
++// Record v3 header + values: parsed by memcpy into an aligned local, validated before anything is allocated.
++// 0 ok, <0 malformed. Does not check the mask generation (callers do, under the bridge mutex).
++static int NativeBridgeParseV3(const void* data, uint32_t size, NativeBridgeRecord& rec) {
++  if (!data || size < REX_NATIVE_DRAW_RECORD_V3_HEADER_SIZE || size > REX_NATIVE_DRAW_RECORD_V3_MAX_SIZE) return -1;
++  RexNativeDrawRecordV3Header h;
++  std::memcpy(&h, data, sizeof(h));
++  if (h.v2.size != size || h.v2.version != REX_NATIVE_DRAW_RECORD_VERSION_3) return -1;
++  if (h.value_words > REX_NATIVE_DRAW_RECORD_V3_MAX_WORDS) return -1;
++  const uint32_t groups = uint32_t(std::popcount(h.vs_group_mask) + std::popcount(h.ps_group_mask));
++  if (h.value_words != groups * 16 || size != REX_NATIVE_DRAW_RECORD_V3_HEADER_SIZE + h.value_words * 4) return -1;
++  if (!(h.v2.flags & REX_NATIVE_DRAW_FLAG_CONST_VALUES) && h.value_words) return -1;
++  const bool verify = (h.v2.flags & REX_NATIVE_DRAW_FLAG_VERIFY_ONLY) != 0,
++             owned = (h.v2.flags & REX_NATIVE_DRAW_FLAG_OWNED) != 0;
++  if (verify == owned) return -1;
++  rec.r = h.v2;
++  rec.vmask[0] = h.vs_group_mask;
++  rec.vmask[1] = h.ps_group_mask;
++  rec.mask_generation = h.mask_generation;
++  rec.draw_header = h.draw_header;
++  rec.values.resize(h.value_words);
++  if (h.value_words) {
++    std::memcpy(rec.values.data(), static_cast<const uint8_t*>(data) + REX_NATIVE_DRAW_RECORD_V3_HEADER_SIZE,
++                size_t(h.value_words) * 4);
++  }
++  return 0;
++}
++
++// The record's masks are the current published ones for its key (generation and masks equal).
++static bool NativeBridgeMasksCurrent(const NativeBridgeRecord& rec) {
++  uint64_t m[2] = {};
++  uint32_t gen = 0;
++  if (NativeBridgeGetMasks(rec.r.vertex_shader_guest, rec.r.pixel_shader_guest, rec.r.vertex_decl_guest, m, &gen) !=
++      1) {
++    return false;
++  }
++  return gen == rec.mask_generation && m[0] == rec.vmask[0] && m[1] == rec.vmask[1];
++}
++
++// Record v3: verification intake (VERIFY_ONLY records only).
++static int NativeBridgeSubmitV3(const void* data, uint32_t size) {
++  if (!NativeBridgeEnabled()) return 0;
++  NativeBridgeRecord rec;
++  if (NativeBridgeParseV3(data, size, rec) < 0 || (rec.r.flags & REX_NATIVE_DRAW_FLAG_OWNED)) {
++    std::lock_guard<std::mutex> lock(g_native_bridge.mutex);
++    ++g_native_bridge.w.v3_bad;
++    return -1;
++  }
++  return NativeBridgeQueue(rec, REX_NATIVE_DRAW_RECORD_VERSION_3);
++}
++
++// EXEC8 x8c: caller holds g_native_bridge.mutex (single records: NativeBridgeQueue; batches: one lock per batch).
++static int NativeBridgeQueueLocked(NativeBridgeRecord& rec, uint32_t expected_version);
++static int NativeBridgeQueue(NativeBridgeRecord& rec, uint32_t expected_version) {
++  std::lock_guard<std::mutex> lock(g_native_bridge.mutex);
++  return NativeBridgeQueueLocked(rec, expected_version);
++}
++
++// EXEC8 x8c (AGENT_FRAME8 request): v3 records back to back in one blob (each r.size bytes, next record at the next
++// 8-byte boundary), parsed outside the lock, queued under ONE bridge mutex acquire. Returns the number of records
++// accepted (queued or counted), 0 when the bridge is off, -1 on a malformed blob (records before the bad one are
++// still queued; the bad one and the rest are dropped and counted as v3 bad).
++static int NativeBridgeSubmitV3Batch(const void* blob, uint32_t bytes, uint32_t count) {
++  if (!NativeBridgeEnabled()) return 0;
++  thread_local std::vector<NativeBridgeRecord> recs;
++  recs.clear();
++  bool bad = !blob && count;
++  const uint8_t* p = static_cast<const uint8_t*>(blob);
++  uint64_t off = 0;
++  for (uint32_t i = 0; i < count && !bad; ++i) {
++    if (off + sizeof(RexNativeDrawRecordV2) > bytes) {
++      bad = true;
++      break;
++    }
++    uint32_t sz = 0;
++    std::memcpy(&sz, p + off + offsetof(RexNativeDrawRecordV2, size), sizeof(sz));
++    if (sz < REX_NATIVE_DRAW_RECORD_V3_HEADER_SIZE || off + sz > bytes) {
++      bad = true;
++      break;
++    }
++    recs.emplace_back();
++    if (NativeBridgeParseV3(p + off, sz, recs.back()) < 0 || (recs.back().r.flags & REX_NATIVE_DRAW_FLAG_OWNED)) {
++      recs.pop_back();
++      bad = true;
++      break;
++    }
++    off += (uint64_t(sz) + 7) & ~uint64_t(7);
++  }
++  int accepted = 0;
++  {
++    std::lock_guard<std::mutex> lock(g_native_bridge.mutex);
++    ++g_native_bridge.w.v3_batches;
++    g_native_bridge.w.v3_batch_records += recs.size();
++    if (bad) ++g_native_bridge.w.v3_bad;
++    for (NativeBridgeRecord& rec : recs) {
++      if (NativeBridgeQueueLocked(rec, REX_NATIVE_DRAW_RECORD_VERSION_3) > 0) ++accepted;
++    }
++  }
++  recs.clear();
++  return bad ? -1 : accepted;
++}
++
++// Record v4 (AGENT_NATIVE29A session 29): v3 header (version 4) + const values + RexNativeDrawRecordV4Ext + fetch values
++// (+ call words with CALL_WORDS, not kept). 0 ok, <0 malformed.
++static int NativeBridgeParseV4(const void* data, uint32_t size, NativeBridgeRecord& rec) {
++  if (!data || size < REX_NATIVE_DRAW_RECORD_V3_HEADER_SIZE + sizeof(RexNativeDrawRecordV4Ext)) return -1;
++  RexNativeDrawRecordV3Header h;
++  std::memcpy(&h, data, sizeof(h));
++  if (h.v2.size != size || h.v2.version != REX_NATIVE_DRAW_RECORD_VERSION_4) return -1;
++  if (h.value_words > REX_NATIVE_DRAW_RECORD_V3_MAX_WORDS) return -1;
++  const uint32_t groups = uint32_t(std::popcount(h.vs_group_mask) + std::popcount(h.ps_group_mask));
++  if (h.value_words != groups * 16) return -1;
++  if (!(h.v2.flags & REX_NATIVE_DRAW_FLAG_CONST_VALUES) && h.value_words) return -1;
++  const bool verify = (h.v2.flags & REX_NATIVE_DRAW_FLAG_VERIFY_ONLY) != 0,
++             owned = (h.v2.flags & REX_NATIVE_DRAW_FLAG_OWNED) != 0;
++  if (verify == owned) return -1;
++  const size_t ext_off = REX_NATIVE_DRAW_RECORD_V3_HEADER_SIZE + size_t(h.value_words) * 4;
++  if (ext_off + sizeof(RexNativeDrawRecordV4Ext) > size) return -1;
++  const uint8_t* p = static_cast<const uint8_t*>(data);
++  RexNativeDrawRecordV4Ext x;
++  std::memcpy(&x, p + ext_off, sizeof(x));
++  const uint32_t units = uint32_t(std::popcount(x.fetch_unit_mask[0]) + std::popcount(x.fetch_unit_mask[1]) +
++                                  std::popcount(x.fetch_unit_mask[2]));
++  if (x.magic != REX_NATIVE_DRAW_V4_EXT_MAGIC || x.fetch_value_words != units * 2 || x.draw_packet_words > 8 ||
++      ext_off + size_t(x.ext_size) != size || x.ext_size < sizeof(x) + size_t(x.fetch_value_words) * 4) {
++    return -1;
++  }
++  const bool calls = (h.v2.flags & REX_NATIVE_DRAW_FLAG_CALL_WORDS) != 0;
++  if (!calls && x.ext_size != sizeof(x) + x.fetch_value_words * 4) return -1;
++  rec.r = h.v2;
++  rec.vmask[0] = h.vs_group_mask;
++  rec.vmask[1] = h.ps_group_mask;
++  rec.mask_generation = h.mask_generation;
++  rec.draw_header = h.draw_header;
++  rec.values.resize(h.value_words);
++  if (h.value_words) {
++    std::memcpy(rec.values.data(), p + REX_NATIVE_DRAW_RECORD_V3_HEADER_SIZE, size_t(h.value_words) * 4);
++  }
++  rec.v4 = true;
++  std::memcpy(rec.fetch_units, x.fetch_unit_mask, sizeof(rec.fetch_units));
++  rec.fetch_values.resize(x.fetch_value_words);
++  if (x.fetch_value_words) {
++    std::memcpy(rec.fetch_values.data(), p + ext_off + sizeof(x), size_t(x.fetch_value_words) * 4);
++  }
++  if (h.v2.flags & REX_NATIVE_DRAW_FLAG_REG_VALUES) rec.state_values.assign(x.state_values, x.state_values + 64);
++  rec.draw_packet_words = x.draw_packet_words;
++  std::memcpy(rec.draw_packet, x.draw_packet, sizeof(rec.draw_packet));
++  return 0;
++}
++
++// Batch of v3 / v4 VERIFY_ONLY records (V3Batch framing). Returns accepted count, 0 bridge off, -1 malformed blob.
++static int NativeBridgeSubmitV4Batch(const void* blob, uint32_t bytes, uint32_t count) {
++  if (!NativeBridgeEnabled()) return 0;
++  thread_local std::vector<NativeBridgeRecord> recs;
++  recs.clear();
++  bool bad = !blob && count, any_owned = false, any_verify = false;
++  const uint8_t* p = static_cast<const uint8_t*>(blob);
++  uint64_t off = 0;
++  for (uint32_t i = 0; i < count && !bad; ++i) {
++    if (off + sizeof(RexNativeDrawRecordV2) > bytes) {
++      bad = true;
++      break;
++    }
++    uint32_t sz = 0, ver = 0;
++    std::memcpy(&sz, p + off + offsetof(RexNativeDrawRecordV2, size), sizeof(sz));
++    std::memcpy(&ver, p + off + offsetof(RexNativeDrawRecordV2, version), sizeof(ver));
++    if (sz < REX_NATIVE_DRAW_RECORD_V3_HEADER_SIZE || off + sz > bytes) {
++      bad = true;
++      break;
++    }
++    recs.emplace_back();
++    const int pr = ver == REX_NATIVE_DRAW_RECORD_VERSION_4 ? NativeBridgeParseV4(p + off, sz, recs.back())
++                                                           : NativeBridgeParseV3(p + off, sz, recs.back());
++    if (pr < 0) {
++      recs.pop_back();
++      bad = true;
++      break;
++    }
++    if (recs.back().r.flags & REX_NATIVE_DRAW_FLAG_OWNED) {
++      any_owned = true;  // AGENT_NATIVE30A2: OWNED run batch (all-or-nothing, NativeOwnIntake)
++    } else {
++      any_verify = true;
++    }
++    off += (uint64_t(sz) + 7) & ~uint64_t(7);
++  }
++  if (any_owned) {
++    if (bad || any_verify) {
++      std::lock_guard<std::mutex> lock(g_native_bridge.mutex);
++      ++g_own_st.batches;
++      ++g_own_st.refused_runs;
++      g_own_st.refused_draws += count;
++      ++g_own_st.why[bad ? 1 : 2];
++      ++g_native_bridge.w.v4_bad;
++      recs.clear();
++      return 0;
++    }
++    const int r = NativeOwnIntake(recs);
++    recs.clear();
++    return r;
++  }
++  int accepted = 0;
++  {
++    std::lock_guard<std::mutex> lock(g_native_bridge.mutex);
++    NativeBridgeWindow& w = g_native_bridge.w;
++    ++w.v4_batches;
++    if (bad) ++w.v4_bad;
++    for (NativeBridgeRecord& rec : recs) {
++      if (rec.v4) {
++        ++w.v4_records;
++        if (rec.r.flags & REX_NATIVE_DRAW_FLAG_REG_VALUES) ++w.v4_reg_values;
++        if (rec.r.flags & REX_NATIVE_DRAW_FLAG_SELF_SUFFICIENT) ++w.v4_self;
++      }
++      if (NativeBridgeQueueLocked(rec, rec.r.version) > 0) ++accepted;
++    }
++  }
++  recs.clear();
++  return bad ? -1 : accepted;
++}
++
++static int NativeBridgeQueueLocked(NativeBridgeRecord& rec, uint32_t expected_version) {
++  NativeBridgeWindow& w = g_native_bridge.w;
++  const RexNativeDrawRecordV2& r = rec.r;
++  if (expected_version == REX_NATIVE_DRAW_RECORD_VERSION_2 && r.size != sizeof(RexNativeDrawRecordV2)) {
++    ++w.bad_size;
++    return -1;
++  }
++  if (r.version != expected_version) {
++    ++w.bad_version;
++    return -2;
++  }
++  if (expected_version != REX_NATIVE_DRAW_RECORD_VERSION_2) {
++    ++w.v3_records;
++    if (!(r.flags & REX_NATIVE_DRAW_FLAG_CONST_VALUES)) {
++      ++w.v3_no_values;
++    } else if (!NativeBridgeMasksCurrent(rec)) {
++      // Built from an older mask snapshot: the values may lack groups the SDK learned since -> not usable.
++      ++w.v3_stale_masks;
++      rec.r.flags &= ~REX_NATIVE_DRAW_FLAG_CONST_VALUES;
++      rec.values.clear();
++      rec.vmask[0] = rec.vmask[1] = 0;
++    } else if (g_native_bridge.pending_value_bytes + rec.values.size() * 4 > kNativeBridgeMaxValueBytes) {
++      ++w.v3_dropped_bytes;
++      rec.r.flags &= ~REX_NATIVE_DRAW_FLAG_CONST_VALUES;
++      rec.values.clear();
++      rec.vmask[0] = rec.vmask[1] = 0;
++    }
++    if (rec.r.flags & REX_NATIVE_DRAW_FLAG_CONST_VALUES) {
++      ++w.v3_with_values;
++      w.v3_value_words += rec.values.size();
++      // Values must hash to the record's own group hashes (capture-side consistency; not in dry mode).
++      for (uint32_t st = 0; st < 2 && !g_nb_dry.load(std::memory_order_relaxed); ++st) {
++        const uint32_t* hashes = st ? r.ps_const_hash : r.vs_const_hash;
++        for (uint32_t g = 0; g < 64; ++g) {
++          const uint32_t* v = NativeBridgeRecordGroup(rec.vmask, rec.values, st, g);
++          if (v && RexNativeBridgeHashWords(v, 16) != hashes[g]) ++w.v3_hash_bad_groups;
++        }
++      }
++    }
++  }
++  if (!(r.flags & REX_NATIVE_DRAW_FLAG_VERIFY_ONLY)) {
++    ++w.bad_flags;
++    return -2;
++  }
++  ++w.submitted;
++  ++w.submitted_path[r.path_id < REX_NATIVE_PATH_COUNT ? r.path_id : 0];
++  if (!(r.flags & REX_NATIVE_DRAW_FLAG_HAS_PACKET) || !r.packet_end) {
++    ++w.submitted_no_packet;
++    return 1;
++  }
++  if (g_native_bridge.pending_count >= kNativeBridgeMaxPending) {
++    ++w.dropped_full;
++    return -3;
++  }
++  g_native_bridge.pending_value_bytes += rec.values.size() * 4;
++  g_native_bridge.pending[NativeBridgeGpu(r.packet_end)].push_back(std::move(rec));
++  ++g_native_bridge.pending_count;
++  return 1;
++}
++
++// M3b marker record: 1 + nonzero *out_record_id when stored. OWNED (live) records are always refused (0) until the
++// native executor exists and passes its gates; VERIFY_ONLY records need complete values for the current masks,
++// the full 64-register state and the DRAW header.
++static int NativeMarkerSubmit(const void* data, uint32_t size, uint32_t* out_record_id) {
++  if (out_record_id) *out_record_id = 0;
++  if (!NativeBridgeEnabled() || !g_m3a_on.load(std::memory_order_relaxed)) return 0;
++  NativeBridgeRecord rec;
++  const int parsed = NativeBridgeParseV3(data, size, rec);
++  std::lock_guard<std::mutex> lock(g_native_bridge.mutex);
++  NativeMarkerWindow& mw = g_native_bridge.mw;
++  if (parsed < 0 || !out_record_id) {
++    ++mw.refused_bad;
++    return -1;
++  }
++  if (rec.r.flags & REX_NATIVE_DRAW_FLAG_OWNED) {
++    ++mw.owned_refused;
++    return 0;
++  }
++  if (!(rec.r.flags & REX_NATIVE_DRAW_FLAG_CONST_VALUES)) {
++    ++mw.refused_novalues;
++    return 0;
++  }
++  if (!NativeBridgeMasksCurrent(rec)) {
++    ++mw.refused_stale;
++    return 0;
++  }
++  const uint64_t known = uint64_t(rec.r.reserved2[0]) | (uint64_t(rec.r.reserved2[1]) << 32);
++  if (!(rec.r.flags & REX_NATIVE_DRAW_FLAG_STATE) || !(rec.r.flags & REX_NATIVE_DRAW_FLAG_STREAM_STATE) ||
++      known != ~0ull) {
++    ++mw.refused_state;
++    return 0;
++  }
++  if (!rec.draw_header) {
++    ++mw.refused_header;
++    return 0;
++  }
++  if (g_native_bridge.markers.size() >= kNativeMarkerMaxRecords ||
++      g_native_bridge.marker_value_bytes + rec.values.size() * 4 > kNativeBridgeMaxValueBytes) {
++    ++mw.refused_full;
++    return 0;
++  }
++  uint32_t id = g_native_bridge.next_marker_id++;
++  if (!id) id = g_native_bridge.next_marker_id++;
++  NativeMarkerRecord& m = g_native_bridge.markers[id];
++  g_native_bridge.marker_value_bytes += rec.values.size() * 4;
++  m.rec = std::move(rec);
++  m.submit_swap = g_native_bridge.cp_swaps;
++  ++mw.submitted;
++  *out_record_id = id;
++  return 1;
++}
++
++static void M3aMarkerProbe(NativeMarkerPending& pm);  // native_frame_exec_verify.inc
++
++// CP thread: marker NOP (count 2, REX_NATIVE_MARKER_MAGIC) executed (after the generic CP's predication).
++static uint32_t NativeBridgeCheck(const RexNativeDrawRecordV2& r, xenos::PrimitiveType primitive_type,
++                                  uint32_t index_count, bool has_index_buffer,
++                                  uint32_t index_buffer_guest_base, uint32_t index_size,
++                                  const xenos::RegisterFile& regs, const Shader* vertex_shader,
++                                  const Shader* pixel_shader, NativeBridgeWindow& w);  // below
++
++static void NativeMarkerHook(uint32_t id, uint32_t packet_header) {
++  if (!NativeBridgeEnabled() || !g_m3a_on.load(std::memory_order_relaxed)) return;
++  bool hit = false;
++  {
++    std::lock_guard<std::mutex> lock(g_native_bridge.mutex);
++    NativeMarkerWindow& mw = g_native_bridge.mw;
++    ++mw.markers;
++    if (g_m3b.active) ++mw.marker_no_draw;
++    g_m3b.active = false;
++    auto it = g_native_bridge.markers.find(id);
++    if (it == g_native_bridge.markers.end()) {
++      ++mw.id_miss;
++      return;
++    }
++    NativeMarkerRecord& m = it->second;
++    ++mw.id_hit;
++    if (m.execs) ++mw.replays;  // tiled replay of the same command buffer
++    ++m.execs;
++    m.last_exec_swap = g_native_bridge.cp_swaps;
++    if ((packet_header & 1) != (m.rec.draw_header & 1)) ++mw.pred_bad;
++    g_m3b.id = id;
++    g_m3b.header = packet_header;
++    g_m3b.rec = m.rec;
++    hit = true;
++    // NATIVE7: the marker refers back to the draw before it (same packet end as the record's).
++    if (!g_nb_last.valid) {
++      ++mw.back_no_draw;
++    } else if (NativeBridgePhys(g_nb_last.packet_end) != NativeBridgeGpu(m.rec.r.packet_end)) {
++      ++mw.back_other_draw;
++    } else if (g_nb_trace_regs) {
++      ++mw.back_checked;
++      ++mw.draws_after;
++      static NativeBridgeWindow scratch;  // NativeBridgeCheck's own counters are not wanted here
++      const uint32_t mbad = NativeBridgeCheck(m.rec.r, g_nb_last.prim, g_nb_last.index_count, g_nb_last.has_ib,
++                                              g_nb_last.ib_base, g_nb_last.index_size, *g_nb_trace_regs,
++                                              g_nb_last.vs, g_nb_last.ps, scratch);
++      if (!mbad) ++mw.exact;
++      for (uint32_t f = 0; f < kNbFieldCount; ++f) {
++        if (mbad & (1u << f)) ++mw.field_bad[f];
++      }
++      if ((g_nb_last.header & 1) != (m.rec.draw_header & 1)) ++mw.pred_bad;
++      if (mbad && mw.n_examples < 4) {
++        ++mw.n_examples;
++        std::string f;
++        for (uint32_t i = 0; i < kNbFieldCount; ++i) {
++          if (mbad & (1u << i)) f += std::format("{}{}", f.empty() ? "" : ",", kNbFieldName[i]);
++        }
++        mw.examples += std::format(" [back id {} path {} caller {:08X} {} | draw end {:08X} hdr {:08X}]", id,
++                                   m.rec.r.path_id, m.rec.r.caller, f, g_nb_last.packet_end, g_nb_last.header);
++      }
++    }
++  }
++  if (hit) {
++    // Probe the entry the record keys to; compare with the entry of the draw it refers back to.
++    M3aMarkerProbe(g_m3b);
++    if (g_nb_last.valid && g_nb_last.entry_valid &&
++        NativeBridgePhys(g_nb_last.packet_end) == NativeBridgeGpu(g_m3b.rec.r.packet_end)) {
++      std::lock_guard<std::mutex> lock(g_native_bridge.mutex);
++      NativeMarkerWindow& mw = g_native_bridge.mw;
++      if (g_m3b.entry_found && g_m3b.entry_hash == g_nb_last.entry_hash) {
++        ++mw.entry_same;
++      } else {
++        ++mw.entry_other;
++      }
++    }
++    g_m3b.active = false;  // refer-back markers: the next draw is not the marker's
++    g_m3b.compare_entry = false;
++  }
++}
++
++// IssueSwap (CP thread, bridge mutex held): retire marker records executed before this swap; expire unseen ones.
++static void NativeMarkerOnSwap() {
++  ++g_native_bridge.cp_swaps;
++  g_nb_last.valid = false;
++  NativeMarkerWindow& mw = g_native_bridge.mw;
++  if (g_m3b.active) {
++    ++mw.marker_no_draw;
++    g_m3b.active = false;
++  }
++  for (auto it = g_native_bridge.markers.begin(); it != g_native_bridge.markers.end();) {
++    const NativeMarkerRecord& m = it->second;
++    const bool retire = m.execs && m.last_exec_swap < g_native_bridge.cp_swaps;
++    const bool expire = !m.execs && m.submit_swap + 8 < g_native_bridge.cp_swaps;
++    if (retire || expire) {
++      ++(retire ? mw.retired : mw.expired);
++      g_native_bridge.marker_value_bytes -= m.rec.values.size() * 4;
++      it = g_native_bridge.markers.erase(it);
++    } else {
++      ++it;
++    }
++  }
++}
++
++// v1 (88-byte pass-8 mesh records, no packet address): accepted and counted only.
++static int NativeBridgeSubmit(const void* data, uint32_t size) {
++  if (!NativeBridgeEnabled()) return 0;
++  std::lock_guard<std::mutex> lock(g_native_bridge.mutex);
++  if (!data || size != sizeof(RexNativeMeshRecordV1)) {
++    ++g_native_bridge.w.bad_size;
++    return -1;
++  }
++  ++g_native_bridge.w.v1_records;
++  return 1;
++}
++
++static int NativeBridgeFrameBoundary(uint64_t frame_id) {
++  if (!NativeBridgeEnabled()) return 0;
++  std::lock_guard<std::mutex> lock(g_native_bridge.mutex);
++  NativeBridgeWindow& w = g_native_bridge.w;
++  g_native_bridge.newest_frame = std::max(g_native_bridge.newest_frame, frame_id);
++  // The command processor may trail the engine by a few frames under load. Records older than eight
++  // frames are orphans (their packet was never executed, or executed without reaching IssueDraw).
++  const uint64_t oldest = frame_id > 7 ? frame_id - 7 : 0;
++  for (auto it = g_native_bridge.pending.begin(); it != g_native_bridge.pending.end();) {
++    std::vector<NativeBridgeRecord>& v = it->second;
++    size_t kept = 0;
++    for (size_t i = 0; i < v.size(); ++i) {
++      if (v[i].r.frame_id < oldest) {
++        const RexNativeDrawRecordV2& r = v[i].r;
++        ++w.stale_path[r.path_id < REX_NATIVE_PATH_COUNT ? r.path_id : 0];
++        if (w.n_stale < 6) {
++          ++w.n_stale;
++          w.examples_stale += std::format(" [path {} caller {:08X} pass {:X} end {:08X} prim {} n {} surf {:08X}]",
++                                          r.path_id, r.caller, r.pass_id, r.packet_end, r.primitive_type,
++                                          r.index_count, r.surface_info);
++        }
++        --g_native_bridge.pending_count;
++        g_native_bridge.pending_value_bytes -= v[i].values.size() * 4;
++      } else {
++        if (kept != i) v[kept] = std::move(v[i]);
++        ++kept;
++      }
++    }
++    v.resize(kept);
++    if (v.empty()) {
++      it = g_native_bridge.pending.erase(it);
++    } else {
++      ++it;
++    }
++  }
++  return 1;
++}
++
++static NativeBridgeClass NativeBridgeClassify(const xenos::RegisterFile& regs) {
++  if (regs.Get<xenos::reg::RB_MODECONTROL>().edram_mode == xenos::EDRAMMode::kCopy) return kNbCopy;
++  const uint32_t surface = regs[std::to_underlying(xenos::Register::RB_SURFACE_INFO)];
++  const uint32_t color_mask = regs[std::to_underlying(xenos::Register::RB_COLOR_MASK)] & 0xFFFF;
++  const uint32_t pitch = surface & 0x3FFF, msaa = (surface >> 16) & 3;
++  if (pitch == 1280 && msaa == 0 && color_mask == 0xF) return kNbMain;
++  if (pitch == 640 && msaa == 2 && color_mask == 0) return kNbPrepass;
++  return kNbOther;
++}
++
++// Field checks of one matched record against the register file. Returns the mismatch bit mask.
++static uint32_t NativeBridgeCheck(const RexNativeDrawRecordV2& r, xenos::PrimitiveType primitive_type,
++                                  uint32_t index_count, bool has_index_buffer,
++                                  uint32_t index_buffer_guest_base, uint32_t index_size,
++                                  const xenos::RegisterFile& regs, const Shader* vertex_shader,
++                                  const Shader* pixel_shader, NativeBridgeWindow& w) {
++  uint32_t bad = 0;
++  if (r.primitive_type != uint32_t(primitive_type)) bad |= 1u << kNbFPrim;
++  if (r.index_count != index_count) bad |= 1u << kNbFCount;
++  if (has_index_buffer && r.index_buffer_guest && !(r.flags & REX_NATIVE_DRAW_FLAG_PM4_GEOMETRY)) {
++    const uint32_t expected = r.index_buffer_guest + r.start_index * index_size;
++    if (NativeBridgePhys(index_buffer_guest_base) != NativeBridgeGpu(expected)) bad |= 1u << kNbFIb;
++  }
++  if (has_index_buffer && (r.flags & REX_NATIVE_DRAW_FLAG_ENGINE_BASE) &&
++      uint32_t(r.base_vertex) != regs.Get<xenos::reg::VGT_INDX_OFFSET>().indx_offset) {
++    bad |= 1u << kNbFBase;
++  }
++  if (!(r.flags & REX_NATIVE_DRAW_FLAG_STATE)) return bad;
++  {
++    const auto vs_it = g_native_bridge_shader_guest.find(vertex_shader);
++    const auto ps_it = g_native_bridge_shader_guest.find(pixel_shader);
++    const uint32_t vs_guest = vs_it == g_native_bridge_shader_guest.end() ? 0 : vs_it->second;
++    const uint32_t ps_guest = ps_it == g_native_bridge_shader_guest.end() ? 0 : ps_it->second;
++    if ((r.vertex_shader_guest && vs_guest &&
++         NativeBridgePhys(r.vertex_shader_guest) != NativeBridgePhys(vs_guest)) ||
++        (r.pixel_shader_guest && ps_guest &&
++         NativeBridgePhys(r.pixel_shader_guest) != NativeBridgePhys(ps_guest))) {
++      bad |= 1u << kNbFShader;
++    }
++  }
++  if (r.surface_info != regs[std::to_underlying(xenos::Register::RB_SURFACE_INFO)] || r.color_mask != regs[std::to_underlying(xenos::Register::RB_COLOR_MASK)] ||
++      r.depth_control != regs[std::to_underlying(xenos::Register::RB_DEPTHCONTROL)] ||
++      r.mode_control != regs[std::to_underlying(xenos::Register::RB_MODECONTROL)]) {
++    bad |= 1u << kNbFRt;
++  }
++  // Float constants the translated shaders read, per group of 4 constants (16 words).
++  const bool main_class = NativeBridgeClassify(regs) == kNbMain;
++  auto check_consts = [&](const Shader* shader, uint32_t first_register, const uint32_t* rec_hash,
++                          uint64_t& checked, uint64_t& mismatched, uint32_t* g_checked,
++                          uint32_t* g_bad) -> bool {
++    if (!shader || !shader->IsUcodeAnalyzed()) return false;
++    const Shader::ConstantRegisterMap& map = shader->GetConstantRegisterMap();
++    bool any_bad = false;
++    for (uint32_t g = 0; g < 64; ++g) {
++      const bool used = map.float_dynamic_addressing ||
++                        ((map.float_bitmap[g >> 4] >> ((g & 15) * 4)) & 0xF) != 0;
++      if (!used) continue;
++      ++checked;
++      if (main_class) ++g_checked[g];
++      const uint32_t h = RexNativeBridgeHashWords(&regs[first_register + g * 16], 16);
++      if (h != rec_hash[g]) {
++        ++mismatched;
++        if (main_class) ++g_bad[g];
++        any_bad = true;
++      }
++    }
++    return any_bad;
++  };
++  if (check_consts(vertex_shader, std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X), r.vs_const_hash, w.vs_groups,
++                   w.vs_groups_bad, w.vs_g_checked, w.vs_g_bad)) {
++    bad |= 1u << kNbFVsConst;
++  }
++  if (check_consts(pixel_shader, std::to_underlying(xenos::Register::SHADER_CONSTANT_256_X), r.ps_const_hash, w.ps_groups,
++                   w.ps_groups_bad, w.ps_g_checked, w.ps_g_bad)) {
++    bad |= 1u << kNbFPsConst;
++  }
++  // Fetch constants: texture slots of both stages (3 units each) and the vertex fetches of the VS.
++  uint32_t units[3] = {};  // bitmap of 2-word units 0..95
++  auto add_textures = [&](const Shader* shader) {
++    if (!shader || !shader->IsUcodeAnalyzed()) return;
++    for (const auto& t : shader->GetTextureBindings()) {
++      const uint32_t s = t.fetch_constant & 31;
++      for (uint32_t u = s * 3; u < s * 3 + 3; ++u) units[u >> 5] |= 1u << (u & 31);
++    }
++  };
++  add_textures(vertex_shader);
++  add_textures(pixel_shader);
++  if (vertex_shader && vertex_shader->IsUcodeAnalyzed()) {
++    const auto& vf = vertex_shader->GetConstantRegisterMap().vertex_fetch_bitmap;
++    for (uint32_t i = 0; i < 3; ++i) units[i] |= vf[i];
++  }
++  bool fetch_bad = false;
++  for (uint32_t u = 0; u < 96; ++u) {
++    if (!(units[u >> 5] & (1u << (u & 31)))) continue;
++    ++w.fetch_units;
++    if (RexNativeBridgeHashWords(&regs[std::to_underlying(xenos::Register::SHADER_CONSTANT_FETCH_00_0) + u * 2], 2) != r.fetch_hash[u]) {
++      ++w.fetch_units_bad;
++      fetch_bad = true;
++    }
++  }
++  if (fetch_bad) bad |= 1u << kNbFFetch;
++  if (r.flags & REX_NATIVE_DRAW_FLAG_STREAM_STATE) {
++    static constexpr uint32_t kRegs[REX_NATIVE_STATE_REG_COUNT] = {REX_NATIVE_STATE_REGS};
++    const uint64_t known = uint64_t(r.reserved2[0]) | (uint64_t(r.reserved2[1]) << 32);
++    uint32_t words[REX_NATIVE_STATE_REG_COUNT];
++    for (uint32_t i = 0; i < REX_NATIVE_STATE_REG_COUNT; ++i) {
++      words[i] = ((known >> i) & 1) ? regs[kRegs[i]] : 0;
++    }
++    ++w.state_checked;
++    w.state_known_regs += uint64_t(std::popcount(known));
++    if (known == ~0ull) ++w.state_full;
++    if (RexNativeBridgeHashWords(words, REX_NATIVE_STATE_REG_COUNT) != r.reserved1) {
++      ++w.state_bad;
++      bad |= 1u << kNbFState;
++    }
++  }
++  return bad;
++}
++
++// Examples wanted in this window (first 3 s of each 10 s log window, while a class has fewer than 3).
++static bool NativeBridgeExamplesWanted(const NativeBridgeWindow& w) {
++  if (!g_nb_examples_on.load(std::memory_order_relaxed)) return false;
++  if (GetTickCount64() > g_native_bridge.last_log_tick + 3000) return false;
++  for (uint32_t f = kNbFRt; f <= kNbFState; ++f) {
++    if (w.ex[f].size() < kNbExamplesPerField) return true;
++  }
++  return false;
++}
++
++static void NativeBridgeSnapPrev(const xenos::RegisterFile& regs) {
++  static constexpr uint32_t kRegs[REX_NATIVE_STATE_REG_COUNT] = {REX_NATIVE_STATE_REGS};
++  NativeBridgeSnap& sn = g_nb_prev;
++  std::memcpy(sn.c, &regs[std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X)], sizeof(sn.c));
++  std::memcpy(sn.f, &regs[std::to_underlying(xenos::Register::SHADER_CONSTANT_FETCH_00_0)], sizeof(sn.f));
++  for (uint32_t i = 0; i < REX_NATIVE_STATE_REG_COUNT; ++i) sn.st[i] = regs[kRegs[i]];
++  for (uint32_t i = 0; i < 4; ++i) sn.rt[i] = regs[kNbRtRegs[i]];
++  sn.valid = true;
++}
++
++// The draw after an example: does the record hold this (next) draw's value?
++static void NativeBridgeEvalNext(const xenos::RegisterFile& regs, NativeBridgeWindow& w) {
++  static constexpr uint32_t kRegs[REX_NATIVE_STATE_REG_COUNT] = {REX_NATIVE_STATE_REGS};
++  for (const NativeBridgeNextCheck& n : g_nb_next) {
++    if (n.field >= kNbFieldCount || n.example >= w.ex[n.field].size()) continue;
++    std::string& o = w.ex[n.field][n.example];
++    if (n.field == kNbFRt) {
++      o += " | next";
++      for (uint32_t i = 0; i < 4; ++i) {
++        if (!((n.known >> i) & 1)) continue;
++        const uint32_t v = regs[kNbRtRegs[i]];
++        o += v == n.cur[i] ? std::format(" {}=rec", kNbRtName[i]) : std::format(" {} {:08X}", kNbRtName[i], v);
++      }
++    } else if (n.field == kNbFState) {
++      uint32_t words[REX_NATIVE_STATE_REG_COUNT];
++      std::memcpy(words, n.cur, sizeof(words));
++      std::string found, changed;
++      uint32_t nchanged = 0;
++      for (uint32_t i = 0; i < REX_NATIVE_STATE_REG_COUNT; ++i) {
++        if (!((n.known >> i) & 1)) continue;
++        const uint32_t v = regs[kRegs[i]];
++        if (v == n.cur[i]) continue;
++        if (++nchanged <= 8) changed += std::format(" {:04X} {:08X}->{:08X}", kRegs[i], n.cur[i], v);
++        words[i] = v;
++        if (RexNativeBridgeHashWords(words, REX_NATIVE_STATE_REG_COUNT) == n.rec_hash) {
++          found += std::format(" {:04X}=next({:08X})", kRegs[i], v);
++        }
++        words[i] = n.cur[i];
++      }
++      if (found.empty() && nchanged) {
++        for (uint32_t i = 0; i < REX_NATIVE_STATE_REG_COUNT; ++i) {
++          if ((n.known >> i) & 1) words[i] = regs[kRegs[i]];
++        }
++        if (RexNativeBridgeHashWords(words, REX_NATIVE_STATE_REG_COUNT) == n.rec_hash) found = " all=next";
++      }
++      o += std::format(" | next draw changed {}:{} rec matches with:{}", nchanged, changed,
++                       found.empty() ? " -" : found);
++    } else {
++      o += RexNativeBridgeHashWords(&regs[n.first_reg], n.words) == n.rec_hash ? " | rec=next" : " | rec!=next";
++    }
++  }
++  g_nb_next.clear();
++}
++
++// One example per mismatch class (rate-limited): what the CP register file holds vs what the record says.
++static void NativeBridgeExamples(const NativeBridgeRecord& rec, uint32_t bad, NativeBridgeClass cls,
++                                 const xenos::RegisterFile& regs, const Shader* vertex_shader,
++                                 const Shader* pixel_shader, NativeBridgeWindow& w) {
++  static constexpr uint32_t kRegs[REX_NATIVE_STATE_REG_COUNT] = {REX_NATIVE_STATE_REGS};
++  const RexNativeDrawRecordV2& r = rec.r;
++  const NativeBridgeSnap* prev = g_nb_prev.valid ? &g_nb_prev : nullptr;
++  const std::string head = std::format(
++      "{} path {} caller {:08X} pass {:X} thr {} flags {:X} end {:08X} vs {:08X} ps {:08X} decl {:08X}",
++      kNbClassName[cls], r.path_id, r.caller, r.pass_id, r.thread_id, r.flags, r.packet_end,
++      r.vertex_shader_guest, r.pixel_shader_guest, r.vertex_decl_guest);
++  auto want = [&](uint32_t f) { return (bad & (1u << f)) && w.ex[f].size() < kNbExamplesPerField; };
++  if (want(kNbFRt)) {
++    const uint32_t recv[4] = {r.surface_info, r.color_mask, r.depth_control, r.mode_control};
++    std::string o = head + " | rt";
++    NativeBridgeNextCheck n;
++    n.field = kNbFRt;
++    n.example = uint32_t(w.ex[kNbFRt].size());
++    for (uint32_t i = 0; i < 4; ++i) {
++      const uint32_t cp = regs[kNbRtRegs[i]];
++      if (recv[i] == cp) continue;
++      o += std::format(" {} rec {:08X} cp {:08X} prev {}", kNbRtName[i], recv[i], cp,
++                       !prev ? std::string("?")
++                       : prev->rt[i] == recv[i] ? std::string("=rec")
++                                                : std::format("{:08X}", prev->rt[i]));
++      for (uint32_t k = 0; k < REX_NATIVE_STATE_REG_COUNT; ++k) {
++        if (kRegs[k] != kNbRtRegs[i] || !g_nb_trace.valid) continue;
++        const NativeBridgeRegWrite& lw = g_nb_trace.last[k];
++        const NativeBridgeRegWrite& bw = g_nb_trace.before[k];
++        o += std::format(" (last write {}; before {}{})", NativeBridgeWriterText(lw), NativeBridgeWriterText(bw),
++                         bw.valid && bw.value == recv[i] ? " =rec" : "");
++      }
++      n.known |= uint64_t(1) << i;
++      n.cur[i] = recv[i];
++    }
++    w.ex[kNbFRt].push_back(std::move(o));
++    g_nb_next.push_back(n);
++  }
++  auto consts = [&](uint32_t field, const Shader* sh, uint32_t stage, const uint32_t* rec_hash) {
++    if (!want(field) || !sh || !sh->IsUcodeAnalyzed()) return;
++    const Shader::ConstantRegisterMap& map = sh->GetConstantRegisterMap();
++    const uint32_t first = stage ? std::to_underlying(xenos::Register::SHADER_CONSTANT_256_X) : std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X);
++    uint32_t nused = 0, nbad = 0, nprev = 0;
++    int first_bad = -1;
++    std::string groups;
++    for (uint32_t g = 0; g < 64; ++g) {
++      const bool used = map.float_dynamic_addressing || ((map.float_bitmap[g >> 4] >> ((g & 15) * 4)) & 0xF) != 0;
++      if (!used) continue;
++      ++nused;
++      if (RexNativeBridgeHashWords(&regs[first + g * 16], 16) == rec_hash[g]) continue;
++      ++nbad;
++      if (first_bad < 0) first_bad = int(g);
++      const bool is_prev = prev && RexNativeBridgeHashWords(prev->c + stage * 1024 + g * 16, 16) == rec_hash[g];
++      nprev += is_prev ? 1u : 0u;
++      if (groups.size() < 200) groups += std::format(" c{}{}", stage * 256 + g * 4, is_prev ? "=prev" : "");
++    }
++    std::string o = head + std::format(" | {} used groups bad {}/{} (rec=prev {}):{}", kNbFieldName[field], nbad,
++                                       nused, nprev, groups);
++    if (first_bad >= 0) {
++      const uint32_t g = uint32_t(first_bad);
++      const uint32_t* cw = &regs[first + g * 16];
++      const uint32_t* rv = NativeBridgeRecordGroup(rec.vmask, rec.values, stage, g);
++      o += std::format(" | c{}..{} cp", stage * 256 + g * 4, stage * 256 + g * 4 + 3);
++      for (uint32_t k = 0; k < 16; ++k) o += std::format(" {:08X}", cw[k]);
++      if (rv) {
++        o += " rec:";
++        for (uint32_t k = 0; k < 16; ++k) {
++          if (rv[k] != cw[k]) o += std::format(" w{} {:08X}", k, rv[k]);
++        }
++      }
++      if (prev) {
++        std::string pd;
++        for (uint32_t k = 0; k < 16; ++k) {
++          const uint32_t pv = prev->c[stage * 1024 + g * 16 + k];
++          if (pv != cw[k]) pd += std::format(" w{} {:08X}", k, pv);
++        }
++        o += pd.empty() ? std::string(" prev: same") : " prev:" + pd;
++      }
++      NativeBridgeNextCheck n;
++      n.field = field;
++      n.example = uint32_t(w.ex[field].size());
++      n.first_reg = first + g * 16;
++      n.words = 16;
++      n.rec_hash = rec_hash[g];
++      g_nb_next.push_back(n);
++    }
++    w.ex[field].push_back(std::move(o));
++  };
++  consts(kNbFVsConst, vertex_shader, 0, r.vs_const_hash);
++  consts(kNbFPsConst, pixel_shader, 1, r.ps_const_hash);
++  if (want(kNbFFetch)) {
++    uint32_t tex_units[3] = {}, vf_units[3] = {};
++    auto add_textures = [&](const Shader* shader) {
++      if (!shader || !shader->IsUcodeAnalyzed()) return;
++      for (const auto& t : shader->GetTextureBindings()) {
++        const uint32_t sl = t.fetch_constant & 31;
++        for (uint32_t u = sl * 3; u < sl * 3 + 3; ++u) tex_units[u >> 5] |= 1u << (u & 31);
++      }
++    };
++    add_textures(vertex_shader);
++    add_textures(pixel_shader);
++    if (vertex_shader && vertex_shader->IsUcodeAnalyzed()) {
++      const auto& vf = vertex_shader->GetConstantRegisterMap().vertex_fetch_bitmap;
++      for (uint32_t i = 0; i < 3; ++i) vf_units[i] = vf[i];
++    }
++    std::string units;
++    uint32_t nused = 0, nbad = 0;
++    int first_bad = -1;
++    for (uint32_t u = 0; u < 96; ++u) {
++      const bool is_tex = (tex_units[u >> 5] >> (u & 31)) & 1, is_vf = (vf_units[u >> 5] >> (u & 31)) & 1;
++      if (!is_tex && !is_vf) continue;
++      ++nused;
++      const uint32_t* cw = &regs[std::to_underlying(xenos::Register::SHADER_CONSTANT_FETCH_00_0) + u * 2];
++      if (RexNativeBridgeHashWords(cw, 2) == r.fetch_hash[u]) continue;
++      ++nbad;
++      if (first_bad < 0) first_bad = int(u);
++      const bool is_prev = prev && RexNativeBridgeHashWords(prev->f + u * 2, 2) == r.fetch_hash[u];
++      if (units.size() < 240) {
++        units += std::format(" {}{} cp {:08X} {:08X}{}", is_vf ? "vf" : "t",
++                             is_vf ? std::format("{}", u) : std::format("{}.{}", u / 3, u % 3), cw[0], cw[1],
++                             is_prev ? " =prev" : "");
++      }
++    }
++    std::string o = head + std::format(" | fetch units bad {}/{}:{}", nbad, nused, units);
++    if (first_bad >= 0) {
++      NativeBridgeNextCheck n;
++      n.field = kNbFFetch;
++      n.example = uint32_t(w.ex[kNbFFetch].size());
++      n.first_reg = std::to_underlying(xenos::Register::SHADER_CONSTANT_FETCH_00_0) + uint32_t(first_bad) * 2;
++      n.words = 2;
++      n.rec_hash = r.fetch_hash[first_bad];
++      g_nb_next.push_back(n);
++    }
++    w.ex[kNbFFetch].push_back(std::move(o));
++  }
++  if (want(kNbFState) && (r.flags & REX_NATIVE_DRAW_FLAG_STREAM_STATE)) {
++    const uint64_t known = uint64_t(r.reserved2[0]) | (uint64_t(r.reserved2[1]) << 32);
++    uint32_t cur[REX_NATIVE_STATE_REG_COUNT], words[REX_NATIVE_STATE_REG_COUNT];
++    for (uint32_t i = 0; i < REX_NATIVE_STATE_REG_COUNT; ++i) cur[i] = ((known >> i) & 1) ? regs[kRegs[i]] : 0;
++    std::string o = head + std::format(" | state rec {:08X} cp {:08X} known {}/64", r.reserved1,
++                                       RexNativeBridgeHashWords(cur, REX_NATIVE_STATE_REG_COUNT),
++                                       std::popcount(known));
++    if (prev) {
++      std::memcpy(words, cur, sizeof(words));
++      std::string found, changed;
++      uint32_t nchanged = 0;
++      for (uint32_t i = 0; i < REX_NATIVE_STATE_REG_COUNT; ++i) {
++        if (!((known >> i) & 1) || prev->st[i] == cur[i]) continue;
++        if (++nchanged <= 8) changed += std::format(" {:04X} {:08X}->{:08X}", kRegs[i], prev->st[i], cur[i]);
++        words[i] = prev->st[i];
++        if (RexNativeBridgeHashWords(words, REX_NATIVE_STATE_REG_COUNT) == r.reserved1) {
++          found += std::format(" {:04X}=prev({:08X})", kRegs[i], prev->st[i]);
++        }
++        words[i] = cur[i];
++      }
++      if (found.empty() && nchanged) {
++        for (uint32_t i = 0; i < REX_NATIVE_STATE_REG_COUNT; ++i) {
++          if ((known >> i) & 1) words[i] = prev->st[i];
++        }
++        if (RexNativeBridgeHashWords(words, REX_NATIVE_STATE_REG_COUNT) == r.reserved1) found = " all=prev";
++      }
++      o += std::format(" | changed since prev draw {}:{} rec matches with:{}", nchanged, changed,
++                       found.empty() ? " -" : found);
++    }
++    if (g_nb_trace.valid) {
++      // Which register, set back to its value before its last write, makes the record hash match?
++      std::memcpy(words, cur, sizeof(words));
++      std::string found;
++      uint32_t tried = 0;
++      for (uint32_t i = 0; i < REX_NATIVE_STATE_REG_COUNT; ++i) {
++        const NativeBridgeRegWrite& bw = g_nb_trace.before[i];
++        if (!((known >> i) & 1) || !bw.valid || bw.value == cur[i]) continue;
++        ++tried;
++        words[i] = bw.value;
++        if (RexNativeBridgeHashWords(words, REX_NATIVE_STATE_REG_COUNT) == r.reserved1) {
++          found += std::format(" {:04X}=before-last-write({:08X}; last {})", kRegs[i], bw.value,
++                               NativeBridgeWriterText(g_nb_trace.last[i]));
++        }
++        words[i] = cur[i];
++      }
++      if (found.empty() && tried) {
++        for (uint32_t i = 0; i < REX_NATIVE_STATE_REG_COUNT; ++i) {
++          const NativeBridgeRegWrite& bw = g_nb_trace.before[i];
++          if ((known >> i) & 1 && bw.valid) words[i] = bw.value;
++        }
++        if (RexNativeBridgeHashWords(words, REX_NATIVE_STATE_REG_COUNT) == r.reserved1) found = " all=before-last-write";
++        std::memcpy(words, cur, sizeof(words));
++      }
++      // The most recent writers of the state registers (newest first, up to 6).
++      std::string recent;
++      int order[REX_NATIVE_STATE_REG_COUNT];
++      int nrec = 0;
++      for (uint32_t i = 0; i < REX_NATIVE_STATE_REG_COUNT; ++i) {
++        if (g_nb_trace.last[i].valid) order[nrec++] = int(i);
++      }
++      std::sort(order, order + nrec, [](int a, int b) { return g_nb_trace.last[a].address > g_nb_trace.last[b].address; });
++      for (int k = 0; k < nrec && k < 6; ++k) {
++        recent += std::format(" {:04X}={}", kRegs[order[k]], NativeBridgeWriterText(g_nb_trace.last[order[k]]));
++      }
++      o += std::format(" | trace: rec matches with:{} | last writers:{}", found.empty() ? " -" : found, recent);
++    }
++    NativeBridgeNextCheck n;
++    n.field = kNbFState;
++    n.example = uint32_t(w.ex[kNbFState].size());
++    n.rec_hash = r.reserved1;
++    n.known = known;
++    std::memcpy(n.cur, cur, sizeof(cur));
++    g_nb_next.push_back(n);
++    w.ex[kNbFState].push_back(std::move(o));
++  }
++}
++
++// NATIVE7 dry mode (bridge mutex held): take this draw's record like the verify path, count, publish masks.
++static void NativeBridgePublishMasksForDraw(const RexNativeDrawRecordV2& r, const Shader* vertex_shader,
++                                            const Shader* pixel_shader);  // MAIN31 fwd
++static void NativeBridgeDryTake(uint32_t packet_end, NativeBridgeClass cls, NativeBridgeWindow& w,
++                                const Shader* vertex_shader, const Shader* pixel_shader) {
++  ++w.cp_draws[cls];
++  if (!packet_end) {
++    ++w.no_key[cls];
++    return;
++  }
++  const uint32_t key = NativeBridgePhys(packet_end);
++  auto it = g_native_bridge.pending.find(key);
++  if (it == g_native_bridge.pending.end() || it->second.empty()) {
++    ++w.no_record[cls];
++    return;
++  }
++  std::vector<NativeBridgeRecord>& list = it->second;
++  size_t best = 0;
++  if (list.size() > 1) {
++    ++w.addr_reuse;
++    for (size_t i = 1; i < list.size(); ++i) {
++      const RexNativeDrawRecordV2& a = list[i].r;
++      const RexNativeDrawRecordV2& b = list[best].r;
++      if (a.frame_id < b.frame_id || (a.frame_id == b.frame_id && a.sequence < b.sequence)) best = i;
++    }
++  }
++  {
++    const NativeBridgeRecord& rec = list[best];
++    const RexNativeDrawRecordV2& r = rec.r;
++    ++w.matched[cls];
++    ++w.matched_path[r.path_id < REX_NATIVE_PATH_COUNT ? r.path_id : 0];
++    ++w.dry_taken;
++    if (r.flags & kNbFlagConstValues) ++w.dry_with_values;
++    const uint64_t known = uint64_t(r.reserved2[0]) | (uint64_t(r.reserved2[1]) << 32);
++    if ((r.flags & REX_NATIVE_DRAW_FLAG_STATE) && (r.flags & REX_NATIVE_DRAW_FLAG_STREAM_STATE) && known == ~0ull) {
++      ++w.dry_full_state;
++    }
++    if (rec.draw_header && rec.draw_header != rex::gpu::g_native_bridge_packet_header) {
++      ++w.dry_hdr_bad;
++    } else if (rec.v4 && g_own_dry.load(std::memory_order_relaxed)) {
++      // MAIN31: production-like learning (dist native_exec_own_dry): no field compare here - V4 VERIFY has been exact on
++      // tens of millions of records; the key still needs kOwnProve draws with the same translated shader objects.
++      NativeOwnLearn(rec, vertex_shader, pixel_shader);
++    }
++    // MAIN31: same publisher as verify mode (adds the used FETCH UNITS; the old dry copy published const groups only ->
++    // capture v4 never self-sufficient in dry mode, n31d not-ss 100 %).
++    NativeBridgePublishMasksForDraw(r, vertex_shader, pixel_shader);
++  }
++  g_native_bridge.pending_value_bytes -= list[best].values.size() * 4;
++  if (best + 1 != list.size()) list[best] = std::move(list.back());
++  list.pop_back();
++  --g_native_bridge.pending_count;
++  if (list.empty()) g_native_bridge.pending.erase(key);
++}
++
++// AGENT_NATIVE29A (session 29, 29B ask 1): publish the used float-constant group masks of the matched record's key in
++// VERIFY mode too (before: only native_frame_exec_dry did), so the game can send v3/v4 const values. Same logic as the dry
++// block above (union per (VS, PS, decl) key; republished only when the masks grow).
++static void NativeBridgePublishMasksForDraw(const RexNativeDrawRecordV2& r, const Shader* vertex_shader,
++                                            const Shader* pixel_shader) {
++  if (!r.vertex_shader_guest) return;
++  const uint32_t vs_a = NativeBridgePhys(r.vertex_shader_guest), ps_a = NativeBridgePhys(r.pixel_shader_guest);
++  const uint64_t mk = ((uint64_t(vs_a) << 32) | ps_a) ^ (uint64_t(r.vertex_decl_guest) * 0x9E3779B97F4A7C15ull);
++  NbDryMask& m = g_nb_dry_masks[mk];
++  if (m.vs == vertex_shader && m.ps == pixel_shader) return;
++  const bool ready = (!vertex_shader || vertex_shader->IsUcodeAnalyzed()) &&
++                     (!pixel_shader || pixel_shader->IsUcodeAnalyzed());
++  uint64_t vsm = m.vsm, psm = m.psm;
++  auto groups = [](const Shader* s, uint64_t& g) {
++    if (!s || !s->IsUcodeAnalyzed()) return;
++    const Shader::ConstantRegisterMap& map = s->GetConstantRegisterMap();
++    for (uint32_t i = 0; i < 64; ++i) {
++      if (map.float_dynamic_addressing || ((map.float_bitmap[i >> 4] >> ((i & 15) * 4)) & 0xF)) {
++        g |= uint64_t(1) << i;
++      }
++    }
++  };
++  groups(vertex_shader, vsm);
++  groups(pixel_shader, psm);
++  // AGENT_NATIVE30A (29B ask b): used fetch units of the translated pair = VS vertex fetches + 3 units per texture fetch
++  // constant (same rule as the v4 coverage check in NativeBridgeCheckV4).
++  uint32_t fu[3] = {m.fu[0], m.fu[1], m.fu[2]};
++  auto add_textures = [&fu](const Shader* shader) {
++    if (!shader || !shader->IsUcodeAnalyzed()) return;
++    for (const auto& t : shader->GetTextureBindings()) {
++      const uint32_t sidx = t.fetch_constant & 31;
++      for (uint32_t u = sidx * 3; u < sidx * 3 + 3; ++u) fu[u >> 5] |= 1u << (u & 31);
++    }
++  };
++  add_textures(vertex_shader);
++  add_textures(pixel_shader);
++  if (vertex_shader && vertex_shader->IsUcodeAnalyzed()) {
++    const auto& vf = vertex_shader->GetConstantRegisterMap().vertex_fetch_bitmap;
++    for (uint32_t i = 0; i < 3; ++i) fu[i] |= vf[i];
++  }
++  const bool fu_changed = fu[0] != m.fu[0] || fu[1] != m.fu[1] || fu[2] != m.fu[2];
++  if (ready) {
++    m.vs = vertex_shader;
++    m.ps = pixel_shader;
++  }
++  if (vsm != m.vsm || psm != m.psm || fu_changed || !m.published) {
++    m.vsm = vsm;
++    m.psm = psm;
++    std::memcpy(m.fu, fu, sizeof(fu));
++    m.published = true;
++    NativeBridgePublishMasks(vs_a, ps_a, r.vertex_decl_guest, vsm, psm, fu);
++  }
++}
++
++// Record v4 per-field verify (AGENT_NATIVE29A session 29): state_values vs the register file, fetch values vs the fetch
++// registers, coverage of what the translated pair reads (const groups, fetch units), DRAW packet header. Returns true when
++// every v4 field is equal (coverage gaps do not make it unequal; they make SELF_SUFFICIENT records 'incomplete').
++static bool NativeBridgeCheckV4(const NativeBridgeRecord& rec, NativeBridgeClass cls, const xenos::RegisterFile& regs,
++                                const Shader* vertex_shader, const Shader* pixel_shader, NativeBridgeWindow& w,
++                                uint32_t v3_bad) {
++  static constexpr uint32_t kRegs[REX_NATIVE_STATE_REG_COUNT] = {REX_NATIVE_STATE_REGS};
++  bool ok = true;
++  std::string why;
++  if (rec.state_values.size() == REX_NATIVE_STATE_REG_COUNT) {
++    ++w.v4_state_checked;
++    uint32_t nbad = 0;
++    for (uint32_t i = 0; i < REX_NATIVE_STATE_REG_COUNT; ++i) {
++      if (rec.state_values[i] != regs[kRegs[i]]) {
++        ++nbad;
++        ++w.v4_reg_bad[i];
++        if (nbad <= 2) why += std::format(" reg {:04X} rec {:08X} cp {:08X}", kRegs[i], rec.state_values[i], regs[kRegs[i]]);
++      }
++    }
++    if (nbad) {
++      ++w.v4_state_bad_draws;
++      w.v4_state_bad_regs += nbad;
++      ok = false;
++    }
++  }
++  // Fetch values.
++  uint32_t k = 0;
++  for (uint32_t u = 0; u < 96; ++u) {
++    if (!(rec.fetch_units[u >> 5] & (1u << (u & 31)))) continue;
++    ++w.v4_fetch_units;
++    if (k + 2 <= rec.fetch_values.size() &&
++        (rec.fetch_values[k] != regs[std::to_underlying(xenos::Register::SHADER_CONSTANT_FETCH_00_0) + u * 2] ||
++         rec.fetch_values[k + 1] != regs[std::to_underlying(xenos::Register::SHADER_CONSTANT_FETCH_00_0) + u * 2 + 1])) {
++      ++w.v4_fetch_units_bad;
++      if (ok || why.size() < 200) why += std::format(" fetch unit {}", u);
++      ok = false;
++    }
++    k += 2;
++  }
++  // Coverage: what the translated pair reads must be in the record.
++  bool incomplete = false;
++  {
++    uint32_t units[3] = {};
++    auto add_textures = [&](const Shader* shader) {
++      if (!shader || !shader->IsUcodeAnalyzed()) return;
++      for (const auto& t : shader->GetTextureBindings()) {
++        const uint32_t s = t.fetch_constant & 31;
++        for (uint32_t u = s * 3; u < s * 3 + 3; ++u) units[u >> 5] |= 1u << (u & 31);
++      }
++    };
++    add_textures(vertex_shader);
++    add_textures(pixel_shader);
++    if (vertex_shader && vertex_shader->IsUcodeAnalyzed()) {
++      const auto& vf = vertex_shader->GetConstantRegisterMap().vertex_fetch_bitmap;
++      for (uint32_t i = 0; i < 3; ++i) units[i] |= vf[i];
++    }
++    for (uint32_t i = 0; i < 3; ++i) {
++      if (units[i] & ~rec.fetch_units[i]) {
++        ++w.v4_fetch_missing;
++        incomplete = true;
++        break;
++      }
++    }
++    auto groups_of = [](const Shader* shader) -> uint64_t {
++      if (!shader || !shader->IsUcodeAnalyzed()) return 0;
++      const Shader::ConstantRegisterMap& map = shader->GetConstantRegisterMap();
++      if (map.float_dynamic_addressing) return ~0ull;
++      uint64_t m = 0;
++      for (uint32_t g = 0; g < 64; ++g) {
++        if (((map.float_bitmap[g >> 4] >> ((g & 15) * 4)) & 0xF) != 0) m |= uint64_t(1) << g;
++      }
++      return m;
++    };
++    if ((groups_of(vertex_shader) & ~rec.vmask[0]) || (groups_of(pixel_shader) & ~rec.vmask[1])) {
++      ++w.v4_const_missing;
++      incomplete = true;
++    }
++  }
++  if (rec.draw_packet_words && rec.draw_packet[0] != rex::gpu::g_native_bridge_packet_header) {
++    ++w.v4_draw_packet_bad;
++    why += std::format(" draw hdr rec {:08X} cp {:08X}", rec.draw_packet[0], rex::gpu::g_native_bridge_packet_header);
++    ok = false;
++  }
++  const bool exact = ok && !v3_bad;
++  ++w.v4_checked[cls];
++  if (exact) ++w.v4_exact[cls];
++  if (rec.r.flags & REX_NATIVE_DRAW_FLAG_SELF_SUFFICIENT) {
++    ++w.v4_self_checked[cls];
++    if (incomplete) ++w.v4_self_incomplete;
++    if (exact && !incomplete) ++w.v4_self_exact[cls];
++  }
++  if (!exact && w.v4_n_examples < 6) {
++    ++w.v4_n_examples;
++    w.v4_examples += std::format(" [{} path {} caller {:08X} v3bad {:X}{}]", kNbClassName[cls], rec.r.path_id,
++                                 rec.r.caller, v3_bad, why);
++  }
++  return exact;
++}
++
++static void NativeBridgeVerifyDraw(xenos::PrimitiveType primitive_type, uint32_t index_count,
++                                   bool has_index_buffer, uint32_t index_buffer_guest_base,
++                                   uint32_t index_size, const xenos::RegisterFile& regs,
++                                   const Shader* vertex_shader, const Shader* pixel_shader) {
++  if (!NativeBridgeEnabled()) return;
++  const uint32_t packet_end = rex::gpu::g_native_bridge_packet_end;
++  const NativeBridgeClass cls = NativeBridgeClassify(regs);
++  NativeBridgeM3aCur& m3a = g_m3a_cur;
++  m3a.active = g_m3a_on.load(std::memory_order_relaxed);
++  m3a.matched = m3a.done = false;
++  m3a.stage = 0;
++  m3a.cls = cls;
++  m3a.bad = 0;
++  m3a.hdr_state = 0;
++  m3a.outcome = 0;
++  m3a.ib_depth = rex::gpu::g_native_bridge_ib_depth;
++  std::lock_guard<std::mutex> lock(g_native_bridge.mutex);
++  NativeBridgeWindow& w = g_native_bridge.w;
++  if (g_nb_dry.load(std::memory_order_relaxed)) {
++    NativeBridgeDryTake(packet_end, cls, w, vertex_shader, pixel_shader);
++    return;
++  }
++  g_nb_trace_regs = &regs;
++  g_nb_last.valid = true;
++  g_nb_last.packet_end = packet_end;
++  g_nb_last.header = rex::gpu::g_native_bridge_packet_header;
++  g_nb_last.prim = primitive_type;
++  g_nb_last.index_count = index_count;
++  g_nb_last.has_ib = has_index_buffer;
++  g_nb_last.ib_base = index_buffer_guest_base;
++  g_nb_last.index_size = index_size;
++  g_nb_last.vs = vertex_shader;
++  g_nb_last.ps = pixel_shader;
++  g_nb_last.entry_valid = false;
++  if (!g_nb_next.empty()) NativeBridgeEvalNext(regs, w);
++  // Snapshot of this draw's registers for the next draw's examples (only while examples are wanted).
++  struct SnapAtExit {
++    const xenos::RegisterFile& regs;
++    NativeBridgeWindow& w;
++    ~SnapAtExit() {
++      if (NativeBridgeExamplesWanted(w)) {
++        NativeBridgeSnapPrev(regs);
++      } else {
++        g_nb_prev.valid = false;
++      }
++    }
++  } snap_at_exit{regs, w};
++  ++w.cp_draws[cls];
++  g_m3b.compare_entry = false;
++  if (g_m3b.active) {
++    // M3b: the marker's record against the original draw that follows the marker.
++    g_m3b.active = false;
++    g_m3b.compare_entry = true;
++    NativeMarkerWindow& mw = g_native_bridge.mw;
++    ++mw.draws_after;
++    static NativeBridgeWindow scratch;  // NativeBridgeCheck's own counters are not wanted here
++    const uint32_t mbad = NativeBridgeCheck(g_m3b.rec.r, primitive_type, index_count, has_index_buffer,
++                                            index_buffer_guest_base, index_size, regs, vertex_shader,
++                                            pixel_shader, scratch);
++    if (!mbad) ++mw.exact;
++    for (uint32_t f = 0; f < kNbFieldCount; ++f) {
++      if (mbad & (1u << f)) ++mw.field_bad[f];
++    }
++    if ((g_m3b.header & 1) != (rex::gpu::g_native_bridge_packet_header & 1)) ++mw.pred_bad;
++    if (mbad && mw.n_examples < 4) {
++      ++mw.n_examples;
++      std::string f;
++      for (uint32_t i = 0; i < kNbFieldCount; ++i) {
++        if (mbad & (1u << i)) f += std::format("{}{}", f.empty() ? "" : ",", kNbFieldName[i]);
++      }
++      mw.examples += std::format(" [id {} path {} caller {:08X} {} | draw end {:08X} hdr {:08X}]", g_m3b.id,
++                                 g_m3b.rec.r.path_id, g_m3b.rec.r.caller, f, packet_end,
++                                 rex::gpu::g_native_bridge_packet_header);
++    }
++  }
++  if (!packet_end) {
++    ++w.no_key[cls];
++    return;
++  }
++  // Same GPU address is expected; the +-0x1000 retries are diagnostics for a different 0xE0000000-range
++  // convention (counted, so the log shows which form the addresses take).
++  // (AGENT_FRAME 2026-10-24: only the exact address; the +-0x1000 retries of the first version matched
++  // unrelated records - every "+1000" hit in bench br5v was a count mismatch.)
++  std::vector<NativeBridgeRecord>* list = nullptr;
++  uint32_t key = 0;
++  for (int i = 0; i < 1 && !list; ++i) {
++    key = NativeBridgePhys(packet_end);
++    auto it = g_native_bridge.pending.find(key);
++    if (it != g_native_bridge.pending.end() && !it->second.empty()) {
++      list = &it->second;
++      ++w.addr_offset_hits[i];
++    }
++  }
++  if (!list) {
++    m3a.outcome = 1;
++    ++w.no_record[cls];
++    if (w.n_unmatched < 8 && (cls == kNbMain || w.n_unmatched < 4)) {
++      ++w.n_unmatched;
++      w.examples_unmatched += std::format(" [{} end {:08X} prim {} n {} ib {} {:08X} surf {:08X}]",
++                                          kNbClassName[cls], packet_end, uint32_t(primitive_type),
++                                          index_count, has_index_buffer ? 1 : 0, index_buffer_guest_base,
++                                          regs[std::to_underlying(xenos::Register::RB_SURFACE_INFO)]);
++    }
++    return;
++  }
++  // The same packet address can come back while an older record for it is pending (command buffer
++  // memory reused): the oldest record belongs to this execution.
++  size_t best = 0;
++  if (list->size() > 1) {
++    ++w.addr_reuse;
++    for (size_t i = 1; i < list->size(); ++i) {
++      const RexNativeDrawRecordV2& a = (*list)[i].r;
++      const RexNativeDrawRecordV2& b = (*list)[best].r;
++      if (a.frame_id < b.frame_id || (a.frame_id == b.frame_id && a.sequence < b.sequence)) best = i;
++    }
++  }
++  const NativeBridgeRecord& rec = (*list)[best];
++  const RexNativeDrawRecordV2& r = rec.r;
++  ++w.matched[cls];
++  if (rec.draw_header) {
++    const uint32_t hdr = rex::gpu::g_native_bridge_packet_header;
++    ++w.hdr_checked;
++    if (rec.draw_header != hdr) {
++      ++w.hdr_bad;
++      if ((rec.draw_header & 1) != (hdr & 1)) ++w.hdr_pred_bad;
++      if (w.n_hdr_examples < 4) {
++        ++w.n_hdr_examples;
++        w.hdr_examples += std::format(" [path {} caller {:08X} end {:08X} rec {:08X} cp {:08X}]", r.path_id, r.caller,
++                                      r.packet_end, rec.draw_header, hdr);
++      }
++    }
++  }
++  ++w.matched_path[r.path_id < REX_NATIVE_PATH_COUNT ? r.path_id : 0];
++  const uint32_t bad = NativeBridgeCheck(r, primitive_type, index_count, has_index_buffer,
++                                         index_buffer_guest_base, index_size, regs, vertex_shader,
++                                         pixel_shader, w);
++  if (rec.v4) {  // AGENT_NATIVE29A
++    const bool v4ok = NativeBridgeCheckV4(rec, cls, regs, vertex_shader, pixel_shader, w, bad);
++    if (v4ok && !bad) NativeOwnLearn(rec, vertex_shader, pixel_shader);  // AGENT_NATIVE30A2 step 2
++  }
++  NativeBridgePublishMasksForDraw(r, vertex_shader, pixel_shader);  // AGENT_NATIVE29A: masks in verify mode (29B ask 1)
++  if (cls == kNbMain && (r.flags & REX_NATIVE_DRAW_FLAG_STREAM_STATE)) {
++    ++w.main_with_state;
++    if (!bad) ++w.main_exact_all;
++  }
++  if (cls == kNbMain && (r.flags & REX_NATIVE_DRAW_FLAG_STATE)) {
++    ++w.main_matched_state;
++    const uint32_t const_bits = (1u << kNbFVsConst) | (1u << kNbFPsConst);
++    if (bad && !(bad & ~const_bits)) ++w.main_const_only_bad;
++  }
++  if (m3a.active) {
++    std::memcpy(&m3a.r, &r, sizeof(r));
++    m3a.bad = bad;
++    m3a.hdr_state = !rec.draw_header ? 1u
++                    : rec.draw_header != rex::gpu::g_native_bridge_packet_header ? 2u
++                                                                                       : 0u;
++    m3a.matched = true;
++    m3a.outcome = 2;
++    m3a.has_values = (r.flags & kNbFlagConstValues) != 0;
++    m3a.vmask[0] = rec.vmask[0];
++    m3a.vmask[1] = rec.vmask[1];
++    if (m3a.has_values) m3a.values.assign(rec.values.begin(), rec.values.end());
++  }
++  if ((bad & ~((1u << kNbFRt) - 1)) && NativeBridgeExamplesWanted(w)) {
++    NativeBridgeExamples(rec, bad, cls, regs, vertex_shader, pixel_shader, w);
++  }
++  if (!bad) {
++    ++w.exact;
++  } else {
++    for (uint32_t f = 0; f < kNbFieldCount; ++f) {
++      if (bad & (1u << f)) ++w.field_mismatch[f];
++    }
++    if (w.n_field < 6) {
++      ++w.n_field;
++      std::string fields;
++      for (uint32_t f = 0; f < kNbFieldCount; ++f) {
++        if (bad & (1u << f)) fields += std::format("{}{}", fields.empty() ? "" : ",", kNbFieldName[f]);
++      }
++      w.examples_field += std::format(
++          " [{} path {} caller {:08X} pass {:X} {} | rec prim {} n {} ib {:08X}+{} base {} surf {:08X} | cp prim "
++          "{} n {} ib {:08X} base {} surf {:08X}]",
++          kNbClassName[cls], r.path_id, r.caller, r.pass_id, fields, r.primitive_type, r.index_count,
++          r.index_buffer_guest, r.start_index, r.base_vertex, r.surface_info, uint32_t(primitive_type),
++          index_count, index_buffer_guest_base, regs.Get<xenos::reg::VGT_INDX_OFFSET>().indx_offset,
++          regs[std::to_underlying(xenos::Register::RB_SURFACE_INFO)]);
++    }
++  }
++  g_native_bridge.pending_value_bytes -= (*list)[best].values.size() * 4;
++  if (best + 1 != list->size()) (*list)[best] = std::move(list->back());
++  list->pop_back();
++  --g_native_bridge.pending_count;
++  if (list->empty()) g_native_bridge.pending.erase(key);
++}
++
++static void NativeBridgeMaybeLog() {
++  if (!NativeBridgeEnabled()) return;
++  const uint64_t now = GetTickCount64();
++  std::lock_guard<std::mutex> lock(g_native_bridge.mutex);
++  NativeMarkerOnSwap();
++  NativeOwnOnSwap();  // AGENT_NATIVE30A2
++  if (now < g_native_bridge.last_log_tick + 10000) return;
++  NativeOwnLog(g_native_bridge.last_log_tick ? double(now - g_native_bridge.last_log_tick) / 1000.0 : 10.0);
++  g_native_bridge.last_log_tick = now;
++  NativeBridgeWindow& w = g_native_bridge.w;
++  std::string classes, paths;
++  for (uint32_t c = 0; c < kNbClassCount; ++c) {
++    classes += std::format(" {} {}/{} (no key {} no record {})", kNbClassName[c], w.matched[c], w.cp_draws[c],
++                           w.no_key[c], w.no_record[c]);
++  }
++  for (uint32_t p = 1; p < REX_NATIVE_PATH_COUNT; ++p) {
++    paths += std::format(" {}:{}/{}/{}", p, w.submitted_path[p], w.matched_path[p], w.stale_path[p]);
++  }
++  std::string fields;
++  for (uint32_t f = 0; f < kNbFieldCount; ++f) {
++    fields += std::format("{}{}", f ? "/" : "", w.field_mismatch[f]);
++  }
++  // REXLOG (core), not REXGPU: the gpu log category is filtered out at info level.
++  REXLOG_INFO(
++      "NATIVE BRIDGE verify v2 (10 s): records {} (no packet {}, v1 {}) pending {} | CP matched/draws:{} | "
++      "exact {} | field mismatches prim/count/ib/base/shader/rt/vsc/psc/fetch/state {} | const groups vs {}/{} ps {}/{} "
++      "fetch units {}/{} bad/checked | addr reuse {} offset hits 0/-1000/+1000 {}/{}/{} | per path "
++      "submitted/matched/stale:{} | rejected size {} version {} flags {} full {}",
++      w.submitted, w.submitted_no_packet, w.v1_records, g_native_bridge.pending_count, classes, w.exact, fields,
++      w.vs_groups_bad, w.vs_groups, w.ps_groups_bad, w.ps_groups, w.fetch_units_bad, w.fetch_units, w.addr_reuse,
++      w.addr_offset_hits[0], w.addr_offset_hits[1], w.addr_offset_hits[2], paths, w.bad_size, w.bad_version,
++      w.bad_flags, w.dropped_full);
++  if (g_nb_dry.load(std::memory_order_relaxed)) {
++    REXLOG_INFO("NATIVE EXEC dry (M3b step 1: records taken at IssueDraw, nothing compared or drawn natively): taken {} "
++                "with values {} full 64-reg state {} draw header bad {} | masks published {} (keys {})",
++                w.dry_taken, w.dry_with_values, w.dry_full_state, w.dry_hdr_bad, w.dry_masks_published,
++                g_nb_dry_masks.size());
++  }
++  {
++    // Float-constant groups (4 constants each) that differ most often on matched main-pass draws.
++    auto top = [](const uint32_t* bad, const uint32_t* checked) {
++      std::string o;
++      for (int n = 0; n < 16; ++n) {
++        int best = -1;
++        for (int g = 0; g < 64; ++g) {
++          if (bad[g] && (best < 0 || bad[g] > bad[best])) best = g;
++        }
++        if (best < 0) break;
++        o += std::format(" c{}-{}:{}/{}", best * 4, best * 4 + 3, bad[best], checked[best]);
++        const_cast<uint32_t*>(bad)[best] = 0;
++      }
++      return o;
++    };
++    REXLOG_INFO("NATIVE BRIDGE main-pass const groups (bad/checked): matched with state {} only-const-bad {} | vs:{} | ps:{}",
++                w.main_matched_state, w.main_const_only_bad, top(w.vs_g_bad, w.vs_g_checked),
++                top(w.ps_g_bad, w.ps_g_checked));
++    REXLOG_INFO("NATIVE BRIDGE M3 render state (64 regs from the game's stream mirror): checked {} bad {} | known regs "
++                "avg {:.1f}/64, all 64 known {} | main-pass draws with stream state {} fully exact {}",
++                w.state_checked, w.state_bad,
++                w.state_checked ? double(w.state_known_regs) / double(w.state_checked) : 0.0, w.state_full,
++                w.main_with_state, w.main_exact_all);
++  }
++  if (!w.examples_unmatched.empty()) REXLOG_INFO("NATIVE BRIDGE unmatched CP draws:{}", w.examples_unmatched);
++  if (!w.examples_field.empty()) REXLOG_INFO("NATIVE BRIDGE field mismatches:{}", w.examples_field);
++  if (!w.examples_stale.empty()) REXLOG_INFO("NATIVE BRIDGE stale records:{}", w.examples_stale);
++  for (uint32_t f = kNbFRt; f <= kNbFState; ++f) {
++    if (w.ex[f].empty()) continue;
++    std::string o;
++    for (const std::string& e : w.ex[f]) o += " [" + e + "]";
++    REXLOG_INFO("NATIVE BRIDGE {} mismatch examples (cp = register file at IssueDraw):{}", kNbFieldName[f], o);
++  }
++  REXLOG_INFO("NATIVE BRIDGE record v3: records {} with values {} (words {}) without values {} stale masks {} over "
++              "budget {} rejected {} value/hash disagreements {} | draw header checked {} bad {} predicate bad {}{} | "
++              "const masks published {} table full {} queries {} hits {} | batches {} (records {})",
++              w.v3_records, w.v3_with_values, w.v3_value_words, w.v3_no_values, w.v3_stale_masks, w.v3_dropped_bytes,
++              w.v3_bad, w.v3_hash_bad_groups, w.hdr_checked, w.hdr_bad, w.hdr_pred_bad, w.hdr_examples,
++              g_nb_mask_published.load(std::memory_order_relaxed), g_nb_mask_full.load(std::memory_order_relaxed),
++              g_nb_mask_queries.load(std::memory_order_relaxed), g_nb_mask_hits.load(std::memory_order_relaxed),
++              w.v3_batches, w.v3_batch_records);
++  {
++    NativeMarkerWindow& mw = g_native_bridge.mw;
++    std::string fb;
++    for (uint32_t f = 0; f < kNbFieldCount; ++f) fb += std::format("{}{}", f ? "/" : "", mw.field_bad[f]);
++    REXLOG_INFO("NATIVE EXEC M3b markers (verify, nothing drawn natively): records submitted {} refused owned {} "
++                "novalues {} stale {} state {} header {} full {} bad {} | live {} | markers {} id hit {} miss {} "
++                "replays {} predicate bad {} marker without draw {} | refer-back checked {} other draw {} no draw {} | draws checked {} record exact {} field "
++                "bad prim/count/ib/base/shader/rt/vsc/psc/fetch/state {} | entry at marker ready {} missing {} same "
++                "as the draw's {} other {} | retired {} expired {}{}",
++                mw.submitted, mw.owned_refused, mw.refused_novalues, mw.refused_stale, mw.refused_state,
++                mw.refused_header, mw.refused_full, mw.refused_bad, g_native_bridge.markers.size(), mw.markers,
++                mw.id_hit, mw.id_miss, mw.replays, mw.pred_bad, mw.marker_no_draw, mw.back_checked, mw.back_other_draw,
++                mw.back_no_draw, mw.draws_after, mw.exact, fb,
++                mw.entry_ready, mw.entry_missing, mw.entry_same, mw.entry_other, mw.retired, mw.expired, mw.examples);
++    mw = NativeMarkerWindow{};
++  }
++  {
++    std::string ex;
++    const uint32_t ne = std::min<uint32_t>(4, rex::gpu::g_native_alu_src_example_n.load(std::memory_order_relaxed));
++    for (uint32_t e = 0; e < ne; ++e) {
++      const uint32_t sz = rex::gpu::g_native_alu_src_example[e][1].load(std::memory_order_relaxed);
++      ex += std::format(" [type {} src {:08X} size {} index {}]",
++                        rex::gpu::g_native_alu_src_example[e][2].load(std::memory_order_relaxed),
++                        rex::gpu::g_native_alu_src_example[e][0].load(std::memory_order_relaxed), sz & 0xFFFF,
++                        sz >> 16);
++    }
++    auto ld = [](std::atomic<uint64_t>& a) { return a.exchange(0, std::memory_order_relaxed); };
++    std::string per;
++    static const char* const kAluType[5] = {"alu", "fetch", "bool", "loop", "regs"};
++    for (uint32_t t = 0; t < 5; ++t) {
++      per += std::format(" {} {}/{}", kAluType[t], ld(rex::gpu::g_native_alu_src_changed[t]),
++                         ld(rex::gpu::g_native_alu_src_checked[t]));
++    }
++    rex::gpu::g_native_alu_src_example_n.store(0, std::memory_order_relaxed);
++    REXLOG_INFO("NATIVE BRIDGE LOAD_ALU_CONSTANT source changed between submit and execution (changed/checked):{} | "
++                "not in the submit scan {} | packets traced {}{}",
++                per, ld(rex::gpu::g_native_alu_src_unknown), g_nb_trace.packets, ex);
++    g_nb_trace.packets = 0;
++  }
++  if (w.v4_batches || w.v4_records) {
++    std::string per, regs_bad;
++    for (uint32_t c = 0; c < kNbClassCount; ++c) {
++      per += std::format(" {} {}/{} (self-sufficient {}/{})", kNbClassName[c], w.v4_exact[c], w.v4_checked[c],
++                         w.v4_self_exact[c], w.v4_self_checked[c]);
++    }
++    static constexpr uint32_t kRegs[REX_NATIVE_STATE_REG_COUNT] = {REX_NATIVE_STATE_REGS};
++    for (uint32_t i = 0; i < REX_NATIVE_STATE_REG_COUNT; ++i) {
++      if (w.v4_reg_bad[i]) regs_bad += std::format(" {:04X}:{}", kRegs[i], w.v4_reg_bad[i]);
++    }
++    REXLOG_INFO("NATIVE CAPTURE V4 VERIFY (AGENT_NATIVE29A, 10 s): batches {} records v4 {} (REG_VALUES {}, "
++                "SELF_SUFFICIENT {}) malformed {} | exact/checked per class:{} | state checked {} draws bad {} (regs {}){} "
++                "| fetch units checked {} bad {} | coverage gaps: fetch {} const {} (self-sufficient incomplete {}) | "
++                "draw header bad {}{}",
++                w.v4_batches, w.v4_records, w.v4_reg_values, w.v4_self, w.v4_bad, per, w.v4_state_checked,
++                w.v4_state_bad_draws, w.v4_state_bad_regs, regs_bad.empty() ? "" : " by reg:" + regs_bad,
++                w.v4_fetch_units, w.v4_fetch_units_bad, w.v4_fetch_missing, w.v4_const_missing, w.v4_self_incomplete,
++                w.v4_draw_packet_bad, w.v4_examples.empty() ? "" : " | examples:" + w.v4_examples);
++  }
++  g_nb_next.clear();
++  w = NativeBridgeWindow{};
++}
++
++// EXEC9: draw metadata v1 (production engine metadata, advisory; native_frame_bridge.h). Intake on the submitting
++// thread, bound to its next SubmitCommandStream (generic command_processor.cpp), looked up at IssueDraw by the
++// executed packet_end. Verification/diagnostics only: nothing here changes a draw.
++static int NativeMetaSubmit(const void* batch, uint32_t batch_size) {
++  using rex::gpu::NativeMetaBatch;
++  rex::gpu::g_native_meta_seen.store(true, std::memory_order_relaxed);
++  auto b = std::make_shared<NativeMetaBatch>();
++  int result = 0;
++  RexNativeDrawMetaBatchV1 h{};
++  if (!batch || batch_size < sizeof(h)) {
++    result = -1;
++  } else {
++    std::memcpy(&h, batch, sizeof(h));
++    b->kick_epoch = h.kick_epoch;
++    b->stream_base = h.stream_base;
++    b->stream_dwords = h.stream_dwords;
++    b->flags = h.flags;
++    if (h.version != REX_NATIVE_DRAW_META_VERSION_1 || h.record_size != REX_NATIVE_DRAW_META_RECORD_SIZE ||
++        h.record_count > (1u << 20) || h.size != batch_size ||
++        uint64_t(h.size) != uint64_t(REX_NATIVE_DRAW_META_BATCH_HEADER_SIZE) +
++                                uint64_t(h.record_count) * REX_NATIVE_DRAW_META_RECORD_SIZE) {
++      result = -1;
++    } else if (h.reserved0) {
++      result = -2;
++    } else {
++      b->recs.resize(h.record_count);
++      if (h.record_count) {
++        std::memcpy(b->recs.data(), static_cast<const uint8_t*>(batch) + REX_NATIVE_DRAW_META_BATCH_HEADER_SIZE,
++                    size_t(h.record_count) * REX_NATIVE_DRAW_META_RECORD_SIZE);
++      }
++      for (const RexNativeDrawMetaRecordV1& r : b->recs) {
++        if (r.reserved0 || r.reserved1) result = -2;
++      }
++      if (!result) {
++        std::sort(b->recs.begin(), b->recs.end(),
++                  [](const RexNativeDrawMetaRecordV1& x, const RexNativeDrawMetaRecordV1& y) {
++                    return x.packet_end < y.packet_end;
++                  });
++        size_t o = 0;
++        for (size_t i = 0; i < b->recs.size(); ++i) {
++          if (o && b->recs[o - 1].packet_end == b->recs[i].packet_end) {
++            if (std::memcmp(&b->recs[o - 1], &b->recs[i], sizeof(RexNativeDrawMetaRecordV1))) result = -3;
++            continue;  // identical duplicate: keep one
++          }
++          b->recs[o++] = b->recs[i];
++        }
++        b->recs.resize(o);
++      }
++    }
++  }
++  if (result < 0) {
++    b->poisoned = true;
++    b->recs.clear();
++  }
++  if (rex::gpu::g_native_meta_pending) {
++    rex::gpu::g_native_meta_claim_stat[3].fetch_add(1, std::memory_order_relaxed);
++  }
++  rex::gpu::g_native_meta_pending = std::move(b);
++  return result < 0 ? result : int(h.record_count);
++}
++
++struct NativeMetaWindow {
++  uint64_t draws[kNbClassCount] = {}, hit[kNbClassCount] = {}, miss[kNbClassCount] = {};
++  uint64_t no_batch = 0, poisoned = 0, nested = 0, nested_hit = 0, tile = 0, no_key = 0;
++  uint64_t v3_compared = 0, v3_exact = 0, field_bad[6] = {};  // pass mesh instance caller path args
++  uint64_t path_hist[REX_NATIVE_PATH_COUNT + 1] = {};
++  uint64_t next_log = 0;
++};
++static NativeMetaWindow g_nm;
++
++// IssueDraw (CP thread), right after NativeBridgeVerifyDraw: default path = one thread-local load.
++static inline void NativeMetaOnDraw(const xenos::RegisterFile& regs) {
++  const rex::gpu::NativeMetaBatch* b = rex::gpu::g_native_meta_active;
++  if (!b && !rex::gpu::g_native_meta_seen.load(std::memory_order_relaxed)) return;
++  NativeMetaWindow& w = g_nm;
++  const NativeBridgeClass cls = NativeBridgeClassify(regs);
++  ++w.draws[cls];
++  const uint32_t depth = rex::gpu::g_native_bridge_ib_depth;
++  if (depth) ++w.nested;
++  if (!b) {
++    ++w.no_batch;
++  } else if (b->poisoned) {
++    ++w.poisoned;
++  } else {
++    if (b->flags & REX_NATIVE_DRAW_META_BATCH_TILE_CONTROL) ++w.tile;
++    const uint32_t pe = rex::gpu::g_native_bridge_packet_end;
++    if (!pe) {
++      ++w.no_key;
++    } else {
++      const uint32_t key = NativeBridgePhys(pe);
++      auto it = std::lower_bound(b->recs.begin(), b->recs.end(), key,
++                                 [](const RexNativeDrawMetaRecordV1& r, uint32_t k) { return r.packet_end < k; });
++      if (it == b->recs.end() || it->packet_end != key) {
++        ++w.miss[cls];
++      } else {
++        ++w.hit[cls];
++        if (depth) ++w.nested_hit;
++        ++w.path_hist[std::min<uint32_t>(it->path_id, REX_NATIVE_PATH_COUNT)];
++        // Compare with the verify-path record of the same draw (only while native_bridge_verify +
++        // native_frame_exec_verify run).
++        const NativeBridgeM3aCur& c = g_m3a_cur;
++        if (NativeBridgeEnabled() && c.active && c.matched) {
++          ++w.v3_compared;
++          const RexNativeDrawRecordV2& r = c.r;
++          const bool bad[6] = {it->pass_id != r.pass_id, it->mesh_guest != r.mesh_guest,
++                               it->instance_guest != r.instance_guest, it->caller != r.caller,
++                               uint32_t(it->path_id) != r.path_id,
++                               (it->flags & REX_NATIVE_DRAW_META_FLAG_ENGINE_ARGS_VALID) &&
++                                   (it->base_vertex != r.base_vertex || it->start_index != r.start_index ||
++                                    it->engine_count != r.index_count)};
++          bool any = false;
++          for (int i = 0; i < 6; ++i) {
++            w.field_bad[i] += bad[i];
++            any |= bad[i];
++          }
++          if (!any) ++w.v3_exact;
++        }
++      }
++    }
++  }
++  const uint64_t now = GetTickCount64();
++  if (now < w.next_log) return;
++  if (w.next_log) {
++    auto ld = [](std::atomic<uint64_t>& a) { return a.exchange(0, std::memory_order_relaxed); };
++    std::string per, paths;
++    for (uint32_t i = 0; i < kNbClassCount; ++i) {
++      per += std::format(" {} {}/{}/{}", kNbClassName[i], w.draws[i], w.hit[i], w.miss[i]);
++    }
++    for (uint32_t i = 0; i <= REX_NATIVE_PATH_COUNT; ++i) {
++      if (w.path_hist[i]) paths += std::format(" {}:{}", i, w.path_hist[i]);
++    }
++    REXLOG_INFO("NATIVE EXEC draw-meta (EXEC9, 10 s): batches claimed {} root-mismatch {} streams without batch {} "
++                "replaced {} | draws/hit/miss:{} | no batch {} poisoned {} no key {} nested {} (hit {}) tile-control {} "
++                "| hit paths:{} | vs v3 record: compared {} exact {} bad pass {} mesh {} instance {} caller {} path {} "
++                "args {}",
++                ld(rex::gpu::g_native_meta_claim_stat[0]), ld(rex::gpu::g_native_meta_claim_stat[1]),
++                ld(rex::gpu::g_native_meta_claim_stat[2]), ld(rex::gpu::g_native_meta_claim_stat[3]), per,
++                w.no_batch, w.poisoned, w.no_key, w.nested, w.nested_hit, w.tile, paths.empty() ? " none" : paths,
++                w.v3_compared, w.v3_exact, w.field_bad[0], w.field_bad[1], w.field_bad[2], w.field_bad[3],
++                w.field_bad[4], w.field_bad[5]);
++  }
++  w = NativeMetaWindow{};
++  w.next_log = now + 10000;
++}
++
++extern "C" __declspec(dllexport) int RexNativeRendererSubmitDrawMetadataV1Batch(const void* batch,
++                                                                                uint32_t batch_size) {
++  return NativeMetaSubmit(batch, batch_size);
++}
++
++// C linkage export (declared inside the namespace; the name is not mangled).
++extern "C" __declspec(dllexport) int RexNativeRendererSubmitDrawRecordV2(const void* record,
++                                                                          uint32_t record_size) {
++  return NativeBridgeSubmitV2(record, record_size);
++}
++
++// Record v3 (v2 + used float-constant values), verification intake (VERIFY_ONLY v3 records only).
++extern "C" __declspec(dllexport) int RexNativeRendererSubmitDrawRecordV3(const void* record,
++                                                                          uint32_t record_size) {
++  return NativeBridgeSubmitV3(record, record_size);
++}
++
++// Used float-constant group masks of (record VS, record PS, vertex declaration): 1 = published (out_masks[0] VS,
++// out_masks[1] PS; bit g = constants 4g..4g+3), 0 = not published yet.
++// M3b marker record (v3): 1 + nonzero *out_record_id when stored, 0 = not ready (call the original writer).
++extern "C" __declspec(dllexport) int RexNativeRendererSubmitOwnedDrawRecordV3(const void* record,
++                                                                               uint32_t record_size,
++                                                                               uint32_t* out_record_id) {
++  // NATIVE23A2: record v4 (M3 executor: shadow / owned) -> native_m3_exec.inc.
++  if (record && record_size >= 8) {
++    uint32_t version = 0;
++    std::memcpy(&version, static_cast<const uint8_t*>(record) + 4, sizeof(version));
++    if (version == 4) return M3Submit(record, record_size, out_record_id);
++  }
++  return NativeMarkerSubmit(record, record_size, out_record_id);
++}
++
++// NATIVE23A2 M3: masks v2 (float groups + fetch units + SHADOW / OWNABLE flags) of (record VS, PS, vertex declaration).
++// 1 = published, 0 = not (yet), -1 = bad pointer. out is a RexNativeDrawMasksV2 (40 bytes).
++extern "C" __declspec(dllexport) int RexNativeRendererGetDrawMasksV2(uint32_t vs_guest, uint32_t ps_guest,
++                                                                      uint32_t vertex_decl_guest, void* out) {
++  return M3GetMasksExport(vs_guest, ps_guest, vertex_decl_guest, out);
++}
++
++// NATIVE23A2 M3: capabilities of this SDK build (bit 0 = v4 CALL_WORDS shadow intake, bit 1 = OWNED NOP-span execution).
++// The game turns its M3 path off when this export is missing; the dist switches still gate every mode.
++// The M3 executor (native_m3_exec.inc) is not ported to v0.15 yet: no capabilities, so the game keeps M3 off.
++extern "C" __declspec(dllexport) uint32_t RexNativeRendererM3CapsV1() { return 0u; }
++
++// AGENT_NATIVE29A (session 29): batch of v3 / v4 VERIFY_ONLY records ('capture v4-full', 29B), V3Batch framing.
++extern "C" __declspec(dllexport) int RexNativeRendererSubmitDrawRecordsV4Batch(const void* blob, uint32_t bytes,
++                                                                               uint32_t count) {
++  return NativeBridgeSubmitV4Batch(blob, bytes, count);
++}
++// EXEC8 x8c: batch of v3 records (see NativeBridgeSubmitV3Batch), one bridge mutex acquire per batch.
++extern "C" __declspec(dllexport) int RexNativeRendererSubmitDrawRecordsV3Batch(const void* blob, uint32_t bytes,
++                                                                               uint32_t count) {
++  return NativeBridgeSubmitV3Batch(blob, bytes, count);
++}
++
++extern "C" __declspec(dllexport) int RexNativeRendererGetConstantMasks(uint32_t vs_guest, uint32_t ps_guest,
++                                                                        uint32_t vertex_decl_guest,
++                                                                        uint64_t* out_masks,
++                                                                        uint32_t* out_generation) {
++  return NativeBridgeGetMasks(vs_guest, ps_guest, vertex_decl_guest, out_masks, out_generation);
++}
+diff --git a/src/gpu/xenos/native_frame_bridge.h b/src/gpu/xenos/native_frame_bridge.h
+index 51a742b7..ed89646c 100644
+--- a/src/gpu/xenos/native_frame_bridge.h
++++ b/src/gpu/xenos/native_frame_bridge.h
+@@ -303,3 +303,79 @@ static_assert(offsetof(RexNativeDrawMetaRecordV1, packet_end) == 0, "native draw
+ static_assert(offsetof(RexNativeDrawMetaRecordV1, path_id) == 32, "native draw meta v1 ABI changed");
+ static_assert(offsetof(RexNativeDrawMetaRecordV1, reserved1) == 44, "native draw meta v1 ABI changed");
+ #endif
++
++#if defined(__cplusplus)
++#include <atomic>
++#include <memory>
++#include <vector>
++
++#include <rex/memory/stream.h>
++
++namespace rex::gpu {
++class Shader;
++// SDK internal: draw metadata v1 batch bound to one SubmitCommandStream (EXEC9).
++struct NativeMetaBatch {
++  uint64_t kick_epoch = 0;
++  uint32_t stream_base = 0, stream_dwords = 0, flags = 0;
++  bool poisoned = false;
++  std::vector<RexNativeDrawMetaRecordV1> recs;  // sorted by packet_end, no duplicates
++};
++// Submitting thread: set by RexNativeRendererSubmitDrawMetadataV1Batch, claimed by the next SubmitCommandStream.
++extern thread_local std::shared_ptr<NativeMetaBatch> g_native_meta_pending;
++// CP thread: the batch of the stream being executed (nullptr = none).
++extern thread_local const NativeMetaBatch* g_native_meta_active;
++extern std::atomic<bool> g_native_meta_seen;  // any batch was ever submitted
++// Claim counters: 0 claimed, 1 root mismatch (poisoned), 2 stream without batch (after the first batch),
++// 3 batch replaced before a SubmitCommandStream claimed it.
++extern std::atomic<uint64_t> g_native_meta_claim_stat[4];
++// Set by CommandProcessor::ExecutePacketType3Draw right before IssueDraw: GPU address just past the
++// draw packet inside the current indirect buffer, 0 when unknown (primary ring).
++extern thread_local uint32_t g_native_bridge_packet_end;
++// Set together with g_native_bridge_packet_end: INDIRECT_BUFFER nesting depth of that draw packet
++// (0 = top level of the submitted stream).
++extern thread_local uint32_t g_native_bridge_ib_depth;
++// Set together with g_native_bridge_packet_end: the type-3 header dword of that draw packet (bit 0 = predicate).
++extern thread_local uint32_t g_native_bridge_packet_header;
++// SDK internal: handler of M3b marker NOPs (count 2, body REX_NATIVE_MARKER_MAGIC + id); nullptr = plain NOP (the
++// CommandProcessor NOP handler only reads the two words while it is set).
++typedef void (*RexNativeMarkerHook)(uint32_t record_id, uint32_t packet_header);
++extern std::atomic<RexNativeMarkerHook> g_native_marker_hook;
++// M3 executor (native_m3_exec.inc): called for a marker NOP {REX_NATIVE_MARKER_MAGIC, id, body...} of ANY count >= 2
++// whose id has bit 31 set (reader positioned after the id, body_words = count - 2 still in the NOP; the hook may only
++// peek). Returns the number of PM4 dwords (guest byte order) it wrote to out_words; the CP executes them in place of
++// the NOP (inside the same indirect buffer, draw packet addresses reported as unknown).
++typedef uint32_t (*RexM3MarkerHook)(uint32_t record_id, uint32_t packet_header, memory::RingBuffer* reader,
++                                    uint32_t body_words, uint32_t* out_words, uint32_t max_words);
++extern std::atomic<RexM3MarkerHook> g_m3_marker_hook;
++// Owned runs (AGENT_NATIVE30A2 step 2): marker NOP {REX_NATIVE_RUN_MARKER_MAGIC 'NRN4', run_id, n} (count 3) written by
++// the game in place of a run of n record-owned draws (+ their register writes; the game's coalesced restore follows
++// the marker). The backend hook returns the run's steps (register (index, value) pairs = the record's state / used
++// consts / used fetch units, the record's shaders, the DRAW packet in guest byte order with one spare dword). The CP
++// writes each step's differing registers, sets the step's shaders, executes the DRAW packet, and after the run puts
++// back every register it changed and the shaders active at the marker, so the restore that follows yields the
++// original stream's register file. Returns 0 = run unknown (hole: the draws are lost).
++#define REX_NATIVE_RUN_MARKER_MAGIC 0x4E524E34u
++struct RexOwnedRunStep {
++  const uint32_t* pairs;
++  uint32_t pair_count;
++  Shader* vs;
++  Shader* ps;
++  const uint32_t* draw;
++  uint32_t draw_words;
++};
++typedef uint32_t (*RexOwnedRunHook)(uint32_t run_id, uint32_t n, const RexOwnedRunStep** out_steps);
++extern std::atomic<RexOwnedRunHook> g_owned_run_hook;
++extern thread_local bool g_owned_run_executing;
++// SDK internal (verification only): called by CommandProcessor::ExecutePacket after every packet while set
++// (register-write attribution for the bridge's mismatch examples). packet_address = GPU address of the header, 0 if
++// unknown.
++typedef void (*RexNativePacketHook)(uint32_t packet_header, uint32_t packet_address, uint32_t ib_depth);
++extern std::atomic<RexNativePacketHook> g_native_packet_hook;
++// SDK internal (verification only): LOAD_ALU_CONSTANT source words hashed when the stream is submitted (queued-stream
++// scan) and again when the CP executes the packet; per load type 0-4 (ALU, FETCH, BOOL, LOOP, REGISTERS).
++extern std::atomic<bool> g_native_alu_src_check;
++extern std::atomic<uint64_t> g_native_alu_src_checked[5], g_native_alu_src_changed[5], g_native_alu_src_unknown;
++extern std::atomic<uint32_t> g_native_alu_src_example[4][3];  // address, size, type of recently changed loads
++extern std::atomic<uint32_t> g_native_alu_src_example_n;
++}  // namespace rex::gpu
++#endif
+-- 
+2.55.0.windows.5
+

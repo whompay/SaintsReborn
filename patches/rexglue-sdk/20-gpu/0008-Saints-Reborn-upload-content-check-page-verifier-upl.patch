@@ -1,0 +1,1208 @@
+From ea7ba7e477278b4b41d5b4bb23838ef9fa3fe6a7 Mon Sep 17 00:00:00 2001
+From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 20:20:57 -0700
+Subject: [PATCH 08/14] Saints Reborn: upload content check, page verifier,
+ upload batching, CP idle
+
+Step 3e of the renderer bridge port (stage 4).
+
+- CP idle wait: the worker spins briefly, then waits on its event; callers
+  set the event only while it sleeps (pending count and sleeping flag are
+  members). "cp_idle.off" = upstream's 5 ms loop, "cp_idle_spin.txt" = spins.
+- Upload content check: pages are hashed (XXH3) before upload and unchanged
+  ones are not uploaded again ("upload_check.off" turns it off).
+- Partial revalidation at frame end: one 64 KB region in 16 per frame instead
+  of dropping every unwatched page each frame ("verify_every_frame" = stock).
+- Background page verifier thread ("GPU Page Verify"): pages changed without
+  a write fault are invalidated and the watches fire ("bg_verify.off").
+- Upload batching: uploads of one submission go into one deferred-list batch
+  with one transition pair ("upload_batching.off").
+- The page-valid fast path is upstream's (#757); our hook (OnRangesUsed) sits
+  in its early returns. Upstream's exact write invalidation and write-listener
+  fix (#761) are kept. Logs: PERF5 CP idle wait, UPLOADS, BACKGROUND VERIFY,
+  UNTRACKED WRITES.
+---
+ src/gpu/xenos/command_processor.cpp           |  92 ++++-
+ src/gpu/xenos/command_processor.h             |   4 +
+ src/gpu/xenos/d3d12/deferred_command_list.cpp |  27 ++
+ src/gpu/xenos/d3d12/deferred_command_list.h   |  58 +++
+ src/gpu/xenos/d3d12/shared_memory.cpp         | 178 ++++++++
+ src/gpu/xenos/d3d12/shared_memory.h           |  31 ++
+ src/gpu/xenos/shared_memory.cpp               | 389 +++++++++++++++++-
+ src/gpu/xenos/shared_memory.h                 |  81 ++++
+ 8 files changed, 849 insertions(+), 11 deletions(-)
+
+diff --git a/src/gpu/xenos/command_processor.cpp b/src/gpu/xenos/command_processor.cpp
+index cb47a2e1..f975acdc 100644
+--- a/src/gpu/xenos/command_processor.cpp
++++ b/src/gpu/xenos/command_processor.cpp
+@@ -18,6 +18,7 @@
+ #include <condition_variable>
+ #include <cstring>
+ #include <filesystem>
++#include <fstream>
+ #include <functional>
+ #include <memory>
+ #include <mutex>
+@@ -28,6 +29,10 @@
+ 
+ #include <format>
+ 
++#if defined(_M_X64) || defined(__x86_64__)
++#include <immintrin.h>
++#endif
++
+ #include <rex/bit.h>
+ #include <rex/platform/perf.h>
+ #include <rex/logging/log_category.h>
+@@ -172,6 +177,43 @@ bool SwitchFile(const char* name) {
+   return std::filesystem::exists(name, error);
+ }
+ 
++// Idle wait of the command processor thread. Queued command streams arrive thousands of times a
++// second, so the worker spins briefly on atomics before it sleeps on its event, and CallInThread
++// sets the event only while the worker sleeps (a kernel call per queued stream otherwise). Dist
++// file "cp_idle.off": event set on every call and 5 ms waits only; "cp_idle_spin.txt": spin
++// iterations (default 256).
++struct CpIdleConfig {
++  bool old = false;
++  u32 spin = 256;
++};
++
++const CpIdleConfig& GetCpIdleConfig() {
++  static const CpIdleConfig config = [] {
++    CpIdleConfig result;
++    result.old = SwitchFile("cp_idle.off");
++    std::ifstream spin_file("cp_idle_spin.txt");
++    if (spin_file) {
++      u32 spin = 0;
++      spin_file >> spin;
++      result.spin = spin;
++    }
++    REXGPU_INFO("PERF5 CP idle wait: {}",
++                result.old ? std::string("old (cp_idle.off)")
++                           : std::format("spin {} then event", result.spin));
++    return result;
++  }();
++  return config;
++}
++
++// A spin-wait hint for the processor.
++inline void CpuPause() {
++#if defined(_M_X64) || defined(__x86_64__)
++  _mm_pause();
++#elif defined(__aarch64__)
++  __asm__ __volatile__("yield");
++#endif
++}
++
+ // Submission bookkeeping for SubmitCommandStream (there is one command processor).
+ std::atomic<u64> submit_seq{0};
+ std::atomic<u64> done_seq{0};
+@@ -476,12 +518,15 @@ void CommandProcessor::RunPendingFns() {
+       fn = std::move(pending_fns_.front());
+       pending_fns_.pop();
+     }
++    // Saints Reborn: the idle wait reads the count without the lock.
++    pending_count_.fetch_sub(1, std::memory_order_seq_cst);
+     fn();
+   }
+ }
+ 
+ void CommandProcessor::CallInThread(rex::MoveOnlyFunction<void()> fn) {
+-  if (!HasPendingFns() && IsWorkerThread()) {
++  // Saints Reborn: the thread check first, so other threads do not take the lock for it.
++  if (IsWorkerThread() && !HasPendingFns()) {
+     fn();
+     return;
+   }
+@@ -489,7 +534,13 @@ void CommandProcessor::CallInThread(rex::MoveOnlyFunction<void()> fn) {
+     std::lock_guard lock(pending_mutex_);
+     pending_fns_.push(std::move(fn));
+   }
+-  write_ptr_index_event_->Set();
++  // Saints Reborn: wake the worker only while it sleeps (see GetCpIdleConfig). Sequentially
++  // consistent with the worker's store to worker_sleeping_ and load of the count, so either the
++  // worker sees the count or this sees it sleeping.
++  pending_count_.fetch_add(1, std::memory_order_seq_cst);
++  if (GetCpIdleConfig().old || worker_sleeping_.load(std::memory_order_seq_cst)) {
++    write_ptr_index_event_->Set();
++  }
+ }
+ 
+ void CommandProcessor::CallInThreadAndWait(rex::MoveOnlyFunction<void()> fn) {
+@@ -782,13 +833,38 @@ void CommandProcessor::WorkerThreadMain() {
+       const u64 idle_start = rex::Clock::GetHostTickCount();
+ #endif
+       PrepareForWait();
+-      do {
+-        const int wait_time_ms = 5;
+-        rex::platform::Wait(write_ptr_index_event_.get(), true,
+-                            std::chrono::milliseconds(wait_time_ms));
++      const CpIdleConfig& idle_config = GetCpIdleConfig();
++      if (idle_config.old) {
++        do {
++          const int wait_time_ms = 5;
++          rex::platform::Wait(write_ptr_index_event_.get(), true,
++                              std::chrono::milliseconds(wait_time_ms));
++          write_ptr_index = write_ptr_index_.load();
++        } while (worker_running_ && !HasPendingFns() &&
++                 (write_ptr_index == 0xBAADF00D || read_ptr_index_ == write_ptr_index));
++      } else {
++        // Saints Reborn: spin on atomics first, then sleep on the event. CallInThread sets the
++        // event only while worker_sleeping_ is set, so the count is checked again after setting
++        // it; the 5 ms timeout stays as a fallback.
++        auto has_work = [this]() {
++          const u32 write_ptr = write_ptr_index_.load();
++          return !worker_running_ || pending_count_.load(std::memory_order_seq_cst) != 0 ||
++                 (write_ptr != 0xBAADF00D && read_ptr_index_ != write_ptr);
++        };
++        for (u32 i = 0; i < idle_config.spin && !has_work(); ++i) {
++          CpuPause();
++        }
++        while (!has_work()) {
++          worker_sleeping_.store(true, std::memory_order_seq_cst);
++          if (has_work()) {
++            worker_sleeping_.store(false, std::memory_order_seq_cst);
++            break;
++          }
++          rex::platform::Wait(write_ptr_index_event_.get(), true, std::chrono::milliseconds(5));
++          worker_sleeping_.store(false, std::memory_order_seq_cst);
++        }
+         write_ptr_index = write_ptr_index_.load();
+-      } while (worker_running_ && !HasPendingFns() &&
+-               (write_ptr_index == 0xBAADF00D || read_ptr_index_ == write_ptr_index));
++      }
+       ReturnFromWait();
+ #ifdef REXGLUE_ENABLE_PERF_COUNTERS
+       REX_PERF_ADD("cp_idle_us", HostMicrosecondsSince(idle_start));
+diff --git a/src/gpu/xenos/command_processor.h b/src/gpu/xenos/command_processor.h
+index f81332d0..7dcfb0f5 100644
+--- a/src/gpu/xenos/command_processor.h
++++ b/src/gpu/xenos/command_processor.h
+@@ -437,6 +437,10 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
+ 
+   std::mutex pending_mutex_;
+   std::queue<rex::MoveOnlyFunction<void()>> pending_fns_;
++  /** Saints Reborn: functions queued and not yet taken by the worker, read without the lock. */
++  std::atomic<u32> pending_count_{0};
++  /** Saints Reborn: the worker sleeps on write_ptr_index_event_, so CallInThread sets it. */
++  std::atomic<bool> worker_sleeping_{false};
+ 
+   std::vector<u32> me_bin_;
+ 
+diff --git a/src/gpu/xenos/d3d12/deferred_command_list.cpp b/src/gpu/xenos/d3d12/deferred_command_list.cpp
+index 4d5468c3..17ae0615 100644
+--- a/src/gpu/xenos/d3d12/deferred_command_list.cpp
++++ b/src/gpu/xenos/d3d12/deferred_command_list.cpp
+@@ -25,6 +25,7 @@ DeferredCommandList::DeferredCommandList(const D3D12CommandProcessor& command_pr
+ 
+ void DeferredCommandList::Reset() {
+   command_stream_.Clear();
++  upload_batch_count_ = 0;
+ }
+ 
+ void DeferredCommandList::Execute(ID3D12GraphicsCommandList* command_list,
+@@ -293,6 +294,32 @@ void DeferredCommandList::Execute(ID3D12GraphicsCommandList* command_list,
+                                                                sizeof(DebugMarkerHeader));
+         command_list->SetMarker(1, label_name, static_cast<UINT>(args.label_length + 1));
+       } break;
++      case Command::kUploadBatch: {
++        // Saints Reborn: one transition pair around every copy of the batch.
++        const UploadBatch& batch = upload_batches_[*reinterpret_cast<const u32*>(stream)];
++        if (batch.copies.empty()) {
++          break;
++        }
++        const bool transition = batch.state_before != D3D12_RESOURCE_STATE_COPY_DEST;
++        D3D12_RESOURCE_BARRIER barrier = {};
++        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++        barrier.Transition.pResource = batch.dst;
++        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++        if (transition) {
++          barrier.Transition.StateBefore = batch.state_before;
++          barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
++          command_list->ResourceBarrier(1, &barrier);
++        }
++        for (const UploadCopy& copy : batch.copies) {
++          command_list->CopyBufferRegion(batch.dst, copy.dst_offset, copy.src, copy.src_offset,
++                                         copy.num_bytes);
++        }
++        if (transition) {
++          barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
++          barrier.Transition.StateAfter = batch.state_before;
++          command_list->ResourceBarrier(1, &barrier);
++        }
++      } break;
+       default:
+         REX_UNHANDLED_CASE(header.command);
+         break;
+diff --git a/src/gpu/xenos/d3d12/deferred_command_list.h b/src/gpu/xenos/d3d12/deferred_command_list.h
+index 8c8f87c2..41f131e6 100644
+--- a/src/gpu/xenos/d3d12/deferred_command_list.h
++++ b/src/gpu/xenos/d3d12/deferred_command_list.h
+@@ -34,6 +34,46 @@ class DeferredCommandList {
+   void Reset();
+   void Execute(ID3D12GraphicsCommandList* command_list, ID3D12GraphicsCommandList1* command_list_1);
+ 
++  /**
++   * Saints Reborn: starts a batch of buffer uploads at this point of the list, executed inside one
++   * transition of the destination to the copy destination state and back, instead of a transition
++   * pair around each upload.
++   *
++   * @param dst The destination buffer.
++   * @param state_before The state of the destination at this point of the list.
++   * @return The batch index for AddUploadCopy, valid until Reset.
++   */
++  u32 BeginUploadBatch(ID3D12Resource* dst, D3D12_RESOURCE_STATES state_before) {
++    u32 index = static_cast<u32>(upload_batch_count_++);
++    if (index >= upload_batches_.size()) {
++      upload_batches_.emplace_back();
++    }
++    UploadBatch& batch = upload_batches_[index];
++    batch.dst = dst;
++    batch.state_before = state_before;
++    batch.copies.clear();
++    *reinterpret_cast<u32*>(WriteCommand(Command::kUploadBatch, sizeof(u32))) = index;
++    return index;
++  }
++
++  /**
++   * Saints Reborn: adds a copy to a batch from BeginUploadBatch. It runs at the batch's place in
++   * the list; a copy continuing the previous one in both buffers is merged into it.
++   */
++  void AddUploadCopy(u32 batch_index, ID3D12Resource* src, UINT64 src_offset, UINT64 dst_offset,
++                     UINT64 num_bytes) {
++    std::vector<UploadCopy>& copies = upload_batches_[batch_index].copies;
++    if (!copies.empty()) {
++      UploadCopy& last = copies.back();
++      if (last.src == src && last.src_offset + last.num_bytes == src_offset &&
++          last.dst_offset + last.num_bytes == dst_offset) {
++        last.num_bytes += num_bytes;
++        return;
++      }
++    }
++    copies.push_back({src, src_offset, dst_offset, num_bytes});
++  }
++
+   D3D12_RECT* ClearDepthStencilViewAllocatedRects(D3D12_CPU_DESCRIPTOR_HANDLE depth_stencil_view,
+                                                   D3D12_CLEAR_FLAGS clear_flags, FLOAT depth,
+                                                   UINT8 stencil, UINT num_rects) {
+@@ -523,7 +563,25 @@ class DeferredCommandList {
+     kBeginDebugMarker,
+     kEndDebugMarker,
+     kInsertDebugMarker,
++    kUploadBatch,
++  };
++
++  // Saints Reborn: upload batches, kept apart from the stream so copies can be added after later
++  // commands were written.
++  struct UploadCopy {
++    ID3D12Resource* src;
++    UINT64 src_offset;
++    UINT64 dst_offset;
++    UINT64 num_bytes;
++  };
++  struct UploadBatch {
++    ID3D12Resource* dst = nullptr;
++    D3D12_RESOURCE_STATES state_before = D3D12_RESOURCE_STATE_COMMON;
++    std::vector<UploadCopy> copies;
+   };
++  std::vector<UploadBatch> upload_batches_;
++  /** Batches in use since Reset; the vectors of the others are kept for reuse. */
++  size_t upload_batch_count_ = 0;
+ 
+   using Stream = gpu::DeferredStream<Command>;
+   using CommandHeader = Stream::Header;
+diff --git a/src/gpu/xenos/d3d12/shared_memory.cpp b/src/gpu/xenos/d3d12/shared_memory.cpp
+index 74d49c7a..5abff98b 100644
+--- a/src/gpu/xenos/d3d12/shared_memory.cpp
++++ b/src/gpu/xenos/d3d12/shared_memory.cpp
+@@ -9,6 +9,7 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <chrono>
+ #include <cstring>
+ #include <utility>
+ #include <vector>
+@@ -21,6 +22,7 @@
+ #include <rex/platform/perf.h>
+ #include <rex/math.h>
+ #include "gpu/xenos/host/d3d12/d3d12_objects.h"
++#include "gpu/xenos/d3d12/flag_files.h"
+ 
+ namespace rex::gpu::d3d12 {
+ 
+@@ -33,6 +35,9 @@ D3D12SharedMemory::~D3D12SharedMemory() {
+ }
+ 
+ bool D3D12SharedMemory::Initialize() {
++  // Saints Reborn: upload batching is on unless the dist file upload_batching.off exists.
++  upload_batching_ = !RexFlagExistsW(L"upload_batching.off");
++  REXLOG_INFO("Shared memory: upload batching {}", upload_batching_ ? "on" : "off");
+   SetExactWriteInvalidation(command_processor_.GetXenosSettings().exact_write_invalidation.Get());
+   InitializeCommon();
+ 
+@@ -160,6 +165,7 @@ void D3D12SharedMemory::Shutdown(bool from_destructor) {
+ 
+ void D3D12SharedMemory::ClearCache() {
+   SharedMemory::ClearCache();
++  CloseUploadSegment();
+ 
+   upload_buffer_pool_->ClearCache();
+ }
+@@ -174,6 +180,11 @@ void D3D12SharedMemory::BeginSubmission() {
+ }
+ 
+ void D3D12SharedMemory::CommitUAVWritesAndTransitionBuffer(D3D12_RESOURCE_STATES new_state) {
++  // Saints Reborn: GPU writes to the buffer follow, so a new upload segment starts after them.
++  if (new_state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS ||
++      new_state == D3D12_RESOURCE_STATE_COPY_DEST) {
++    CloseUploadSegment();
++  }
+   if (buffer_state_ == new_state) {
+     if (new_state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS && buffer_uav_writes_commit_needed_) {
+       command_processor_.PushUAVBarrier(buffer_);
+@@ -295,11 +306,178 @@ bool D3D12SharedMemory::AllocateSparseHostGPUMemoryRange(u32 offset_allocations,
+   return true;
+ }
+ 
++void D3D12SharedMemory::CloseUploadSegment() {
++  upload_batch_open_ = false;
++  for (u32 block : segment_touched_blocks_) {
++    segment_used_pages_[block] = 0;
++    segment_uploaded_pages_[block] = 0;
++    segment_block_touched_[block] = 0;
++  }
++  segment_touched_blocks_.clear();
++}
++
++void D3D12SharedMemory::MarkSegmentPages(std::vector<u64>& bits, u32 page_first,
++                                         u32 page_count) {
++  if (!page_count) {
++    return;
++  }
++  u32 page_last = page_first + page_count - 1;
++  for (u32 block = page_first >> 6; block <= (page_last >> 6) && block < bits.size(); ++block) {
++    u64 mask = UINT64_MAX;
++    if (block == (page_first >> 6)) {
++      mask &= ~((static_cast<u64>(1) << (page_first & 63)) - 1);
++    }
++    if (block == (page_last >> 6) && (page_last & 63) != 63) {
++      mask &= (static_cast<u64>(1) << ((page_last & 63) + 1)) - 1;
++    }
++    bits[block] |= mask;
++    if (!segment_block_touched_[block]) {
++      segment_block_touched_[block] = 1;
++      segment_touched_blocks_.push_back(block);
++    }
++  }
++}
++
++bool D3D12SharedMemory::SegmentPagesSet(const std::vector<u64>& bits, u32 page_first,
++                                        u32 page_count) const {
++  if (!page_count) {
++    return false;
++  }
++  u32 page_last = page_first + page_count - 1;
++  for (u32 block = page_first >> 6; block <= (page_last >> 6) && block < bits.size(); ++block) {
++    u64 mask = UINT64_MAX;
++    if (block == (page_first >> 6)) {
++      mask &= ~((static_cast<u64>(1) << (page_first & 63)) - 1);
++    }
++    if (block == (page_last >> 6) && (page_last & 63) != 63) {
++      mask &= (static_cast<u64>(1) << ((page_last & 63) + 1)) - 1;
++    }
++    if (bits[block] & mask) {
++      return true;
++    }
++  }
++  return false;
++}
++
++void D3D12SharedMemory::OnRangesUsed(const std::pair<u32, u32>* ranges, size_t count) {
++  if (!upload_batching_ || !upload_batch_open_) {
++    // Reads before the segment's first upload are before its batch anyway.
++    return;
++  }
++  for (size_t i = 0; i < count; ++i) {
++    if (!ranges[i].second) {
++      continue;
++    }
++    u32 page_first = ranges[i].first >> GetPageSizeLog2();
++    u32 page_last = (ranges[i].first + ranges[i].second - 1) >> GetPageSizeLog2();
++    MarkSegmentPages(segment_used_pages_, page_first, page_last - page_first + 1);
++  }
++}
++
++void D3D12SharedMemory::CountUploadAndLogStats() {
++  ++stat_uploads_;
++  // Every 10 s: how many uploads went into how many batches (a batch is one transition pair;
++  // without batching every upload is one).
++  auto now = std::chrono::steady_clock::now();
++  if (stat_since_ == std::chrono::steady_clock::time_point()) {
++    stat_since_ = now;
++  }
++  double seconds = std::chrono::duration<double>(now - stat_since_).count();
++  if (seconds < 10.0) {
++    return;
++  }
++  REXLOG_INFO(
++      "UPLOADS {:.0f}/s in {:.0f} batches/s (batching {}) | content check {}: {:.0f} pages/s "
++      "checked, {:.0f}/s unchanged (not uploaded)",
++      static_cast<double>(stat_uploads_) / seconds, static_cast<double>(stat_batches_) / seconds,
++      upload_batching_ ? "on" : "off", content_check_ ? "on" : "off",
++      static_cast<double>(content_check_pages_) / seconds,
++      static_cast<double>(content_check_skipped_) / seconds);
++  REXLOG_INFO("UNTRACKED WRITES: {:.0f} pages/s changed without a write fault, by 64 KB region:{}",
++              static_cast<double>(content_check_changed_known_) / seconds,
++              TakeUntrackedWriteReport());
++  content_check_pages_ = 0;
++  content_check_skipped_ = 0;
++  content_check_changed_known_ = 0;
++  stat_uploads_ = 0;
++  stat_batches_ = 0;
++  stat_since_ = now;
++}
++
++bool D3D12SharedMemory::UploadRangesBatched(
++    const std::vector<std::pair<u32, u32>>& upload_page_ranges) {
++  if (segment_used_pages_.empty()) {
++    size_t blocks = static_cast<size_t>(((kBufferSize >> GetPageSizeLog2()) + 63) >> 6);
++    segment_used_pages_.assign(blocks, 0);
++    segment_uploaded_pages_.assign(blocks, 0);
++    segment_block_touched_.assign(blocks, 0);
++  }
++  u64 submission = command_processor_.GetCurrentSubmission();
++  if (submission != upload_batch_submission_) {
++    // A new deferred command list: the batch of the old one is gone.
++    CloseUploadSegment();
++    upload_batch_submission_ = submission;
++  }
++  auto& command_list = command_processor_.GetDeferredCommandList();
++  for (auto upload_range : upload_page_ranges) {
++    u32 upload_range_start = upload_range.first;
++    u32 upload_range_length = upload_range.second;
++    if (upload_batch_open_ &&
++        (SegmentPagesSet(segment_used_pages_, upload_range_start, upload_range_length) ||
++         SegmentPagesSet(segment_uploaded_pages_, upload_range_start, upload_range_length))) {
++      // Read or uploaded earlier in this segment: moving this upload before those reads would
++      // change what they see, so a new segment starts here.
++      CloseUploadSegment();
++    }
++    if (!upload_batch_open_) {
++      // Pending barriers go into the list first, so the batch has the buffer's state at its place.
++      command_processor_.SubmitBarriers();
++      upload_batch_index_ = command_list.BeginUploadBatch(buffer_, buffer_state_);
++      ++stat_batches_;
++      upload_batch_open_ = true;
++    }
++    MarkSegmentPages(segment_uploaded_pages_, upload_range_start, upload_range_length);
++    while (upload_range_length != 0) {
++      ID3D12Resource* upload_buffer;
++      size_t upload_buffer_offset, upload_buffer_size;
++      u8* upload_buffer_mapping = upload_buffer_pool_->RequestPartial(
++          command_processor_.GetCurrentSubmission(), upload_range_length << GetPageSizeLog2(),
++          static_cast<size_t>(1) << GetPageSizeLog2(), &upload_buffer, &upload_buffer_offset,
++          &upload_buffer_size, nullptr);
++      if (upload_buffer_mapping == nullptr) {
++        REXGPU_FAIL(false, "Failed to get a shared memory upload buffer");
++      }
++      MarkRangeValid(upload_range_start << GetPageSizeLog2(), static_cast<u32>(upload_buffer_size),
++                     false);
++      const u8* upload_source =
++          GetPhysicalForRead(GetMemory(), upload_range_start << GetPageSizeLog2(),
++                             static_cast<u32>(upload_buffer_size));
++      if (!upload_source) {
++        return false;
++      }
++      std::memcpy(upload_buffer_mapping, upload_source, upload_buffer_size);
++      command_list.AddUploadCopy(upload_batch_index_, upload_buffer,
++                                 static_cast<UINT64>(upload_buffer_offset),
++                                 static_cast<UINT64>(upload_range_start) << GetPageSizeLog2(),
++                                 static_cast<UINT64>(upload_buffer_size));
++      u32 upload_buffer_pages = static_cast<u32>(upload_buffer_size >> GetPageSizeLog2());
++      upload_range_start += upload_buffer_pages;
++      upload_range_length -= upload_buffer_pages;
++    }
++  }
++  return true;
++}
++
+ bool D3D12SharedMemory::UploadRanges(const std::vector<std::pair<u32, u32>>& upload_page_ranges) {
+   REX_PROFILE_SCOPE("gpu");
+   if (upload_page_ranges.empty()) {
+     return true;
+   }
++  // Saints Reborn: upload statistics and batching.
++  CountUploadAndLogStats();
++  if (upload_batching_) {
++    return UploadRangesBatched(upload_page_ranges);
++  }
+   CommitUAVWritesAndTransitionBuffer(D3D12_RESOURCE_STATE_COPY_DEST);
+   command_processor_.SubmitBarriers();
+   auto& command_list = command_processor_.GetDeferredCommandList();
+diff --git a/src/gpu/xenos/d3d12/shared_memory.h b/src/gpu/xenos/d3d12/shared_memory.h
+index 122cf1e5..80e7e713 100644
+--- a/src/gpu/xenos/d3d12/shared_memory.h
++++ b/src/gpu/xenos/d3d12/shared_memory.h
+@@ -12,6 +12,7 @@
+ #pragma once
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <memory>
+ #include <utility>
+ #include <vector>
+@@ -64,6 +65,8 @@ class D3D12SharedMemory : public SharedMemory {
+     if (buffer_state_ == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+       buffer_uav_writes_commit_needed_ = true;
+     }
++    // Saints Reborn: the GPU wrote the buffer, so later uploads cannot move before this point.
++    CloseUploadSegment();
+   }
+ 
+   void WriteRawSRVDescriptor(D3D12_CPU_DESCRIPTOR_HANDLE handle);
+@@ -82,10 +85,38 @@ class D3D12SharedMemory : public SharedMemory {
+   bool AllocateSparseHostGPUMemoryRange(u32 offset_allocations, u32 length_allocations) override;
+ 
+   bool UploadRanges(const std::vector<std::pair<u32, u32>>& upload_page_ranges) override;
++  void OnRangesUsed(const std::pair<u32, u32>* ranges, size_t count) override;
+ 
+  private:
+   D3D12CommandProcessor& command_processor_;
+ 
++  /**
++   * Saints Reborn: upload batching. The uploads of a segment of the command list (between GPU
++   * writes to the buffer) are copied at one place, the segment's first upload, inside one
++   * transition to the copy destination state, instead of a transition there and back around every
++   * upload. A page read or uploaded earlier in the segment starts a new segment, so every draw sees
++   * the data it would see without batching. Off with the dist file upload_batching.off.
++   */
++  bool upload_batching_ = true;
++  bool upload_batch_open_ = false;
++  u32 upload_batch_index_ = 0;
++  u64 upload_batch_submission_ = UINT64_MAX;
++  /** Pages read and pages uploaded in the open segment, one bit per page. */
++  std::vector<u64> segment_used_pages_;
++  std::vector<u64> segment_uploaded_pages_;
++  /** The words of the page bits set in the open segment, for clearing them. */
++  std::vector<u8> segment_block_touched_;
++  std::vector<u32> segment_touched_blocks_;
++  void CloseUploadSegment();
++  void MarkSegmentPages(std::vector<u64>& bits, u32 page_first, u32 page_count);
++  bool SegmentPagesSet(const std::vector<u64>& bits, u32 page_first, u32 page_count) const;
++  bool UploadRangesBatched(const std::vector<std::pair<u32, u32>>& upload_page_ranges);
++  /** Upload statistics, logged every 10 s from UploadRanges. */
++  void CountUploadAndLogStats();
++  u64 stat_uploads_ = 0;
++  u64 stat_batches_ = 0;
++  std::chrono::steady_clock::time_point stat_since_;
++
+   /** The 512 MB tiled buffer. */
+   ID3D12Resource* buffer_ = nullptr;
+   D3D12_GPU_VIRTUAL_ADDRESS buffer_gpu_address_ = 0;
+diff --git a/src/gpu/xenos/shared_memory.cpp b/src/gpu/xenos/shared_memory.cpp
+index 190996d8..bb530b8e 100644
+--- a/src/gpu/xenos/shared_memory.cpp
++++ b/src/gpu/xenos/shared_memory.cpp
+@@ -11,14 +11,22 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <chrono>
+ #include <cstring>
++#include <filesystem>
++#include <format>
+ #include <memory>
++#include <string>
+ #include <utility>
+ 
++#include <xxhash.h>
++
+ #include <rex/assert.h>
+ #include <rex/bit.h>
+ #include <rex/platform/perf.h>
++#include <rex/platform/thread.h>
+ #include <rex/logging/log_category.h>
++#include "gpu/xenos/physical_memory.h"
+ #include "gpu/xenos/shared_memory.h"
+ #include <rex/math.h>
+ #include <rex/memory.h>
+@@ -35,6 +43,45 @@ void StoreBits(u64& bits, u64 value) {
+   std::atomic_ref<u64>(bits).store(value, std::memory_order_relaxed);
+ }
+ 
++// Saints Reborn: dist switch files of the content check and the background verifier, next to the
++// executable.
++bool SwitchFile(const char* name) {
++  std::error_code error;
++  return std::filesystem::exists(name, error);
++}
++
++// Background verification tuning, each off by default and on with its .on file (or with the
++// master file sched_verify.on); a .off file wins:
++//   sched_verify_prio  - the verifier thread runs below normal priority.
++//   sched_verify_batch - one lock per 64-page word instead of one per page.
++//   sched_verify_defer - while the verifier is busy, a frame's slice waits for a later frame (at
++//                        most kMaxDeferredFrames in a row) instead of being invalidated on the GPU
++//                        thread.
++bool SchedVerifyFeature(const char* on_name, const char* off_name) {
++  if (SwitchFile(off_name)) {
++    return false;
++  }
++  return SwitchFile(on_name) || (SwitchFile("sched_verify.on") && !SwitchFile("sched_verify.off"));
++}
++bool SchedVerifyPriorityEnabled() {
++  static const bool enabled = SchedVerifyFeature("sched_verify_prio.on", "sched_verify_prio.off");
++  return enabled;
++}
++bool SchedVerifyBatchEnabled() {
++  static const bool enabled = SchedVerifyFeature("sched_verify_batch.on", "sched_verify_batch.off");
++  return enabled;
++}
++bool SchedVerifyDeferEnabled() {
++  static const bool enabled = SchedVerifyFeature("sched_verify_defer.on", "sched_verify_defer.off");
++  return enabled;
++}
++constexpr u32 kMaxDeferredFrames = 16;
++
++// 64 KB regions seen changing without write faults in Saints Row (dynamic buffers written through
++// a view that was not watched), revalidated every frame from the start.
++constexpr u32 kKnownVolatileRegions[] = {0x0EC80000, 0x0ECC0000, 0x0EF80000, 0x0F240000,
++                                         0x0F440000};
++
+ }  // namespace
+ 
+ SharedMemory::SharedMemory(IPhysicalMemory& memory, IPhysicalWriteWatch& watch)
+@@ -51,8 +98,152 @@ void SharedMemory::InitializeCommon() {
+   system_page_flags_valid_.assign(num_system_page_flags_, 0);
+   system_page_flags_valid_and_gpu_written_.assign(num_system_page_flags_, 0);
+ 
++  // Saints Reborn: content check, partial revalidation at frame end, background verification.
++  page_hashes_.assign(static_cast<size_t>(kBufferSize >> page_size_log2_), 0);
++  page_hash_known_.assign(num_system_page_flags_, 0);
++  content_check_ = !SwitchFile("upload_check.off");
++  verify_every_frame_ = SwitchFile("verify_every_frame");
++  volatile_regions_.assign(static_cast<size_t>(((kBufferSize >> 16) + 63) >> 6), 0);
++  for (u32 address : kKnownVolatileRegions) {
++    MarkVolatileRegion(address >> 16);
++  }
++
+   write_listener_ = write_watch_.AddWriteListener(*this);
+   write_listener_registered_ = true;
++
++  // Saints Reborn: dist file bg_verify.off revalidates on the GPU thread at the next use instead.
++  background_verify_ = content_check_ && !verify_every_frame_ && page_size_log2_ == 12 &&
++                       !SwitchFile("bg_verify.off");
++  if (background_verify_) {
++    verifier_exit_ = false;
++    verifier_busy_ = false;
++    verifier_thread_ = std::thread([this]() { VerifierThreadMain(); });
++  }
++  REXLOG_INFO("Shared memory: background page verification {}", background_verify_ ? "on" : "off");
++}
++
++void SharedMemory::MarkVolatileRegion(u32 region) {
++  std::atomic_ref<u64>(volatile_regions_[region >> 6])
++      .fetch_or(static_cast<u64>(1) << (region & 63), std::memory_order_relaxed);
++}
++
++bool SharedMemory::IsVolatileRegion(u32 region) const {
++  u64 bits = std::atomic_ref<u64>(const_cast<u64&>(volatile_regions_[region >> 6]))
++                 .load(std::memory_order_relaxed);
++  return (bits >> (region & 63)) & 1;
++}
++
++void SharedMemory::VerifierThreadMain() {
++  platform::SetCurrentThreadName("GPU Page Verify");
++  if (SchedVerifyPriorityEnabled()) {
++    platform::SetCurrentThreadPriority(platform::ThreadPriority::kBelowNormal);
++  }
++  const bool batched = SchedVerifyBatchEnabled();
++  std::vector<u64> batch_stored;
++  std::vector<u8> batch_check;
++  const u32 page_size = static_cast<u32>(1) << page_size_log2_;
++  auto last_log = std::chrono::steady_clock::now();
++  std::vector<u32> pages;
++  while (true) {
++    {
++      std::unique_lock lock(verifier_mutex_);
++      verifier_cv_.wait(lock, [this]() { return verifier_exit_ || verifier_busy_; });
++      if (verifier_exit_) {
++        return;
++      }
++      pages.swap(verifier_pages_);
++    }
++    // Batched: the stored hashes of all pages of one 64-page word under one lock (the pages are
++    // ascending). Validity is kept apart because every u64 value is a valid hash.
++    if (batched) {
++      batch_stored.resize(pages.size());
++      batch_check.resize(pages.size());
++      size_t i = 0;
++      while (i < pages.size()) {
++        const u32 word = pages[i] >> 6;
++        auto lock = AcquireLock();
++        const u64 check = system_page_flags_valid_[word] &
++                          ~system_page_flags_valid_and_gpu_written_[word] &
++                          page_hash_known_[word];
++        for (; i < pages.size() && (pages[i] >> 6) == word; ++i) {
++          batch_check[i] = static_cast<u8>((check >> (pages[i] & 63)) & 1);
++          if (batch_check[i]) {
++            batch_stored[i] = page_hashes_[pages[i]];
++          }
++        }
++      }
++    }
++    for (size_t i = 0; i < pages.size(); ++i) {
++      const u32 page = pages[i];
++      const u64 bit = static_cast<u64>(1) << (page & 63);
++      u64 stored = 0;
++      if (batched) {
++        if (!batch_check[i]) {
++          continue;
++        }
++        stored = batch_stored[i];
++      } else {
++        auto lock = AcquireLock();
++        if (!(system_page_flags_valid_[page >> 6] & bit) ||
++            (system_page_flags_valid_and_gpu_written_[page >> 6] & bit) ||
++            !(page_hash_known_[page >> 6] & bit)) {
++          continue;
++        }
++        stored = page_hashes_[page];
++      }
++      const u8* data = GetPhysicalForRead(physical_memory_, page << page_size_log2_, page_size);
++      if (!data) {
++        continue;
++      }
++      const u64 hash = XXH3_64bits(data, page_size);
++      verifier_checked_.fetch_add(1, std::memory_order_relaxed);
++      if (hash == stored) {
++        continue;
++      }
++      // Changed without a write fault: invalidate it as a CPU write would, and revalidate its 64 KB
++      // region every frame from now on. The non-virtual call is safe while the object is being
++      // destroyed (the thread stops in ShutdownCommon).
++      auto lock = AcquireLock();
++      if ((system_page_flags_valid_[page >> 6] & bit) && (page_hash_known_[page >> 6] & bit) &&
++          page_hashes_[page] == stored) {
++        MarkVolatileRegion((page << page_size_log2_) >> 16);
++        verifier_changed_.fetch_add(1, std::memory_order_relaxed);
++        SharedMemory::OnPhysicalWrite(PhysicalRange{page << page_size_log2_, page_size}, true);
++      }
++    }
++    pages.clear();
++    {
++      std::lock_guard lock(verifier_mutex_);
++      verifier_busy_ = false;
++    }
++    const auto now = std::chrono::steady_clock::now();
++    const double seconds = std::chrono::duration<double>(now - last_log).count();
++    if (seconds >= 10.0) {
++      last_log = now;
++      REXLOG_INFO(
++          "BACKGROUND VERIFY: {:.0f} pages/s hashed, {:.1f}/s changed without a fault, {:.1f} "
++          "frames/s fell back (verifier busy), {:.1f} frames/s deferred{}",
++          static_cast<double>(verifier_checked_.exchange(0)) / seconds,
++          static_cast<double>(verifier_changed_.exchange(0)) / seconds,
++          static_cast<double>(verifier_skipped_frames_.exchange(0)) / seconds,
++          static_cast<double>(verifier_deferred_frames_.exchange(0)) / seconds,
++          (SchedVerifyPriorityEnabled() || SchedVerifyBatchEnabled() || SchedVerifyDeferEnabled())
++              ? " (sched_verify)"
++              : "");
++    }
++  }
++}
++
++void SharedMemory::StopVerifier() {
++  if (!verifier_thread_.joinable()) {
++    return;
++  }
++  {
++    std::lock_guard lock(verifier_mutex_);
++    verifier_exit_ = true;
++  }
++  verifier_cv_.notify_all();
++  verifier_thread_.join();
+ }
+ 
+ void SharedMemory::InitializeSparseHostGPUMemory(u32 granularity_log2) {
+@@ -65,6 +256,8 @@ void SharedMemory::InitializeSparseHostGPUMemory(u32 granularity_log2) {
+ }
+ 
+ void SharedMemory::ShutdownCommon() {
++  // Saints Reborn: the verifier reads the page state below.
++  StopVerifier();
+   FireWatches(0, (kBufferSize - 1) >> page_size_log2_, false);
+   REX_ASSERT(global_watches_.empty());
+   // No watches remain, so guest threads cannot reach the pools without the lock.
+@@ -97,6 +290,11 @@ void SharedMemory::ShutdownCommon() {
+   system_page_flags_valid_and_gpu_written_.clear();
+   system_page_flags_valid_and_gpu_written_.shrink_to_fit();
+   num_system_page_flags_ = 0;
++  page_hashes_.clear();
++  page_hashes_.shrink_to_fit();
++  page_hash_known_.clear();
++  page_hash_known_.shrink_to_fit();
++  volatile_regions_.clear();
+ }
+ 
+ void SharedMemory::InvalidateAllPages() {
+@@ -112,8 +310,73 @@ void SharedMemory::InvalidateAllPages() {
+ void SharedMemory::SetSystemPageFlagsValidWithGPUDataWritten() {
+   auto lock = AcquireLock();
+ 
++  // Saints Reborn: with the content check, revalidating a page means hashing it, and a page whose
++  // contents are unchanged is not uploaded again. CPU writes fault anyway, so only the regions seen
++  // changing without a fault are revalidated every frame; the rest in turn, one 64 KB region in 16
++  // per frame (dist file verify_every_4th: one in 4), handed to the background verifier when it is
++  // free. verify_every_frame (or no content check) revalidates every page the CPU uploaded.
++  if (!content_check_ || verify_every_frame_ || volatile_regions_.empty() ||
++      page_size_log2_ != 12) {
++    for (u32 i = 0; i < num_system_page_flags_; ++i) {
++      StoreBits(system_page_flags_valid_[i], system_page_flags_valid_and_gpu_written_[i]);
++    }
++    return;
++  }
++  static const u32 verify_period = SwitchFile("verify_every_4th") ? 4 : 16;
++  // Hand this frame's slice to the verifier when it is free (it invalidates only the pages that
++  // changed); otherwise invalidate the slice here, so nothing goes unchecked, or defer it.
++  std::unique_lock<std::mutex> verifier_lock;
++  bool hand_off = false;
++  bool defer = false;
++  if (background_verify_) {
++    verifier_lock = std::unique_lock<std::mutex>(verifier_mutex_, std::try_to_lock);
++    if (verifier_lock.owns_lock() && !verifier_busy_) {
++      hand_off = true;
++      verifier_pages_.clear();
++      verify_deferred_in_row_ = 0;
++    } else if (SchedVerifyDeferEnabled() && verify_deferred_in_row_ < kMaxDeferredFrames) {
++      // The same slice comes again next frame.
++      defer = true;
++      ++verify_deferred_in_row_;
++      verifier_deferred_frames_.fetch_add(1, std::memory_order_relaxed);
++    } else {
++      verify_deferred_in_row_ = 0;
++      verifier_skipped_frames_.fetch_add(1, std::memory_order_relaxed);
++    }
++  }
++  const u32 phase = (defer ? verify_phase_ : verify_phase_++) % verify_period;
+   for (u32 i = 0; i < num_system_page_flags_; ++i) {
+-    StoreBits(system_page_flags_valid_[i], system_page_flags_valid_and_gpu_written_[i]);
++    u64 invalidate = 0;
++    // 4 KB pages: a word of 64 pages holds four 64 KB regions.
++    for (u32 k = 0; k < 4; ++k) {
++      const u32 region = i * 4 + k;
++      const u64 region_mask = UINT64_C(0xFFFF) << (16 * k);
++      if (IsVolatileRegion(region)) {
++        invalidate |= region_mask;
++      } else if (!defer && (region % verify_period) == phase) {
++        if (hand_off) {
++          // Pages with a known hash go to the verifier; valid pages without one are hashed at
++          // their next use.
++          u64 verify = system_page_flags_valid_[i] & ~system_page_flags_valid_and_gpu_written_[i] &
++                       page_hash_known_[i] & region_mask;
++          invalidate |= region_mask & ~verify;
++          u32 bit_index;
++          while (rex::bit_scan_forward(verify, &bit_index)) {
++            verify &= verify - 1;
++            verifier_pages_.push_back(i * 64 + bit_index);
++          }
++        } else {
++          invalidate |= region_mask;
++        }
++      }
++    }
++    StoreBits(system_page_flags_valid_[i], system_page_flags_valid_and_gpu_written_[i] |
++                                               (system_page_flags_valid_[i] & ~invalidate));
++  }
++  if (hand_off && !verifier_pages_.empty()) {
++    verifier_busy_ = true;
++    verifier_lock.unlock();
++    verifier_cv_.notify_one();
+   }
+ }
+ 
+@@ -388,6 +651,10 @@ void SharedMemory::MarkRangeValid(u32 start, u32 length, bool written_by_gpu) {
+       StoreBits(system_page_flags_valid_[i], system_page_flags_valid_[i] | valid_bits);
+       u64& gpu_written = system_page_flags_valid_and_gpu_written_[i];
+       gpu_written = written_by_gpu ? (gpu_written | valid_bits) : (gpu_written & ~valid_bits);
++      // Saints Reborn: the GPU buffer no longer holds the hashed upload.
++      if (written_by_gpu && !page_hash_known_.empty()) {
++        StoreBits(page_hash_known_[i], page_hash_known_[i] & ~valid_bits);
++      }
+     }
+   }
+ 
+@@ -458,6 +725,7 @@ bool SharedMemory::RequestRanges(const std::pair<u32, u32>* ranges, size_t count
+     }
+   }
+   if (all_valid) {
++    OnRangesUsed(ranges, count);
+     return true;
+   }
+ 
+@@ -561,7 +829,12 @@ bool SharedMemory::UploadMergedRanges(const std::pair<u32, u32>* merged, size_t
+   REX_PROFILE_PLOT("gpu/shared_memory/request_ranges_upload_count",
+                    static_cast<u32>(upload_ranges_.size()));
+ 
++  // Saints Reborn: pages whose contents match their last upload are only marked valid.
++  if (!upload_ranges_.empty() && content_check_ && !page_hashes_.empty()) {
++    FilterUnchangedUploadPages();
++  }
+   if (upload_ranges_.empty()) {
++    OnRangesUsed(merged, merged_count);
+     return true;
+   }
+ 
+@@ -574,7 +847,112 @@ bool SharedMemory::UploadMergedRanges(const std::pair<u32, u32>* merged, size_t
+   REX_PERF_ADD("shared_memory_upload_ranges", static_cast<i64>(upload_ranges_.size()));
+ #endif
+ 
+-  return UploadRanges(upload_ranges_);
++  if (!UploadRanges(upload_ranges_)) {
++    return false;
++  }
++  if (content_check_ && !content_check_new_pages_.empty()) {
++    CommitUploadedPageHashes();
++  }
++  OnRangesUsed(merged, merged_count);
++  return true;
++}
++
++void SharedMemory::FilterUnchangedUploadPages() {
++  const u32 page_size = static_cast<u32>(1) << page_size_log2_;
++  content_check_ranges_.clear();
++  content_check_new_pages_.clear();
++  content_check_new_hashes_.clear();
++  auto append = [this](u32 page_start, u32 page_count) {
++    if (!page_count) {
++      return;
++    }
++    if (!content_check_ranges_.empty()) {
++      std::pair<u32, u32>& last = content_check_ranges_.back();
++      if (last.first + last.second == page_start) {
++        last.second += page_count;
++        return;
++      }
++    }
++    content_check_ranges_.emplace_back(page_start, page_count);
++  };
++  for (const std::pair<u32, u32>& range : upload_ranges_) {
++    const u32 range_end = range.first + range.second;
++    // Mark valid and watch first: a CPU write from here on faults, which invalidates the page again
++    // and forgets its hash, so a page is never skipped because of a hash of data that is gone.
++    MarkRangeValid(range.first << page_size_log2_, range.second << page_size_log2_, false);
++    u32 run_start = UINT32_MAX;
++    for (u32 page = range.first; page < range_end; ++page) {
++      const u8* data = GetPhysicalForRead(physical_memory_, page << page_size_log2_, page_size);
++      const u64 hash = data ? XXH3_64bits(data, page_size) : 0;
++      const u64 known_bits =
++          std::atomic_ref<u64>(page_hash_known_[page >> 6]).load(std::memory_order_acquire);
++      const bool known = data && ((known_bits >> (page & 63)) & 1);
++      ++content_check_pages_;
++      if (known && page_hashes_[page] == hash) {
++        // The GPU buffer already holds exactly these bytes.
++        ++content_check_skipped_;
++        if (run_start != UINT32_MAX) {
++          append(run_start, page - run_start);
++          run_start = UINT32_MAX;
++        }
++        continue;
++      }
++      if (known) {
++        // Changed although no write fault cleared the hash: revalidate its region every frame.
++        ++content_check_changed_known_;
++        const u32 region = (page << page_size_log2_) >> 16;
++        MarkVolatileRegion(region);
++        u32& region_count = content_check_untracked_regions_[region];
++        if (!region_count) {
++          REXLOG_INFO("UNTRACKED page {:08X}: changed without a write fault",
++                      page << page_size_log2_);
++        }
++        ++region_count;
++      }
++      if (run_start == UINT32_MAX) {
++        run_start = page;
++      }
++      content_check_new_pages_.push_back(page);
++      content_check_new_hashes_.push_back(hash);
++    }
++    if (run_start != UINT32_MAX) {
++      append(run_start, range_end - run_start);
++    }
++  }
++  upload_ranges_.swap(content_check_ranges_);
++}
++
++void SharedMemory::CommitUploadedPageHashes() {
++  auto lock = AcquireLock();
++  for (size_t i = 0; i < content_check_new_pages_.size(); ++i) {
++    const u32 page = content_check_new_pages_[i];
++    const u64 bit = static_cast<u64>(1) << (page & 63);
++    // Only when nothing wrote the page since it was watched before hashing: then the uploaded bytes
++    // are the hashed bytes.
++    if ((system_page_flags_valid_[page >> 6] & bit) &&
++        !(system_page_flags_valid_and_gpu_written_[page >> 6] & bit)) {
++      page_hashes_[page] = content_check_new_hashes_[i];
++      StoreBits(page_hash_known_[page >> 6], page_hash_known_[page >> 6] | bit);
++    }
++  }
++  content_check_new_pages_.clear();
++  content_check_new_hashes_.clear();
++}
++
++std::string SharedMemory::TakeUntrackedWriteReport() {
++  std::vector<std::pair<u32, u32>> regions(content_check_untracked_regions_.begin(),
++                                           content_check_untracked_regions_.end());
++  content_check_untracked_regions_.clear();
++  std::sort(regions.begin(), regions.end(),
++            [](const std::pair<u32, u32>& a, const std::pair<u32, u32>& b) {
++              return a.second > b.second;
++            });
++  std::string report;
++  for (size_t i = 0; i < regions.size() && i < 16; ++i) {
++    report += std::format(" {:08X}:{}", regions[i].first << 16, regions[i].second);
++  }
++  report += std::format(" ({} regions)", regions.size());
++  return report;
+ }
+ 
+ bool SharedMemory::RequestRange(u32 start, u32 length) {
+@@ -590,10 +968,11 @@ bool SharedMemory::RequestRange(u32 start, u32 length) {
+   if (!AllocateHostGPUMemory(start, length)) {
+     return false;
+   }
++  const std::pair<u32, u32> range(start, length);
+   if (AreAllPagesValidUnlocked(start, length)) {
++    OnRangesUsed(&range, 1);
+     return true;
+   }
+-  const std::pair<u32, u32> range(start, length);
+   return UploadMergedRanges(&range, 1, 1);
+ }
+ 
+@@ -640,6 +1019,10 @@ PhysicalRange SharedMemory::OnPhysicalWrite(PhysicalRange range, bool exact_rang
+     }
+     StoreBits(system_page_flags_valid_[i], system_page_flags_valid_[i] & ~invalidate_bits);
+     system_page_flags_valid_and_gpu_written_[i] &= ~invalidate_bits;
++    // Saints Reborn: a hash is kept only while nothing wrote the page since its upload.
++    if (!page_hash_known_.empty()) {
++      StoreBits(page_hash_known_[i], page_hash_known_[i] & ~invalidate_bits);
++    }
+   }
+ 
+   FireWatchesLocked(page_first, page_last, false);
+diff --git a/src/gpu/xenos/shared_memory.h b/src/gpu/xenos/shared_memory.h
+index 997865cb..617c0237 100644
+--- a/src/gpu/xenos/shared_memory.h
++++ b/src/gpu/xenos/shared_memory.h
+@@ -11,9 +11,14 @@
+ 
+ #pragma once
+ 
++#include <atomic>
++#include <condition_variable>
+ #include <cstdint>
+ #include <memory>
+ #include <mutex>
++#include <string>
++#include <thread>
++#include <unordered_map>
+ #include <utility>
+ #include <vector>
+ 
+@@ -187,6 +192,31 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
+    */
+   virtual bool UploadRanges(const std::vector<std::pair<u32, u32>>& upload_page_ranges) = 0;
+ 
++  /**
++   * Saints Reborn: called after RequestRange or RequestRanges succeeded, with the ranges the caller
++   * will read (some may be empty).
++   */
++  virtual void OnRangesUsed([[maybe_unused]] const std::pair<u32, u32>* ranges,
++                            [[maybe_unused]] size_t count) {}
++
++  /**
++   * Saints Reborn: content check. Before a page is uploaded again, a hash of its contents is
++   * compared with the hash of what was last uploaded to it (kept only while no CPU write fault and
++   * no GPU write happened since), and an identical page is marked valid without an upload. Off with
++   * the dist file upload_check.off.
++   */
++  bool content_check_ = true;
++  /** Content check statistics, counted on the GPU thread, reset by the implementation's log. */
++  u64 content_check_pages_ = 0;
++  u64 content_check_skipped_ = 0;
++  /** Pages that changed although no CPU write fault was seen. */
++  u64 content_check_changed_known_ = 0;
++  /**
++   * Returns the 64 KB regions where pages changed without a write fault since the last call, most
++   * changes first, and forgets them.
++   */
++  std::string TakeUntrackedWriteReport();
++
+  private:
+   IPhysicalMemory& physical_memory_;
+   IPhysicalWriteWatch& write_watch_;
+@@ -194,6 +224,57 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
+   /** Log2 of the system page size, the invalidation granularity. */
+   u32 page_size_log2_;
+ 
++  // Saints Reborn: content check, partial revalidation at frame end and background verification.
++
++  /**
++   * 64 KB regions whose contents changed without a write fault (learned by the content check),
++   * revalidated every frame. Other pages the CPU uploaded are revalidated every 16th frame,
++   * staggered, relying on write faults in between. Bits are set and read through atomic_ref.
++   */
++  std::vector<u64> volatile_regions_;
++  u32 verify_phase_ = 0;
++  /** Dist file verify_every_frame: every page the CPU uploaded is revalidated every frame. */
++  bool verify_every_frame_ = false;
++  /** Hash of the last uploaded contents of each page. */
++  std::vector<u64> page_hashes_;
++  /**
++   * Pages whose page_hashes_ entry describes the data in the GPU buffer. Cleared under the lock on
++   * CPU write faults and GPU writes, through atomic_ref so the GPU thread can read it without it.
++   */
++  std::vector<u64> page_hash_known_;
++  std::unordered_map<u32, u32> content_check_untracked_regions_;
++  std::vector<std::pair<u32, u32>> content_check_ranges_;
++  std::vector<u32> content_check_new_pages_;
++  std::vector<u64> content_check_new_hashes_;
++  /** Removes the pages whose contents match their known hash from upload_ranges_. */
++  void FilterUnchangedUploadPages();
++  /** Records the hashes of the uploaded pages that nothing wrote since they were hashed. */
++  void CommitUploadedPageHashes();
++  void MarkVolatileRegion(u32 region);
++  bool IsVolatileRegion(u32 region) const;
++
++  /**
++   * The pages due for their periodic revalidation are hashed on a separate thread instead of being
++   * invalidated and hashed by the GPU thread on their next use; only pages that changed are
++   * invalidated. Off with the dist file bg_verify.off.
++   */
++  void VerifierThreadMain();
++  void StopVerifier();
++  bool background_verify_ = false;
++  std::thread verifier_thread_;
++  std::mutex verifier_mutex_;
++  std::condition_variable verifier_cv_;
++  /** Guarded by verifier_mutex_ while the verifier is not busy. */
++  std::vector<u32> verifier_pages_;
++  bool verifier_busy_ = false;
++  bool verifier_exit_ = false;
++  /** Frames in a row whose revalidation was deferred because the verifier was busy. */
++  u32 verify_deferred_in_row_ = 0;
++  std::atomic<u64> verifier_checked_{0};
++  std::atomic<u64> verifier_changed_{0};
++  std::atomic<u64> verifier_skipped_frames_{0};
++  std::atomic<u64> verifier_deferred_frames_{0};
++
+   bool AllocateHostGPUMemory(u32 start, u32 length);
+ 
+   /**
+-- 
+2.55.0.windows.5
+
