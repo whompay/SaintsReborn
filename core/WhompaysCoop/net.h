@@ -29,13 +29,19 @@
 // (tests/net_test.cpp). Pump() runs on the network thread; Send*/Poll on the
 // game thread; a mutex covers the queues.
 #pragma once
-#ifndef WIN32_LEAN_AND_MEAN
+#if defined(_WIN32) && !defined(WIN32_LEAN_AND_MEAN)
 #define WIN32_LEAN_AND_MEAN
 #endif
-#ifndef NOMINMAX
+#if defined(_WIN32) && !defined(NOMINMAX)
 #define NOMINMAX
 #endif
+#ifdef _WIN32
 #include <winsock2.h>
+#else   // (the dedicated server on Linux: only sockaddr_in is used here)
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -72,11 +78,14 @@ constexpr size_t kMaxUnreliableBacklog = 48 * 1024;  // per link: older unreliab
 constexpr uint16_t kRelWindow = 1024;    // reliable messages in flight per link (the receiver holds up to twice that)
 constexpr size_t kMaxRelBacklog = 16384; // reliable messages waiting on one link: past this the link is dropped
 constexpr size_t kMaxName = 32;          // bytes of a player name
+constexpr size_t kMaxPassword = 47;      // bytes of a session password (with the token: one hash block)
+constexpr size_t kMaxReason = 200;       // bytes of a kick's or ban's reason
+constexpr uint64_t kKickHoldMs = 30000;  // a kicked player's joins are refused this long (an older client times out and joins again by itself)
 
 // Session messages (types below kFirstUserType are the session's own).
 enum : uint8_t {
   kJoin = 1,        // client -> host, unreliable, repeated: u8 version, u64 token, name
-  kJoinOk = 2,      // host -> client, reliable: u8 your slot, then u8 count, {u8 slot, u8 len, name}, then u8 the session's player cap (3.0 max_players; part of protocol 13)
+  kJoinOk = 2,      // host -> client, reliable: u8 your slot, then u8 count, {u8 slot, u8 len, name}, then u8 the session's player cap (3.0 max_players; part of protocol 13), then u8 flags (kHostDedicated / kHostPassword; still protocol 13: a client reads the cap and nothing after it, so an older one never sees them)
   kJoinDeny = 3,    // host -> client, unreliable: reason text
   kPeerJoined = 4,  // host -> clients, reliable: u8 slot, name
   kPeerLeft = 5,    // host -> clients, reliable: u8 slot, u8 why (kLeftLeave / kLeftTimedOut; inbox: data[0] why)
@@ -85,12 +94,17 @@ enum : uint8_t {
   kPeerAddr = 8,    // host -> clients, reliable, at a change: {u8 slot, u8 len, address, u32 seniority (0: not in the succession order yet), u64 token hash} for every client (migration)
   kHostMoved = 9,   // (inbox only) the session host left and slot `origin` took over: u8 the old one's slot (its kPeerLeft follows, unless it yielded)
   kRejoined = 10,   // (inbox only) a re-link after a migration: a client's to the new host (origin = the host), or the new host's from a client (origin = that client)
+  kJoinPass = 11,   // client -> host, unreliable, queued right after every kJoin (the same packet) by a client with a password set (SetPassword): u64 PasswordHash(password, the kJoin's token). A host with no password, and an older host, ignore the type
+  kKick = 12,       // host -> one client, unreliable, three packets: the reason text. The client is out of the session (inbox: the host's kPeerLeft, then kJoinDeny with the reason) and doesn't join again by itself. An older client ignores the type: it times out, joins again and is refused (kJoinDeny) for kKickHoldMs
   kFirstUserType = 16,
 };
 // kPeerLeft's reason (review_final_shared H1): the player said it was leaving,
 // or its link was lost (timed out, fell behind, joined again): it may be back
 // in a moment as a new join.
 enum : uint8_t { kLeftLeave = 0, kLeftTimedOut = 1 };
+// kJoinOk's flags: the session host is a dedicated server (no player in slot
+// `origin`, no world of its own); it asks joins for a password.
+enum : uint8_t { kHostDedicated = 1, kHostPassword = 2 };
 
 #pragma pack(push, 1)
 struct PacketHeader {
@@ -113,6 +127,16 @@ static_assert(sizeof(PacketHeader) == 16 && sizeof(MessageHeader) == 10, "wire f
 
 inline bool SeqNewer(uint16_t a, uint16_t b) { return int16_t(uint16_t(a - b)) > 0; }
 
+// A LAN session (Host Co-op (LAN)) answers only these: addresses of the local
+// network (10/8, 172.16/12, 192.168/16), this PC (127/8), link-local
+// (169.254/16), and the virtual LAN apps' (100.64/10 Tailscale and the like,
+// 25/8 Hamachi, 26/8 Radmin VPN). ip: sockaddr_in's s_addr.
+inline bool LanAddress(uint32_t ip) {
+  const uint32_t a = ntohl(ip);
+  return a >> 24 == 10 || a >> 20 == 0xAC1 || a >> 16 == 0xC0A8 || a >> 24 == 127 || a >> 16 == 0xA9FE ||
+         a >> 22 == (100u << 2 | 1) || a >> 24 == 25 || a >> 24 == 26;
+}
+
 // Join attempts of this game, each newer than the last (1..255, wrapping; the
 // host compares them as signed differences). A restarted game starts at a
 // random one; the host then waits for the old link to time out at worst.
@@ -129,7 +153,8 @@ inline uint64_t NewToken() {
   const uint64_t r = (uint64_t(rd()) << 32) ^ rd();
   return r ^ uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()) * 0x9E3779B97F4A7C15ull;
 }
-inline uint64_t TokenHash(uint64_t token) {
+// SHA-256 of up to 55 bytes (one block), its first 8 bytes.
+inline uint64_t HashBlock(const uint8_t* data, size_t n) {
   static const uint32_t k[64] = {
       0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be,
       0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa,
@@ -139,8 +164,9 @@ inline uint64_t TokenHash(uint64_t token) {
       0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
   auto rotr = [](uint32_t x, int n) { return (x >> n) | (x << (32 - n)); };
   uint8_t b[64]{};
-  std::memcpy(b, &token, 8);
-  b[8] = 0x80; b[63] = 64;   // (one block: the 8 bytes, the end bit, the length in bits)
+  n = std::min<size_t>(n, 55);
+  std::memcpy(b, data, n);
+  b[n] = 0x80; b[62] = uint8_t(n * 8 >> 8); b[63] = uint8_t(n * 8);   // (one block: the bytes, the end bit, the length in bits)
   uint32_t w[64];
   for (int i = 0; i < 16; ++i) w[i] = uint32_t(b[4 * i]) << 24 | uint32_t(b[4 * i + 1]) << 16 | uint32_t(b[4 * i + 2]) << 8 | b[4 * i + 3];
   for (int i = 16; i < 64; ++i) {
@@ -156,6 +182,16 @@ inline uint64_t TokenHash(uint64_t token) {
     v[7] = v[6]; v[6] = v[5]; v[5] = v[4]; v[4] = v[3] + t1; v[3] = v[2]; v[2] = v[1]; v[1] = v[0]; v[0] = t1 + t2;
   }
   return uint64_t(h[0] + v[0]) << 32 | (h[1] + v[1]);
+}
+inline uint64_t TokenHash(uint64_t token) { return HashBlock(reinterpret_cast<const uint8_t*>(&token), 8); }
+// What kJoinPass carries: the password hashed with the join's own token (a
+// new one every join attempt), so the password itself never goes to a host,
+// and what one host saw is no use at another.
+inline uint64_t PasswordHash(const std::string& password, uint64_t token) {
+  uint8_t b[8 + kMaxPassword];
+  const size_t n = std::min(password.size(), kMaxPassword);
+  std::memcpy(b, &token, 8); std::memcpy(b + 8, password.data(), n);
+  return HashBlock(b, 8 + n);
 }
 
 struct Received {
@@ -233,6 +269,49 @@ class Session {
   // The session's cap: the host's own; a client, the one its host sent (its
   // own until then, or with a host that sends none).
   int SessionMax() const { std::lock_guard l(m_); return host_ || !host_max_ ? max_players_ : host_max_; }
+  // (Dedicated server) The session host is a server with no player and no
+  // world of its own: it says so in kJoinOk, and a client reads it here
+  // (false with an older host, and until the join is answered).
+  void SetDedicated(bool on) { std::lock_guard l(m_); dedicated_ = on; }
+  bool HostDedicated() const { std::lock_guard l(m_); return host_ ? dedicated_ : (host_flags_ & kHostDedicated) != 0; }
+  // The session's password, at most kMaxPassword bytes (before StartHost /
+  // StartClient or at any time; kept across them). A host with one refuses a
+  // join that doesn't bring it (kJoinDeny); empty: none, and every client
+  // joins as before. A client with one sends kJoinPass with each kJoin. Not
+  // asked of a re-link after a migration (its token is checked instead).
+  void SetPassword(const std::string& p) { std::lock_guard l(m_); password_ = p.substr(0, kMaxPassword); }
+  // A client: its host said it asks for a password (kJoinOk; this game had the right one).
+  bool HostPassword() const { std::lock_guard l(m_); return host_ ? !password_.empty() : (host_flags_ & kHostPassword) != 0; }
+  // The host's ban list, replaced as a whole at any time: a join from a
+  // banned address (ip: IPv4 as sockaddr_in's s_addr, 0 = not by address;
+  // UDP only, Epic's addresses are stand-ins) or under a banned name (ASCII
+  // case ignored; empty = not by name) is refused with the reason. Players
+  // already in stay until Kick.
+  struct Ban { uint32_t ip = 0; std::string name, reason; };
+  void SetBans(std::vector<Ban> bans) { std::lock_guard l(m_); bans_ = std::move(bans); }
+  // Host: takes a player out. It is told why (kKick), the others get its
+  // kPeerLeft (kLeftLeave), and joins from its address under its name are
+  // refused with the reason for kKickHoldMs. False: no such player.
+  bool Kick(int slot, const std::string& reason) {
+    std::lock_guard l(m_);
+    if (!host_ || slot < 0 || slot >= kMaxSlots || slot == my_slot_ || !links_[slot].used) return false;
+    Link& k = links_[slot];
+    const std::string why = "removed from the server" + (reason.empty() ? std::string() : ": " + reason.substr(0, kMaxReason));
+    if (!k.pending) {
+      for (int i = 0; i < 3; ++i) { SendControl(k, kKick, why.data(), uint16_t(why.size()), false); Flush(k, last_now_); }
+      kicked_.push_back({k.addr.sin_addr.s_addr, names_[slot], why, last_now_ + kKickHoldMs});
+    }
+    Drop(slot, ("was kicked" + (reason.empty() ? std::string() : ": " + reason)).c_str(), kLeftLeave);
+    return true;
+  }
+  // Host: where a client is (all zero: no such link).
+  sockaddr_in Address(int slot) const { std::lock_guard l(m_); return host_ && slot >= 0 && slot < kMaxSlots && links_[slot].used && !links_[slot].pending ? links_[slot].addr : sockaddr_in{}; }
+  // The session host is shown every game message a client sends, once, as it
+  // came (reliable ones in order), whoever it is for: a dedicated server
+  // keeps its table of the shared world from them. Called as RelayFilter is:
+  // on the network thread inside Pump, session locked.
+  using RelayTapFn = std::function<void(uint8_t type, uint8_t origin, uint8_t target, const uint8_t* data, uint16_t len, bool reliable)>;
+  void RelayTap(RelayTapFn f) { std::lock_guard l(m_); relay_tap_ = std::move(f); }
 
   // Host: the session's first slot (0), accepts joins. Client: joins the host at `host`.
   void StartHost(const std::string& name) {
@@ -282,6 +361,18 @@ class Session {
   uint64_t HostHeardAt() const { std::lock_guard l(m_); return host_ || !links_[0].used || links_[0].pending ? 0 : links_[0].last_recv; }
   uint8_t MySlot() const { std::lock_guard l(m_); return my_slot_; }
   bool Joined() const { std::lock_guard l(m_); return my_slot_ != kNoSlot; }
+  // (Migration) This game took the session over and still waits for someone to link to it again (below:
+  // with nobody after kRejoinWaitMs it takes its own link for the one that failed and gives the session up).
+  bool AwaitingRelink() const { std::lock_guard l(m_); return host_ && rejoin_wait_ != 0; }
+  // The old session host is known to be gone for good (online: Epic made this game the lobby's owner, which
+  // it does only when the owner left the lobby). A new host with nobody else left stays the host: the last
+  // player of a two-player session keeps the session, and its join code, for whoever joins next.
+  void HostGoneForGood() {
+    std::lock_guard l(m_);
+    if (!host_ || !rejoin_wait_ || rejoined_any_) return;
+    rejoined_any_ = true;
+    Log("the old session host is gone for good: this game stays the session host, with or without the others");
+  }
   bool Present(int slot) const { std::lock_guard l(m_); return slot >= 0 && slot < kMaxSlots && present_[slot]; }
   std::string Name(int slot) const { std::lock_guard l(m_); return slot >= 0 && slot < kMaxSlots ? names_[slot] : std::string(); }
   std::string DenyReason() const { std::lock_guard l(m_); return deny_reason_; }
@@ -402,6 +493,7 @@ class Session {
         j.resize(9); std::memcpy(&j[1], &my_token_, 8);
         j.insert(j.end(), my_name_.begin(), my_name_.end());
         SendControl(k, kJoin, j.data(), uint16_t(j.size()), false);
+        if (!password_.empty()) { const uint64_t ph = PasswordHash(password_, my_token_); SendControl(k, kJoinPass, &ph, 8, false); }
         if (!k.last_recv) k.last_recv = now;  // start the join timeout
       }
       if (pace_ms_ && k.last_send && now - k.last_send < pace_ms_ && !ReliableDue(k, now)) continue;   // (protocol 12: paced)
@@ -483,12 +575,14 @@ class Session {
     oseq_any_.fill(false);
     rank_.fill(0); list_due_.fill(0); token_hash_.fill(0); freed_at_.fill(0); warm_in_.fill(0); left_at_.fill(0); failed_.fill(false);
     inbox_.clear();
-    my_slot_ = kNoSlot; host_slot_ = 0; host_max_ = 0; deny_reason_.clear();
+    my_slot_ = kNoSlot; host_slot_ = 0; host_max_ = 0; host_flags_ = 0; deny_reason_.clear(); kicked_.clear();
     rejoin_wait_ = 0; rejoined_any_ = false; host_left_ = false; host_alive_ = false; host_timed_out_ = false; host_left_to_ = -1; yield_to_ = -1; next_warm_ = 0;
     relink_ = false; migrate_by_host_ = false; next_rank_ = 0; moved_from_ = kNoSlot; lost_host_slot_ = kNoSlot;
   }
   void Log(const std::string& s) { if (log_) log_(s); }
-  bool Migrating() const { return migrate_ || migrate_by_host_; }
+  // (A dedicated server is never replaced by a player's game: when it goes, the session ends. The players
+  // were never given each other's addresses either.)
+  bool Migrating() const { return (migrate_ || migrate_by_host_) && (host_ || !(host_flags_ & kHostDedicated)); }
   static bool SameAddress(const sockaddr_in& a, const sockaddr_in& b) { return a.sin_addr.s_addr == b.sin_addr.s_addr && a.sin_port == b.sin_port; }
   // (Migration) `from` is where slot s was seen (the host's address list):
   // Epic, the same player (stand-ins are per product user ID, which Epic
@@ -748,6 +842,16 @@ class Session {
     send_(b, int(sizeof(b)), from);
     ++stats_.still_with_host; ++stats_.packets_out; stats_.bytes_out += uint32_t(sizeof(b));
   }
+  // The body of the packet's first well-formed message of a type with at least `len` bytes (null: none).
+  static const uint8_t* FindMessage(const uint8_t* d, int n, uint8_t type, uint16_t len) {
+    for (int o = sizeof(PacketHeader); o + int(sizeof(MessageHeader)) <= n;) {
+      MessageHeader h; std::memcpy(&h, d + o, sizeof(h));
+      if (o + int(sizeof(h)) + h.len > n) break;
+      if (h.type == type && h.len >= len) return d + o + sizeof(h);
+      o += int(sizeof(h)) + h.len;
+    }
+    return nullptr;
+  }
   // Host: a packet from an unknown address must carry a join.
   int AcceptJoin(const uint8_t* d, int n, const PacketHeader& ph, const sockaddr_in& from, uint64_t now) {
     if (!IsJoin(d, n)) return -1;
@@ -787,6 +891,22 @@ class Session {
       if (k.used && !k.pending && present_[slot]) return -1;   // (that player is linked: a late copy from another address, or a stranger)
     }
     std::string deny;
+    // Banned, kicked a moment ago, or without the session's password (kJoinPass, in the join's packet).
+    const auto same_name = [&](const std::string& b) {
+      return b.size() == name.size() && std::equal(b.begin(), b.end(), name.begin(), [](char x, char y) { return (x >= 'A' && x <= 'Z' ? x + 32 : x) == (y >= 'A' && y <= 'Z' ? y + 32 : y); });
+    };
+    const uint32_t ip = from.sin_addr.s_addr;
+    for (const Ban& b : bans_)
+      if (deny.empty() && ((b.ip && !addr_in_ && b.ip == ip) || (!b.name.empty() && same_name(b.name)))) deny = "banned from this server" + (b.reason.empty() ? std::string() : ": " + b.reason.substr(0, kMaxReason));
+    kicked_.erase(std::remove_if(kicked_.begin(), kicked_.end(), [&](const Kicked& x) { return now >= x.until; }), kicked_.end());
+    for (const Kicked& x : kicked_) if (deny.empty() && x.ip == ip && x.name == name) deny = x.why;
+    if (deny.empty() && !password_.empty()) {
+      const uint8_t* pass = FindMessage(d, n, kJoinPass, 8);
+      uint64_t got = 0;
+      if (pass) std::memcpy(&got, pass, 8);
+      if (!pass) deny = "this server needs a password";
+      else if (got != PasswordHash(password_, token)) deny = "wrong server password";
+    }
     if (p[0] != kVersion) deny = "different co-op version (host protocol " + std::to_string(kVersion) + ", you " + std::to_string(p[0]) + "; protocol 13 is co-op 3.0 of 2026-10-26 or newer, 12 an earlier 3.0: everyone needs the same)";
     // The lowest free slot; with migration the one freed longest ago (never
     // used first): a player who just left (the old session host too) isn't
@@ -829,6 +949,7 @@ class Session {
         ok.insert(ok.end(), names_[s].begin(), names_[s].begin() + ok.back());
       }
     ok.push_back(uint8_t(max_players_));   // (3.0, protocol 13: the session's cap, after the names)
+    ok.push_back(uint8_t((dedicated_ ? kHostDedicated : 0) | (!password_.empty() ? kHostPassword : 0)));   // (flags, after the cap: an older client doesn't read on)
     SendControl(k, kJoinOk, ok.data(), uint16_t(ok.size()), true);
   }
   // (Migration) Host: every client's address as this game sees it, its
@@ -861,6 +982,7 @@ class Session {
     if (host_) {
       // A client's message: the origin must be that client. Relay it on.
       if (h.origin != link_slot) return;
+      if (relay_tap_) relay_tap_(h.type, h.origin, h.target, p, h.len, (h.flags & 1) != 0);
       if (!(h.flags & 1) && relay_filter_) relay_filter_(h.type, h.origin, kEveryone, p, h.len);   // (protocol 12: noted, also with nobody to pass it to: the sender's position for the tiers of what goes to it)
       if (h.target == kEveryone || (h.target != my_slot_ && h.target < kMaxSlots)) {
         for (int s = 0; s < kMaxSlots; ++s)
@@ -907,6 +1029,7 @@ class Session {
           o += 2 + len;
         }
         host_max_ = o < h.len && p[o] >= 2 && p[o] <= kMaxSlots ? p[o] : 0;   // (3.0: the host's max_players)
+        host_flags_ = o + 1 < h.len ? p[o + 1] : 0;   // (kHost*; none from an older host)
         if (relink) {
           for (int s = 0; s < kMaxSlots; ++s) {
             if (s == my_slot_) continue;
@@ -949,6 +1072,18 @@ class Session {
           host_left_to_ = h.len >= 1 && p[0] < kMaxSlots ? p[0] : -1;
         }
         return;
+      case kKick: {   // (as kLeave: only from a packet that acks one this game sent lately)
+        if (host_ || my_slot_ == kNoSlot || link_slot != 0 || links_[0].pending || !ack_recent_) return;
+        const std::string why(reinterpret_cast<const char*>(p), std::min<size_t>(h.len, kMaxReason + 32));
+        Log("kicked: " + why);
+        const uint8_t was = host_slot_;
+        const sockaddr_in at = links_[0].addr;
+        LoseSession(at, nullptr);   // (the host's kPeerLeft: everyone is gone)
+        links_[0] = Link{};                     // (and no new join, as after kJoinDeny)
+        deny_reason_ = why;
+        inbox_.push_back({was, kJoinDeny, std::vector<uint8_t>(why.begin(), why.end())});
+        return;
+      }
       case kPeerAddr: {
         if (host_) return;
         migrate_by_host_ = true;   // (review_phase4 L9: the session host's setting counts)
@@ -1003,7 +1138,7 @@ class Session {
     for (auto& l : links_) l = Link{};
     present_.fill(false); peer_ok_.fill(false); oseq_any_.fill(false);
     rank_.fill(0); list_due_.fill(0); token_hash_.fill(0); warm_in_.fill(0); left_at_.fill(0); failed_.fill(false);
-    host_ = false; my_slot_ = kNoSlot; host_slot_ = 0; rejoin_wait_ = 0; relink_ = false; migrate_by_host_ = false; yield_to_ = -1; host_alive_ = false; host_timed_out_ = false;
+    host_ = false; my_slot_ = kNoSlot; host_slot_ = 0; host_flags_ = 0; rejoin_wait_ = 0; relink_ = false; migrate_by_host_ = false; yield_to_ = -1; host_alive_ = false; host_timed_out_ = false;
     epoch_ = NextEpoch();   // a new join attempt
     my_token_ = NewToken();
     Link& k = links_[0]; k.used = true; k.addr = addr; k.slot = 0;
@@ -1052,7 +1187,7 @@ class Session {
     if (next < 0) { LoseSession(lost_host_, (std::string("the host ") + why + ", no successor left").c_str()); return; }
     Log("host (slot " + std::to_string(host_slot_) + ") " + why + ": slot " + std::to_string(next) + " is the session host now" + (next == my_slot_ ? " (this game)" : ""));
     for (auto& l : links_) l = Link{};
-    host_slot_ = uint8_t(next); present_[next] = true;
+    host_slot_ = uint8_t(next); present_[next] = true; host_flags_ = 0;   // (the new host's flags come with its kJoinOk)
     relink_ = false;
     ++stats_.host_moves;
     inbox_.push_back({uint8_t(next), kHostMoved, {moved_from_}});
@@ -1145,6 +1280,13 @@ class Session {
   RelayFilterFn relay_filter_;
   uint32_t pace_ms_ = 0;   // (PaceUnreliable)
   int max_players_ = kMaxSlots, host_max_ = 0;   // (MaxPlayers; a client: its host's, 0 not known)
+  bool dedicated_ = false;   // (SetDedicated)
+  uint8_t host_flags_ = 0;   // a client: its host's kJoinOk flags (kHost*)
+  std::string password_;     // (SetPassword)
+  std::vector<Ban> bans_;    // (SetBans)
+  struct Kicked { uint32_t ip; std::string name, why; uint64_t until; };
+  std::vector<Kicked> kicked_;   // host: the players kicked in the last kKickHoldMs
+  RelayTapFn relay_tap_;
   uint8_t epoch_ = 1;      // client: this join attempt
   int flush_start_ = 0;
   std::string my_name_, deny_reason_;

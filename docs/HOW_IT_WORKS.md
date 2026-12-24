@@ -14,11 +14,8 @@ what was changed and why.
 
 ## Recompiler configuration
 
-`config/saintsrow_manifest.toml`:
+`project/saintsrow_manifest.toml` (the build runs the recompiler with it):
 
-- **ABI helpers.** Addresses of the compiler's register save/restore routines,
-  which the recompiler needs in order to translate function prologues and
-  epilogues.
 - **Extra functions.** Nineteen small functions (mostly C++ adjustor thunks and
   virtual-call forwarders) are only reached through vtables, so static analysis
   does not find them. They are listed explicitly; without them, those virtual
@@ -70,7 +67,9 @@ loaded textures in guest memory when the input device or context changes and
 writes the matching version; the GPU texture cache sees the write and uploads
 it. The file contains parts of the game's textures, so it is never distributed:
 `tools/glyphgen` builds it during setup from the player's own packfiles and our
-own pictures (`tools/glyphgen/art.png`).
+own pictures (`tools/glyphgen/art.png`). When a mod replaces one of these
+textures (a HUD reskin), the mod's version is read at start-up and the keyboard
+pictures go on it instead.
 
 Performance: the guest C library's `memset` and `memcpy` run natively; a
 background copy of the game (for example a second window) is limited to 30 FPS;
@@ -82,39 +81,62 @@ starts the game.
 
 ## SDK changes
 
-`patches/rexglue-sdk.patch`:
+The game runs on ReXGlue SDK v0.15.0 with a patch series in
+`patches/rexglue-sdk`, one folder per topic, applied in folder order.
 
-- **Nested indirect buffers.** Indirect buffers were read through a ring buffer
-  exactly as large as the data, so its write position wrapped to zero and every
-  nested buffer executed nothing. Saints Row draws most of its scene through
-  them. The fix gives the reader one spare dword.
-- **Waiting on memory.** When the GPU waits for a value written by a guest
-  interrupt handler, the command processor now runs queued work while waiting,
-  and gives up after a time limit instead of deadlocking.
-- **Robustness.** Nested indirect buffers are limited in depth and skipped when
-  they do not contain plausible GPU commands; unknown or broken packets are
-  skipped instead of aborting the rest of a buffer.
-- **Guest data source.** GPU data written only through the CPU's virtual
-  mapping is read from there when the physical view is empty.
-- **Rendering.** Unbound textures sample as white instead of black; draws
-  without a finished pipeline are skipped; zero-scale viewports and 4-vertex
-  resolve rectangles are handled.
-- **Audio.** Audio client registration no longer holds a global lock while
-  creating the audio driver (which could deadlock) and no longer hands out
-  audio buffers before the client is fully registered.
-- **Occlusion queries** are measured on the GPU with Direct3D 12 queries. The
-  game uses separate memory blocks for the start and end of a query (one pair
-  per screen tile) and reads the results a frame or two later; results are
-  written back as soon as the GPU has finished the work, instead of reporting
-  every query as visible.
-- **Calls to unknown functions** return 0 instead of terminating the program.
-- **Input** is ignored while the window is not focused.
-- **Guest interrupt locks.** Recompiled code that turns interrupts off used to
-  take one process-wide lock (and `mfmsr` locked and unlocked it every time).
-  On the console this only stops the current hardware thread being preempted,
-  and the code it protects already uses atomic reservations, so the lock is now
-  per thread. `REX_GUEST_GLOBAL_LOCK=1` restores the old behaviour.
-- **Packfile read cache.** Repeated reads from the game's read-only packfiles
-  are served from a RAM cache (budget set with `ram_cache_mb.txt`).
-- **Frame pacing.** Guest vertical blanks can follow the frame rate cap, so
-  frame caps above 60 work with the 60 FPS mod.
+- **`00-core`: calls to unknown functions** return 0 and are logged instead of
+  terminating the program.
+- **`10-small`:**
+  - Direct3D 12 upload pages get 64 KiB of padding (a crash with AMD's RADV
+    driver under Proton);
+  - relative shader constant indices are clamped (out-of-range reads);
+  - `XamCreateEnumeratorHandle` gives the title its private block and an empty
+    list (the Marketplace offer check before joining an invite, and the pause
+    menu's Audio Player);
+  - map packs are found in `kernel.marketplace_content_root`;
+  - profile setting loads and saves are logged;
+  - `REX_GPU_PGO` builds the Direct3D 12 driver with profile-guided
+    optimisation.
+- **`20-gpu`: the renderer**, the GPU work v0.10 carried in its own SDK patch,
+  rebuilt on v0.15's GPU code:
+  - queued command streams: the game's command buffers go to the Direct3D 12
+    command processor directly (`SR_GPU_DIRECT_SUBMIT`, on by default) instead
+    of through the emulated ring buffer, replayed on their own thread, which
+    also presents; the syncs, scratch write-back and occlusion queries that
+    path needs;
+  - direct resolves in the render target and texture caches (cube faces,
+    half-pixel fill, fast paths), and GPU copies of guest memory invalidated
+    when the command processor writes it;
+  - upload batching and content checks, white textures for unbound slots,
+    zero viewport scales and small resolves;
+  - the scene post-process, Modern Look, photo capture and the world beams and
+    meshes;
+  - V-Sync at present, apart from the game's vertical blank pacing (the frame
+    rate cap);
+  - the native renderer bridge (a C interface, its verification mode and the
+    M3 executor), off by default;
+  - shader compiler messages without the working folder; the SDK's unit tests
+    build and pass with these patches.
+- **`30-online`: network hooks** let the online layer (`project/src/online`,
+  Xbox Live and System Link over Epic Online Services) see and redirect the
+  game's sockets.
+- **`40-perf`: guest memory commits** skip pages that are already committed.
+- **`50-bigmem`: a second 512 MB physical memory block** (`runtime.physical_ext`)
+  in the guest's 0xC0000000 range. Mode 1, the default, gives it only to the
+  allocations that ask for it: the co-op mod's clothing and bodies for other
+  players. `physical_ext.txt` next to the exe sets the mode (`0` is the
+  console's 512 MB only); `--runtime.physical_ext` overrides it. The Direct3D 12
+  driver reads the block on AMD GPUs; Vulkan, and Direct3D 12 on other GPUs,
+  turn it off for the run. The game's address conversions that know the block
+  come from `[entrypoint.physical_ext]` in `saintsrow_manifest.toml` and
+  `project/src/physical_ext.h`. Its first patch makes `MmQueryStatistics`
+  count the whole 512 MB when the title has no memory budget, as v0.10 did.
+- **`60-mac`: the Mac build:** Objective-C only for a macOS target (so the
+  Windows build also configures on a Mac), packed mip levels copied without a
+  source box, and Modern Look as pixel shaders when no compute shader builds
+  (Wine's shader compiler). Every platform applies them; the two run time
+  changes are taken only under Wine on a Mac.
+
+The game's own overrides of SDK functions (kernel exports, XAM, the online
+layer) are project code: `REX_EXPORT` in `project/src/exports.cpp` and
+`project/src/online`.

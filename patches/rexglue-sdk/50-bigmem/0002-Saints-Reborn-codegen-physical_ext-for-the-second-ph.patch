@@ -1,0 +1,679 @@
+From a5c8c75422b932c4dfcdba7942e4671a9bce4d8c Mon Sep 17 00:00:00 2001
+From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:06:09 -0700
+Subject: [PATCH 2/3] Saints Reborn: codegen [physical_ext] for the second
+ physical block
+
+Port of the v0.10 patch's physical_ext codegen option. The XDK's Direct3D
+converts CPU and GPU addresses inline for 512 MB; with the manifest table
+[physical_ext] the clrlwi/rlwinm/addis builders emit those conversions for
+the runtime's second 512 MB physical block (REX_PHYS_EXT, the 0xA0000000
+view). Sites are classified at emission from the instruction words, not by
+rewriting text afterwards, and the writer checks the expected counts: a
+title that uses the block without its conversions hangs.
+
+The library also converts GPU to CPU as a subtraction, lis rX,0x4000 (or
+0x4100) and later subf rD,rX,rGPU. v0.10 never ran those (the project's
+direct-submit hooks replace them); without the hooks they sent first-block
+addresses to 0xC0000000, the second block. Inside the Direct3D range a lis
+whose register a subf subtracts within 60 instructions is emitted as
+0x60000000.
+
+Code generated with the table carries a physical_ext codegen flag in its
+PPCImage, so the runtime can refuse runtime.physical_ext on a build whose
+conversions are for 512 MB.
+---
+ docs/site/pages/reference/manifest.md     |  24 +++
+ include/rex/ppc/image.h                   |   5 +
+ resources/templates/codegen/init_cpp.inja |   1 +
+ resources/templates/codegen/pch_h.inja    |   9 ++
+ src/codegen/CMakeLists.txt                |   1 +
+ src/codegen/builder/arithmetic.cpp        |   4 +
+ src/codegen/builder/logical.cpp           |   7 +
+ src/codegen/builder/memory.cpp            |   4 +
+ src/codegen/codegen_writer.cpp            |  29 ++++
+ src/codegen/config.cpp                    |  16 ++
+ src/codegen/config.h                      |  18 +++
+ src/codegen/config_keys.cpp               |  11 ++
+ src/codegen/function_types.h              |   4 +
+ src/codegen/manifest.cpp                  |   3 +-
+ src/codegen/physical_ext.cpp              | 173 ++++++++++++++++++++++
+ src/codegen/physical_ext.h                |  56 +++++++
+ 16 files changed, 364 insertions(+), 1 deletion(-)
+ create mode 100644 src/codegen/physical_ext.cpp
+ create mode 100644 src/codegen/physical_ext.h
+
+diff --git a/docs/site/pages/reference/manifest.md b/docs/site/pages/reference/manifest.md
+index cb377918..9058d5f4 100644
+--- a/docs/site/pages/reference/manifest.md
++++ b/docs/site/pages/reference/manifest.md
+@@ -294,6 +294,30 @@ Declares memory accesses to the GPU and APU registers that codegen cannot find b
+ - `[mmio.gpu]` and `[mmio.apu]` each take `read` and `write` arrays of the addresses of the load and store instructions.
+ - An address can appear only once in all of `[mmio]`.
+ 
++### `[physical_ext]`
++
++Makes the title's own address conversions work with the second 512 MiB physical block that `runtime.physical_ext` turns on. See [Second Physical Block](../runtime/memory.md#second-physical-block).
++
++The XDK's Direct3D, which a title links in, converts between CPU and GPU addresses inline and keeps 29 bits. With this table, codegen emits those conversions so that an address in the second block keeps its place above 512 MiB, and converts GPU addresses back through `0xA0000000`.
++
++```toml
++[physical_ext]
++d3d_start = 0x825C8000
++d3d_end = 0x825E6000
++rewrites = 224
++left = 21
++```
++
++| Key | Meaning |
++| --- | --- |
++| `d3d_start`, `d3d_end` | The address range of the Direct3D library in the title. A 29 bit mask (`clrlwi rA,rS,3` or `rlwinm rA,rS,0,3,N`) in a function that starts in the range is a conversion. Outside it, a mask is a conversion when the conversion's `addi rX,rY,512` and `rlwinm rX,rY,0,19,19` are within 14 instructions. Every `addis rA,rS,-16384` and `addis rA,rS,-16640` is a conversion back, and so is a `lis rX,0x4000` or `lis rX,0x4100` in the range whose value is subtracted by a `subf` (GPU address minus 0x40000000 is plus 0xC0000000). |
++| `rewrites` | The number of conversions codegen must find. 0 for no check. |
++| `left` | The number of other 29 bit masks it must leave as they are. 0 for no check. |
++
++- Codegen fails when it finds other numbers. A title that uses the second block hangs without its conversions, so check the sites after a title or SDK update before you change the counts.
++- With `runtime.physical_ext` at 0 the code runs, but it is not the code the title shipped with: GPU addresses convert back to `0xA0000000` view pointers instead of `0xC0000000` ones, and a GPU address at `0x20000000` or above converts differently. Test a title at 0 with its table too.
++- In a manifest with variants, `[physical_ext]` goes into the files that a variant includes.
++
+ ## Includes
+ 
+ `includes` merges other TOML files into a binary table, into the shared layer or into another included file. This way several binaries, or several projects, can share one set of entries.
+diff --git a/include/rex/ppc/image.h b/include/rex/ppc/image.h
+index 70ec0ebe..0ee8cc76 100644
+--- a/include/rex/ppc/image.h
++++ b/include/rex/ppc/image.h
+@@ -65,6 +65,11 @@ struct PPCCodegenFlags {
+   bool non_argument_as_local = false;
+   /** Keeps r14 and above, f14 and above and the high vector registers in locals. */
+   bool non_volatile_as_local = false;
++  /**
++   * The title's address conversions were emitted for the second physical block, manifest table
++   * `[physical_ext]`. The runtime refuses `runtime.physical_ext` for code without it.
++   */
++  bool physical_ext = false;
+ };
+ 
+ /**
+diff --git a/resources/templates/codegen/init_cpp.inja b/resources/templates/codegen/init_cpp.inja
+index 3ae3b41a..a9a06b32 100644
+--- a/resources/templates/codegen/init_cpp.inja
++++ b/resources/templates/codegen/init_cpp.inja
+@@ -29,6 +29,7 @@ const rex::ppc::PPCImage {{ image_name }} = {
+         .cr_as_local = {{ config_flags.cr_as_local }},
+         .non_argument_as_local = {{ config_flags.non_argument_as_local }},
+         .non_volatile_as_local = {{ config_flags.non_volatile_as_local }},
++        .physical_ext = {{ config_flags.physical_ext }},
+     },
+     .recompiled_code = [] { return REX_RECOMPILED_CODE(); },
+     .call_usage = {{ call_usage_name }},
+diff --git a/resources/templates/codegen/pch_h.inja b/resources/templates/codegen/pch_h.inja
+index bb8ee98f..c3d29360 100644
+--- a/resources/templates/codegen/pch_h.inja
++++ b/resources/templates/codegen/pch_h.inja
+@@ -107,6 +107,15 @@ extern const rex::ppc::PPCCallUsage kPPCCallUsage[];{% endif %}
+ 
+ #define REX_RAW_ADDR(x) (base + static_cast<u32>(x) + REX_PHYS_HOST_OFFSET(x))
+ 
++// [physical_ext]: the CPU to GPU address conversion of the title's Direct3D library with the
++// runtime's second 512 MiB physical block, guest 0xC0000000 to 0xDFFFFFFF = physical 0x20000000 to
++// 0x3FFFFFFF. A physical address of that block stays, every other address keeps its low 29 bits.
++#define REX_PHYS_EXT(a)                                              \
++  (static_cast<u32>(a) - 0xC0000000u < 0x20000000u                   \
++       ? static_cast<u32>(a) - 0xA0000000u                           \
++       : (static_cast<u32>(a) - 0x20000000u < 0x20000000u ? static_cast<u32>(a) \
++                                                           : static_cast<u32>(a) & 0x1FFFFFFFu))
++
+ #define REX_LOAD_U8(x) \
+   (*reinterpret_cast<volatile u8*>(base + static_cast<u32>(x) + REX_PHYS_HOST_OFFSET(x)))
+ #define REX_LOAD_U16(x) \
+diff --git a/src/codegen/CMakeLists.txt b/src/codegen/CMakeLists.txt
+index 78fdb5f0..16ba9316 100644
+--- a/src/codegen/CMakeLists.txt
++++ b/src/codegen/CMakeLists.txt
+@@ -16,6 +16,7 @@ set(CODEGEN_CORE_SOURCES
+     binary_view.cpp
+     instruction_dispatch.cpp
+     mmio_analysis.cpp
++    physical_ext.cpp
+     stack_forwarding.cpp
+     module_stub.cpp
+     codegen_context.cpp
+diff --git a/src/codegen/builder/arithmetic.cpp b/src/codegen/builder/arithmetic.cpp
+index b97be853..7d9c672a 100644
+--- a/src/codegen/builder/arithmetic.cpp
++++ b/src/codegen/builder/arithmetic.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "builder_context.h"
+ #include "builder.h"
++#include "physical_ext.h"
+ 
+ #include <dis-asm.h>
+ #include <ppc-inst.h>
+@@ -58,6 +59,9 @@ bool Build<PPC_INST_ADDIC>(BuilderContext& ctx) {
+ 
+ template <>
+ bool Build<PPC_INST_ADDIS>(BuilderContext& ctx) {
++  if (EmitPhysicalExt(ctx)) {
++    return true;
++  }
+   ctx.Print("\t{}.s64 = ", ctx.R(ctx.insn.operands[0]));
+   if (ctx.insn.operands[1] != 0)
+     ctx.Print("{}.s64 + ", ctx.R(ctx.insn.operands[1]));
+diff --git a/src/codegen/builder/logical.cpp b/src/codegen/builder/logical.cpp
+index 01e90151..b63f3310 100644
+--- a/src/codegen/builder/logical.cpp
++++ b/src/codegen/builder/logical.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "builder_context.h"
+ #include "builder.h"
++#include "physical_ext.h"
+ 
+ #include <format>
+ #include <string_view>
+@@ -229,6 +230,9 @@ bool Build<PPC_INST_EXTSW>(BuilderContext& ctx) {
+ 
+ template <>
+ bool Build<PPC_INST_CLRLWI>(BuilderContext& ctx) {
++  if (EmitPhysicalExt(ctx)) {
++    return true;
++  }
+   ctx.Println("\t{}.u64 = {}.u32 & 0x{:X};", ctx.R(ctx.insn.operands[0]),
+               ctx.R(ctx.insn.operands[1]), (1ull << (32 - ctx.insn.operands[2])) - 1);
+   EmitRecordFormCompare(ctx);
+@@ -319,6 +323,9 @@ bool Build<PPC_INST_RLWIMI>(BuilderContext& ctx) {
+ 
+ template <>
+ bool Build<PPC_INST_RLWINM>(BuilderContext& ctx) {
++  if (EmitPhysicalExt(ctx)) {
++    return true;
++  }
+   ctx.Println("\t{}.u64 = __builtin_rotateleft64({}.u32 | ({}.u64 << 32), {}) & 0x{:X};",
+               ctx.R(ctx.insn.operands[0]), ctx.R(ctx.insn.operands[1]), ctx.R(ctx.insn.operands[1]),
+               ctx.insn.operands[2],
+diff --git a/src/codegen/builder/memory.cpp b/src/codegen/builder/memory.cpp
+index 6b2949f8..601979ca 100644
+--- a/src/codegen/builder/memory.cpp
++++ b/src/codegen/builder/memory.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "builder_context.h"
+ #include "builder.h"
++#include "physical_ext.h"
+ #include "ppc/opcode.h"
+ 
+ #include <dis-asm.h>
+@@ -142,6 +143,9 @@ bool Build<PPC_INST_LI>(BuilderContext& ctx) {
+ 
+ template <>
+ bool Build<PPC_INST_LIS>(BuilderContext& ctx) {
++  if (EmitPhysicalExt(ctx)) {
++    return true;
++  }
+   ctx.Println("\t{}.s64 = {};", ctx.R(ctx.insn.operands[0]),
+               static_cast<i32>(static_cast<u32>(ctx.insn.operands[1]) << 16));
+   return true;
+diff --git a/src/codegen/codegen_writer.cpp b/src/codegen/codegen_writer.cpp
+index 9378bc08..50251e41 100644
+--- a/src/codegen/codegen_writer.cpp
++++ b/src/codegen/codegen_writer.cpp
+@@ -6,8 +6,10 @@
+ #include <exception>
+ #include <filesystem>
+ #include <iterator>
++#include <map>
+ #include <mutex>
+ #include <optional>
++#include <ranges>
+ #include <span>
+ #include <stdexcept>
+ #include <string>
+@@ -29,6 +31,7 @@
+ 
+ #include "file_io.h"
+ #include "mmio_analysis.h"
++#include "physical_ext.h"
+ #include "template_render.h"
+ 
+ namespace {
+@@ -126,6 +129,7 @@ nlohmann::json BuildTemplateData(const rex::codegen::CodegenContext& ctx,
+       {"cr_as_local", cfg.cr_registers_as_local_variables},
+       {"non_argument_as_local", cfg.non_argument_registers_as_local_variables},
+       {"non_volatile_as_local", cfg.non_volatile_registers_as_local_variables},
++      {"physical_ext", cfg.physical_ext.IsEnabled()},
+   };
+ 
+   return {
+@@ -431,6 +435,7 @@ bool CodegenWriter::Write(bool force, u32 threads) {
+   std::vector<FunctionSize> sizes(count);
+   std::vector<std::unordered_set<std::string>> references(count);
+   std::vector<std::vector<MMIOReportSite>> function_sites(count);
++  std::vector<std::vector<PhysicalExtSite>> physical_ext_sites(count);
+   const size_t workers =
+       std::min<size_t>(threads != 0 ? threads : std::max(1u, std::thread::hardware_concurrency()),
+                        std::max<size_t>(count, 1));
+@@ -451,6 +456,7 @@ bool CodegenWriter::Write(bool force, u32 threads) {
+       for (size_t i = next.fetch_add(1); i < count; i = next.fetch_add(1)) {
+         local.referenced = &references[i];
+         local.mmio_sites = &function_sites[i];
++        local.physical_ext_sites = &physical_ext_sites[i];
+         std::string code = functions[i]->EmitCpp(local);
+         if (code.size() > max_file_bytes) {
+           REXCG_WARN("Function 0x{:08X} is {} bytes, exceeds max_file_size_bytes ({})",
+@@ -475,6 +481,29 @@ bool CodegenWriter::Write(bool force, u32 threads) {
+   if (failure)
+     throw std::runtime_error(*failure);
+ 
++  if (const PhysicalExtConfig& physical_ext = GetConfig().physical_ext; physical_ext.IsEnabled()) {
++    std::map<u32, PhysicalExtKind> classified;
++    for (const auto& sites : physical_ext_sites) {
++      for (const PhysicalExtSite& site : sites) {
++        classified.emplace(site.address, site.kind);
++      }
++    }
++    const auto rewrites = static_cast<u32>(std::ranges::count(
++        classified | std::views::values, PhysicalExtKind::kRewrite));
++    const auto left = static_cast<u32>(classified.size()) - rewrites;
++    REXCG_INFO("[physical_ext] {} address conversions emitted for the second physical block, {} "
++               "other 29 bit masks left as they are",
++               rewrites, left);
++    if ((physical_ext.rewrites && rewrites != physical_ext.rewrites) ||
++        (physical_ext.left && left != physical_ext.left)) {
++      REXCG_FAIL(false,
++                 "[physical_ext] expects {} conversions and {} masks left. The title or the "
++                 "recompiler changed: check the sites before changing the counts, a title that "
++                 "uses the second block without its conversions hangs",
++                 physical_ext.rewrites, physical_ext.left);
++    }
++  }
++
+   std::vector<MMIOReportSite> mmio_sites;
+   for (auto& sites : function_sites)
+     mmio_sites.insert(mmio_sites.end(), std::make_move_iterator(sites.begin()),
+diff --git a/src/codegen/config.cpp b/src/codegen/config.cpp
+index f5037988..27b6db84 100644
+--- a/src/codegen/config.cpp
++++ b/src/codegen/config.cpp
+@@ -203,6 +203,21 @@ bool ApplyTOML(const toml::table& root, RecompilerConfig& cfg, const std::string
+     }
+   }
+ 
++  if (auto* physical_ext_table = root["physical_ext"].as_table()) {
++    auto& pe = cfg.physical_ext;
++    const std::pair<const char*, u32*> keys[] = {
++        {"d3d_start", &pe.d3d_start},
++        {"d3d_end", &pe.d3d_end},
++        {"rewrites", &pe.rewrites},
++        {"left", &pe.left},
++    };
++    for (const auto& [key, field] : keys) {
++      if (auto v = (*physical_ext_table)[key].value<i64>()) {
++        MergeScalar(*field, static_cast<u32>(*v), key);
++      }
++    }
++  }
++
+   if (auto* addresses_table = root["addresses"].as_table()) {
+     for (const auto& [name, val] : *addresses_table) {
+       const std::string key(name.str());
+@@ -584,6 +599,7 @@ void RecompilerConfig::ClearAddressEntries() {
+   exception_handler_func_hints.clear();
+   named_addresses.clear();
+   named_address_errors.clear();
++  physical_ext = {};
+ }
+ 
+ namespace {
+diff --git a/src/codegen/config.h b/src/codegen/config.h
+index 67c9a6ee..43ff315b 100644
+--- a/src/codegen/config.h
++++ b/src/codegen/config.h
+@@ -111,6 +111,22 @@ struct VectorMathConfig {
+   VectorMath frsqrte = VectorMath::kFast;
+ };
+ 
++/**
++ * TOML table `[physical_ext]`. With a Direct3D range, the title's inline conversions between CPU
++ * and GPU addresses are emitted for the runtime's second 512 MiB physical block, which
++ * `runtime.physical_ext` turns on. The counts make codegen fail when it finds other numbers, since a
++ * title that uses the block without the conversions hangs.
++ */
++struct PhysicalExtConfig {
++  u32 d3d_start = 0; /**< `d3d_start`: first address of the Direct3D library in the title. */
++  u32 d3d_end = 0;   /**< `d3d_end`: the address after it. */
++  u32 rewrites = 0;  /**< `rewrites`: conversions codegen must find, 0 for no check. */
++  u32 left = 0;      /**< `left`: 29 bit masks it must leave as they are, 0 for no check. */
++
++  /** True when the table gives a Direct3D range. */
++  bool IsEnabled() const { return d3d_end > d3d_start; }
++};
++
+ /** Settings that control how a binary is analyzed and emitted, loaded from TOML. */
+ struct RecompilerConfig {
+   RecompilerConfig() = default;
+@@ -201,6 +217,8 @@ struct RecompilerConfig {
+ 
+   VectorMathConfig vector_math; /**< TOML table `[vector_math]`. */
+ 
++  PhysicalExtConfig physical_ext; /**< TOML table `[physical_ext]`. */
++
+   /**
+    * Overrides the DLL module flag. When unset the orchestrator infers it from the module
+    * position in the manifest, with the entrypoint false and modules true.
+diff --git a/src/codegen/config_keys.cpp b/src/codegen/config_keys.cpp
+index b4834868..5b51158e 100644
+--- a/src/codegen/config_keys.cpp
++++ b/src/codegen/config_keys.cpp
+@@ -55,6 +55,7 @@ constexpr std::array kBinaryKeys = {
+     KeySpec{"mmio", Type::kTable},
+     KeySpec{"addresses", Type::kTable},
+     KeySpec{"vector_math", Type::kTable},
++    KeySpec{"physical_ext", Type::kTable},
+ };
+ 
+ constexpr std::array kVectorMathKeys = {
+@@ -65,6 +66,13 @@ constexpr std::array kVectorMathKeys = {
+     KeySpec{"frsqrte", Type::kString},
+ };
+ 
++constexpr std::array kPhysicalExtKeys = {
++    KeySpec{"d3d_start", Type::kInteger},
++    KeySpec{"d3d_end", Type::kInteger},
++    KeySpec{"rewrites", Type::kInteger},
++    KeySpec{"left", Type::kInteger},
++};
++
+ constexpr std::array kAnalysisKeys = {
+     KeySpec{"exception_handler_funcs", Type::kArray},
+ };
+@@ -189,6 +197,9 @@ void CheckConfigKeys(const toml::table& root, std::string_view source,
+   if (const auto* vector_math = root["vector_math"].as_table()) {
+     CheckTable(*vector_math, kVectorMathKeys, "vector_math", source, warnings);
+   }
++  if (const auto* physical_ext = root["physical_ext"].as_table()) {
++    CheckTable(*physical_ext, kPhysicalExtKeys, "physical_ext", source, warnings);
++  }
+   if (const auto* shim = root["shim"].as_table()) {
+     for (const auto& [name, node] : *shim) {
+       if (!node.is_integer()) {
+diff --git a/src/codegen/function_types.h b/src/codegen/function_types.h
+index 66f1d3f8..46c854a7 100644
+--- a/src/codegen/function_types.h
++++ b/src/codegen/function_types.h
+@@ -38,6 +38,7 @@ class BinaryView;
+ struct RecompilerConfig;
+ struct Limits;
+ struct MMIOReportSite;
++struct PhysicalExtSite;
+ 
+ /**
+  * Context passed to FunctionNode::EmitCpp() and BuilderContext. Holds non owning
+@@ -60,6 +61,9 @@ struct EmitContext {
+   /** Every classified MMIO site of the emitted functions, for the codegen report. */
+   std::vector<MMIOReportSite>* mmio_sites = nullptr;
+ 
++  /** Every address conversion the [physical_ext] table classified, for its counts. */
++  std::vector<PhysicalExtSite>* physical_ext_sites = nullptr;
++
+   /** Adds a function name to the referenced set, or does nothing when referenced is null. */
+   void Reference(std::string_view name) const {
+     if (referenced)
+diff --git a/src/codegen/manifest.cpp b/src/codegen/manifest.cpp
+index b5047e11..f7b7cab7 100644
+--- a/src/codegen/manifest.cpp
++++ b/src/codegen/manifest.cpp
+@@ -77,7 +77,8 @@ constexpr std::array kAddressKeys = {"functions",
+                                      "longjmp_address",
+                                      "function_table_base",
+                                      "addresses",
+-                                     "mmio"};
++                                     "mmio",
++                                     "physical_ext"};
+ 
+ bool LoadBinaryConfig(const toml::table& tbl, const std::filesystem::path& base_dir,
+                       std::string_view project_name, const RecompilerConfig& shared,
+diff --git a/src/codegen/physical_ext.cpp b/src/codegen/physical_ext.cpp
+new file mode 100644
+index 00000000..fb06ab97
+--- /dev/null
++++ b/src/codegen/physical_ext.cpp
+@@ -0,0 +1,173 @@
++/**
++ * @file        codegen/physical_ext.cpp
++ * @brief       Address conversions of a title's Direct3D library for the second physical block
++ *
++ * @copyright   Copyright (c) 2026 Saints Reborn contributors
++ *              All rights reserved.
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++
++#include "physical_ext.h"
++
++#include <algorithm>
++#include <bit>
++#include <cstring>
++
++#include <string_view>
++
++#include "binary_view.h"
++#include "builder/builder_context.h"
++#include "function_node.h"
++#include "ppc/disasm.h"
++
++namespace rex::codegen {
++
++namespace {
++
++/** Instructions either side of a mask that count as next to it. */
++constexpr u32 kNear = 14;
++
++/** Instructions after a lis that are followed to the subtraction it feeds. */
++constexpr u32 kTrace = 60;
++
++constexpr u32 kOpcodeAddi = 14;
++constexpr u32 kOpcodeAddis = 15;
++constexpr u32 kOpcodeRlwinm = 21;
++
++/** The fields of a D form or M form instruction word. */
++struct Word {
++  u32 opcode, rt, ra, sh, mb, me, rc;
++  i32 simm;
++};
++
++Word Decode(u32 word) {
++  return {word >> 26,       (word >> 21) & 31, (word >> 16) & 31, (word >> 11) & 31,
++          (word >> 6) & 31, (word >> 1) & 31,  word & 1,          static_cast<i16>(word & 0xFFFF)};
++}
++
++/** Returns the image word at an address, or 0 when the address is not mapped. */
++u32 WordAt(const BuilderContext& ctx, u32 address) {
++  const u8* data = ctx.emit_ctx.binary.Translate(address);
++  if (!data) {
++    return 0;
++  }
++  u32 word;
++  std::memcpy(&word, data, sizeof(word));
++  return std::byteswap(word);
++}
++
++/** Reports whether the macro's other two instructions are within kNear instructions. */
++bool NextToMacro(const BuilderContext& ctx) {
++  const u32 first = std::max(ctx.fn.GetBase(), ctx.base >= kNear * 4 ? ctx.base - kNear * 4 : 0u);
++  const u32 last = std::min(ctx.fn.GetEnd() - 4, ctx.base + kNear * 4);
++  bool page_bit = false;
++  bool add_512 = false;
++  for (u32 address = first; address <= last; address += 4) {
++    const Word w = Decode(WordAt(ctx, address));
++    if (w.opcode == kOpcodeRlwinm && w.sh == 0 && w.mb == 19 && w.me == 19 && w.rc == 0) {
++      page_bit = true;
++    } else if (w.opcode == kOpcodeAddi && w.ra != 0 && w.simm == 512) {
++      add_512 = true;
++    }
++  }
++  return page_bit && add_512;
++}
++
++/**
++ * Reports whether the register a lis sets is subtracted by a subf (the subtrahend, RA) before it
++ * is overwritten, following mr copies, in the next kTrace instructions of the function. An
++ * instruction whose first operand is a tracked GPR ends tracking that register.
++ */
++bool FeedsSubtraction(const BuilderContext& ctx, u32 reg) {
++  constexpr int kClassGPR = 1;
++  constexpr int kClassGPROrZero = 2;
++  u32 tracked = 1u << reg;
++  const u32 end = std::min(ctx.fn.GetEnd(), ctx.base + (kTrace + 1) * 4);
++  for (u32 address = ctx.base + 4; address < end && tracked; address += 4) {
++    const u8* data = ctx.emit_ctx.binary.Translate(address);
++    if (!data) {
++      break;
++    }
++    ppc_insn insn{};
++    detail::Disassemble(data, address, insn);
++    if (!insn.opcode) {
++      continue;
++    }
++    const std::string_view name = insn.opcode->name;
++    if (name == "mr" && (tracked >> insn.operands[1] & 1)) {
++      tracked |= 1u << insn.operands[0];
++      continue;
++    }
++    if ((name == "subf" || name == "subf.") && (tracked >> insn.operands[1] & 1)) {
++      return true;
++    }
++    const int register_class = OperandRegisterClass(insn.opcode, 0);
++    if ((register_class == kClassGPR || register_class == kClassGPROrZero) &&
++        insn.operands[0] < 32) {
++      tracked &= ~(1u << insn.operands[0]);
++    }
++  }
++  return false;
++}
++
++void Note(const BuilderContext& ctx, PhysicalExtKind kind) {
++  if (ctx.emit_ctx.physical_ext_sites) {
++    ctx.emit_ctx.physical_ext_sites->push_back({ctx.base, kind});
++  }
++}
++
++}  // namespace
++
++bool EmitPhysicalExt(BuilderContext& ctx) {
++  const PhysicalExtConfig& config = ctx.GetConfig().physical_ext;
++  if (!config.IsEnabled()) {
++    return false;
++  }
++  const Word w = Decode(WordAt(ctx, ctx.base));
++
++  const bool in_d3d = ctx.fn.GetBase() >= config.d3d_start && ctx.fn.GetBase() < config.d3d_end;
++
++  // GPU to CPU as a subtraction: lis rX,0x4000 (or 0x4100) and later subf rD,rX,rGPU, which is
++  // rGPU + 0xC0000000 (or + 0xBF000000). Emitted as 0x60000000, which subtracted gives
++  // + 0xA0000000. Only in the Direct3D library, where the value feeds a subf.
++  if (w.opcode == kOpcodeAddis && w.ra == 0) {
++    if (!in_d3d || (w.simm != 0x4000 && w.simm != 0x4100) || !FeedsSubtraction(ctx, w.rt)) {
++      return false;
++    }
++    Note(ctx, PhysicalExtKind::kRewrite);
++    ctx.Println("\t{}.s64 = {};", ctx.R(w.rt), 0x60000000);
++    return true;
++  }
++
++  if (w.opcode == kOpcodeAddis) {
++    if (w.simm != -16384 && w.simm != -16640) {
++      return false;
++    }
++    Note(ctx, PhysicalExtKind::kRewrite);
++    ctx.Println("\t{}.s64 = {}.s64 + {};", ctx.R(w.rt), ctx.R(w.ra), static_cast<i32>(0xA0000000u));
++    return true;
++  }
++
++  // clrlwi rA,rS,3 is rlwinm rA,rS,0,3,31. The record forms are not conversions.
++  if (w.opcode != kOpcodeRlwinm || w.sh != 0 || w.mb != 3 || w.rc != 0 ||
++      (w.me != 19 && w.me != 22 && w.me != 29 && w.me != 30 && w.me != 31)) {
++    return false;
++  }
++  if (!in_d3d && !NextToMacro(ctx)) {
++    Note(ctx, PhysicalExtKind::kLeave);
++    return false;
++  }
++  Note(ctx, PhysicalExtKind::kRewrite);
++  // In rlwinm the source is the RS field, bits 6-10, and the target the RA field, bits 11-15.
++  const u32 low_bits = (1u << (31 - w.me)) - 1;
++  if (low_bits == 0) {
++    ctx.Println("\t{}.u64 = REX_PHYS_EXT({}.u32);", ctx.R(w.ra), ctx.R(w.rt));
++  } else {
++    ctx.Println("\t{}.u64 = REX_PHYS_EXT({}.u32) & 0x{:X};", ctx.R(w.ra), ctx.R(w.rt), ~low_bits);
++  }
++  return true;
++}
++
++}  // namespace rex::codegen
+diff --git a/src/codegen/physical_ext.h b/src/codegen/physical_ext.h
+new file mode 100644
+index 00000000..32ee65c2
+--- /dev/null
++++ b/src/codegen/physical_ext.h
+@@ -0,0 +1,56 @@
++/**
++ * @file        codegen/physical_ext.h
++ * @brief       Address conversions of a title's Direct3D library for the second physical block
++ *
++ * @copyright   Copyright (c) 2026 Saints Reborn contributors
++ *              All rights reserved.
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++
++#pragma once
++
++#include <rex/types.h>
++
++namespace rex::codegen {
++
++struct BuilderContext;
++
++/** What the [physical_ext] table does with an instruction. */
++enum class PhysicalExtKind : u8 {
++  kRewrite, /**< An address conversion, emitted for the second physical block. */
++  kLeave,   /**< A 29 bit mask that is not an address conversion, emitted as it is. */
++};
++
++/** A classified instruction, for the counts the [physical_ext] table checks. */
++struct PhysicalExtSite {
++  u32 address; /**< Guest address of the instruction. */
++  PhysicalExtKind kind;
++};
++
++/**
++ * Emits the current clrlwi, rlwinm, addis or lis for the runtime's second physical block when it is
++ * one of the title's inline address conversions, and records each candidate in the emit context.
++ *
++ * The XDK's Direct3D converts addresses inline, for 512 MiB:
++ * - CPU to GPU: `(a & 0x1FFFFFFF) + (((a >> 20) + 0x200) & 0x1000)`, as `clrlwi rA,rS,3` or
++ *   `rlwinm rA,rS,0,3,N` with N 19, 22, 29 or 30 (the same mask with low bits cleared).
++ * - GPU to CPU: `a + (a < 0x20000000 ? 0xC0000000 : 0xBF000000)`, as `addis rA,rS,-16384` and
++ *   `addis rA,rS,-16640`, or as a subtraction: `lis rX,0x4000` (or `0x4100`) and later
++ *   `subf rD,rX,rA`.
++ *
++ * A mask is a conversion when its function starts inside [d3d_start, d3d_end) or when the macro's
++ * `addi rX,rY,512` and `rlwinm rX,rY,0,19,19` are within 14 instructions of it, which finds the
++ * copies inlined into the title's own code. Other such masks clear flag bits and stay as they are.
++ * A conversion becomes REX_PHYS_EXT, which keeps an address of the second block above 512 MiB, and
++ * both GPU to CPU constants become 0xA0000000, the view that is linear over both blocks. A lis
++ * counts only inside the Direct3D range and when its value, through mr copies, is the subtracted
++ * register of a subf within 60 instructions; it becomes 0x60000000.
++ *
++ * @param ctx The builder context of the instruction.
++ * @return True when the instruction was emitted here.
++ */
++bool EmitPhysicalExt(BuilderContext& ctx);
++
++}  // namespace rex::codegen
+-- 
+2.55.0.windows.5
+

@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "wml/mod_list.h"
@@ -38,6 +39,10 @@ enum ControlId : int {
   kIdOpenFolder,
   kIdPlay,
 };
+
+// Timer that watches the game's first seconds after Play.
+constexpr UINT_PTR kGameWatchTimer = 1;
+constexpr ULONGLONG kGameWatchMs = 15000;
 
 struct App {
   HINSTANCE instance = nullptr;
@@ -62,6 +67,9 @@ struct App {
   fs::path mods_dir;
   std::vector<wml::ModInfo> mods;
   bool updating_list = false;
+  HANDLE game = nullptr;  // saintsrow.exe while it is watched after Play
+  ULONGLONG game_started = 0;
+  fs::file_time_type game_start_time;
 };
 
 App g_app;
@@ -227,7 +235,7 @@ void RepairOnlinePack() {
   const std::string wanted = ReadSmallFile(dist / L"online_pack_wanted.txt");
   if (wanted.empty()) return;  // not set up by setup.ps1 (own Epic files or a developer build)
   std::error_code ec;
-  if (ReadSmallFile(dist / L"online_pack.txt") == wanted &&
+  if (ReadSmallFile(dist / L"online_pack.txt") == wanted && fs::exists(dist / L"SaintsRebornOnline.dll", ec) &&
       fs::exists(dist / L"core" / L"WhompaysCoop" / L"eos" / L"EOSSDK-Win64-Shipping.dll", ec))
     return;
   const fs::path script = dist.parent_path() / L"scripts" / L"online_pack.ps1";
@@ -279,14 +287,214 @@ void Play() {
   std::wstring command = L"\"" + game.wstring() + L"\"";
   STARTUPINFOW startup = {sizeof(startup)};
   PROCESS_INFORMATION process = {};
+  g_app.game_start_time = fs::file_time_type::clock::now();
   if (!CreateProcessW(game.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr,
                       g_app.exe_dir.c_str(), &startup, &process)) {
     MessageBoxW(g_app.window, L"Could not start saintsrow.exe.", kTitle, MB_ICONERROR);
     return;
   }
   CloseHandle(process.hThread);
-  CloseHandle(process.hProcess);
-  DestroyWindow(g_app.window);
+  // A game that closes right away (game files not found, no Direct3D 12, a
+  // missing DLL) looked like "nothing happens after Play" (#91, #95). The
+  // loader hides and watches the game's first seconds: if it closes with an
+  // error code the loader comes back and says so; otherwise it quits.
+  g_app.game = process.hProcess;
+  g_app.game_started = GetTickCount64();
+  ShowWindow(g_app.window, SW_HIDE);
+  SetTimer(g_app.window, kGameWatchTimer, 250, nullptr);
+}
+
+std::string_view Trim(std::string_view s) {
+  while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n'))
+    s.remove_suffix(1);
+  return s;
+}
+
+// A TOML string value ("..." with \\ \" \t \n escapes, or '...'), or "" for
+// any other value.
+std::string TomlString(std::string_view v) {
+  std::string out;
+  if (v.size() < 2) return out;
+  if (v[0] == '\'') {
+    const size_t end = v.find('\'', 1);
+    return end == std::string_view::npos ? out : std::string(v.substr(1, end - 1));
+  }
+  if (v[0] != '"') return out;
+  for (size_t i = 1; i < v.size() && v[i] != '"'; ++i) {
+    if (v[i] == '\\' && i + 1 < v.size()) {
+      const char e = v[++i];
+      out += e == 't' ? '\t' : e == 'n' ? '\n' : e;
+    } else {
+      out += v[i];
+    }
+  }
+  return out;
+}
+
+std::wstring Environment(const wchar_t* name) {
+  wchar_t value[1024];
+  const DWORD n = GetEnvironmentVariableW(name, value, 1024);
+  return n && n < 1024 ? std::wstring(value, n) : std::wstring();
+}
+
+// The game writes a log file for each run, logs\saintsrow_sdk_<run>.log
+// under its log folder: app.log_root (default "{app.root}/logs") with
+// app.root (default the game's folder), from the environment
+// (REX_APP_LOG_ROOT, REX_APP_ROOT) or else saintsrow.toml next to the game
+// ([app] with log_root / root, or app.log_root / app.root), as the game reads
+// them. A relative folder is relative to the game's folder.
+fs::path LogFolder() {
+  std::wstring root, log_root;
+  if (FILE* f = _wfopen((g_app.exe_dir / L"saintsrow.toml").c_str(), L"rb")) {
+    char buffer[1024];
+    std::string table;
+    for (bool first = true; fgets(buffer, sizeof(buffer), f); first = false) {
+      std::string_view line = Trim(buffer);
+      // Notepad may start the file with a UTF-8 byte order mark.
+      if (first && line.starts_with("\xEF\xBB\xBF")) line = Trim(line.substr(3));
+      if (line.empty() || line[0] == '#') continue;
+      if (line[0] == '[') {
+        const size_t end = line.find(']');
+        table = line.size() > 1 && line[1] != '[' && end != std::string_view::npos
+                    ? std::string(Trim(line.substr(1, end - 1)))
+                    : std::string();
+        continue;
+      }
+      const size_t eq = line.find('=');
+      if (eq == std::string_view::npos) continue;
+      std::string key(Trim(line.substr(0, eq)));
+      if (!table.empty()) key = table + "." + key;
+      if (key == "app.root") root = Widen(TomlString(Trim(line.substr(eq + 1))));
+      if (key == "app.log_root") log_root = Widen(TomlString(Trim(line.substr(eq + 1))));
+    }
+    fclose(f);
+  }
+  if (std::wstring env = Environment(L"REX_APP_ROOT"); !env.empty()) root = env;
+  if (std::wstring env = Environment(L"REX_APP_LOG_ROOT"); !env.empty()) log_root = env;
+  const auto in_game_folder = [](const fs::path& p) { return p.is_relative() ? g_app.exe_dir / p : p; };
+  const std::wstring root_text = root.empty() ? g_app.exe_dir.wstring() : in_game_folder(root).wstring();
+  if (log_root.empty()) log_root = L"{app.root}/logs";
+  for (size_t at; (at = log_root.find(L"{app.root}")) != std::wstring::npos;) log_root.replace(at, 10, root_text);
+  for (size_t at; (at = log_root.find(L"{app.name}")) != std::wstring::npos;) log_root.replace(at, 10, L"saintsrow");
+  return in_game_folder(log_root).lexically_normal().make_preferred();
+}
+
+// The end of this run's log file in `folder` (its last 64 KB), or "" when the
+// game wrote none this time. `path` gets the file.
+std::string ThisRunLog(const fs::path& folder, fs::path& path) {
+  path.clear();
+  std::error_code ec;
+  fs::file_time_type newest{};
+  for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+    const std::wstring name = it->path().filename().wstring();
+    if (name.rfind(L"saintsrow_sdk_", 0) != 0 || it->path().extension() != L".log") continue;
+    std::error_code time_ec;
+    const auto written = fs::last_write_time(it->path(), time_ec);
+    if (time_ec || written < g_app.game_start_time || (!path.empty() && written <= newest)) continue;
+    path = it->path();
+    newest = written;
+  }
+  std::string text;
+  if (path.empty()) return text;
+  if (FILE* f = _wfopen(path.c_str(), L"rb")) {
+    _fseeki64(f, 0, SEEK_END);
+    const long long size = _ftelli64(f);
+    const long long from = std::max(0LL, size - 65536);
+    _fseeki64(f, from, SEEK_SET);
+    text.resize(static_cast<size_t>(size - from));
+    text.resize(fread(text.data(), 1, text.size(), f));
+    fclose(f);
+  }
+  return text;
+}
+
+// The message of the last error in a log ("2026-12-21 10:00:00.000 E
+// category t1234 message", E or C for an error), or "".
+std::string LastLoggedError(const std::string& log) {
+  std::string found;
+  for (size_t pos = 0; pos < log.size();) {
+    size_t end = log.find('\n', pos);
+    if (end == std::string::npos) end = log.size();
+    const std::string_view line(log.data() + pos, end - pos);
+    pos = end + 1;
+    if (line.size() <= 26 || line[23] != ' ' || (line[24] != 'E' && line[24] != 'C') || line[25] != ' ') continue;
+    // After the level: the category, the thread, then the message.
+    size_t p = line.find_first_not_of(' ', 26);
+    if (p != std::string_view::npos) p = line.find(' ', p);
+    if (p != std::string_view::npos) p = line.find_first_not_of(' ', p);
+    if (p != std::string_view::npos) p = line.find(' ', p);
+    if (p != std::string_view::npos) found = std::string(line.substr(p + 1));
+  }
+  while (!found.empty() && found.back() == '\r') found.pop_back();
+  return found.substr(0, 300);
+}
+
+void GameClosedEarly(DWORD code) {
+  ShowWindow(g_app.window, SW_SHOW);
+  SetForegroundWindow(g_app.window);
+  wchar_t status[128];
+  std::swprintf(status, 128, L"saintsrow.exe closed at start (exit code 0x%08lX)", code);
+  SetWindowTextW(g_app.status, status);
+  const fs::path log_folder = LogFolder();
+  fs::path log_path;
+  const std::string log = ThisRunLog(log_folder, log_path);
+  // The game already told the player: its start failure message (main.cpp,
+  // ReportError), the SDK crash reporter's box (it ends its report with this
+  // line and then shows "saintsrow crashed. The log file has the details."),
+  // or the processor check's message (cpu_gate.cpp: exit code 1 before
+  // anything is logged).
+  const bool game_said_why = log.find("Start failed: ") != std::string::npos ||
+                             log.find("==== end of crash report ====") != std::string::npos;
+  if (game_said_why || (code == 1 && log.empty())) return;
+
+  wchar_t text[160];
+  std::swprintf(text, 160, L"saintsrow.exe closed right after it started (exit code 0x%08lX).", code);
+  std::wstring message = text;
+  switch (code) {
+    case 0xC0000135:  // STATUS_DLL_NOT_FOUND
+      message += L"\n\nA DLL it needs is missing. Installing the Microsoft Visual C++ 2015-2022 "
+                 L"Redistributable (x64) usually fixes this.";
+      break;
+    case 0xC000001D:  // STATUS_ILLEGAL_INSTRUCTION
+      message += L"\n\nThis processor lacks an instruction the game was built for. Setup builds the "
+                 L"game for the PC it runs on, so run Setup again on this PC.";
+      break;
+    case 0xC0000005:  // STATUS_ACCESS_VIOLATION
+      message += L"\n\nThe game crashed. Try again with all mods turned off.";
+      break;
+  }
+  // The last error the game logged, if any.
+  if (const std::string error = LastLoggedError(log); !error.empty())
+    message += L"\n\nLast error in the log:\n" + Widen(error);
+  if (log_path.empty())
+    message += L"\n\nThe game wrote no log this time (looked in " + log_folder.wstring() + L").";
+  else
+    message += L"\n\nThe log may say more:\n" + log_path.wstring();
+  MessageBoxW(g_app.window, message.c_str(), kTitle, MB_ICONERROR);
+}
+
+// Every 250 ms after Play until the game has run for kGameWatchMs.
+void WatchGame() {
+  if (!g_app.game) return;
+  if (WaitForSingleObject(g_app.game, 0) != WAIT_OBJECT_0) {
+    if (GetTickCount64() - g_app.game_started < kGameWatchMs) return;
+    KillTimer(g_app.window, kGameWatchTimer);
+    CloseHandle(g_app.game);
+    g_app.game = nullptr;
+    DestroyWindow(g_app.window);
+    return;
+  }
+  KillTimer(g_app.window, kGameWatchTimer);
+  DWORD code = 0;
+  GetExitCodeProcess(g_app.game, &code);
+  CloseHandle(g_app.game);
+  g_app.game = nullptr;
+  if (code == 0) {
+    DestroyWindow(g_app.window);
+    return;
+  }
+  GameClosedEarly(code);
 }
 
 void Layout() {
@@ -435,6 +643,12 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpara
           ShellExecuteW(hwnd, L"open", g_app.mods_dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
           return 0;
         case kIdPlay: Play(); return 0;
+      }
+      break;
+    case WM_TIMER:
+      if (wparam == kGameWatchTimer) {
+        WatchGame();
+        return 0;
       }
       break;
     case WM_DESTROY:

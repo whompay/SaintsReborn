@@ -134,8 +134,8 @@ inline void Apply(PPCContext& ctx, u8* b, const Plan& p) {
                   w40 = Rd(b, f + 40), w44 = Rd(b, f + 44);
         const u32 fc = dev + 1024 + p.slot * 24;
         const u32 W0 = Rd(b, fc), W1 = Rd(b, fc + 4), W3 = Rd(b, fc + 12), W4 = Rd(b, fc + 16), W5 = Rd(b, fc + 20);
-        u32 r3v = ((((w32 >> 20) & 0xFFFu) + 512u) & 0x1000u) + (w32 & 0x1FFFFFFFu);
-        u32 r7v = ((((w48 >> 20) & 0xFFFu) + 512u) & 0x1000u) + (w48 & 0x1FFFFE00u);
+        u32 r3v = ((((w32 >> 20) & 0xFFFu) + 512u) & 0x1000u) + sr::PhysMask(w32);
+        u32 r7v = ((((w48 >> 20) & 0xFFFu) + 512u) & 0x1000u) + (sr::PhysMask(w48) & ~0x1FFu);
         r7v = (r7v & ~0x1FFu) | (W5 & 0x1FFu);
         const u32 r27v = (w28 & ~0x003FFC00u) | (W0 & 0x003FFC00u);
         const u32 r26v = (w40 & ~0x7FF80000u) | (W3 & 0x7FF80000u);

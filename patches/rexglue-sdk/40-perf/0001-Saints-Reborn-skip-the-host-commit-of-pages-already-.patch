@@ -1,0 +1,197 @@
+From cd8fe4588c6125ced3f45f27b4c982feebfc6a76 Mon Sep 17 00:00:00 2001
+From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:53:32 -0700
+Subject: [PATCH] Saints Reborn: skip the host commit of pages already
+ committed read write
+
+Port of the v0.10 patch's host commit cache (xmemory.cpp). A virtual heap
+with pages at least as large as a host page is a view of one mapping that
+the host never decommits, so a page committed read write stays so until its
+host protection changes. The game decommits and commits its job memory
+again many times a second; each commit was a VirtualAlloc that changed
+nothing. A page table bit now records it, kept by Decommit and Release,
+cleared by Protect and by a release that protect_on_release protects.
+
+Measured on v0.15 (bare title, free roam, standing): 900-1140 host commit
+calls a second and 5-7 ms of CPU a second inside VirtualAlloc without it,
+2-3 calls with it. Frame times unchanged at the game's 30 fps cap.
+
+runtime.host_commit_cache (default true) turns it off.
+---
+ docs/site/pages/reference/cvars.md    |  1 +
+ include/rex/kernel/heap.h             |  7 +++-
+ include/rex/kernel/runtime_settings.h |  2 +
+ src/kernel/memory.cpp                 | 55 +++++++++++++++++++++++----
+ 4 files changed, 56 insertions(+), 9 deletions(-)
+
+diff --git a/docs/site/pages/reference/cvars.md b/docs/site/pages/reference/cvars.md
+index 5569c364..72e6eb80 100644
+--- a/docs/site/pages/reference/cvars.md
++++ b/docs/site/pages/reference/cvars.md
+@@ -371,6 +371,7 @@ These settings exist while the `rexkernel` SDK module is connected. Declared by
+ | `runtime.protect_zero` | `bool` | `true` | locked in game | Any access to the first 64 KiB of guest memory faults, which catches null pointers. |
+ | `runtime.protect_on_release` | `bool` | `false` | locked in game | Released memory faults on access. |
+ | `runtime.scribble_heap` | `bool` | `false` | locked in game | Fill new heap memory with a pattern. |
++| `runtime.host_commit_cache` | `bool` | `true` | locked in game | Skip the host commit of a virtual page whose host memory is still committed read write from an earlier commit. |
+ | `runtime.ignore_thread_priorities` | `bool` | `true` |  | Ignore the priorities that guest threads set. |
+ | `runtime.ignore_thread_affinities` | `bool` | `true` |  | Ignore the affinities that guest threads set. |
+ | `runtime.ffmpeg_verbose` | `bool` | `false` |  | Log FFmpeg messages during XMA decoding. |
+diff --git a/include/rex/kernel/heap.h b/include/rex/kernel/heap.h
+index daa8a356..7e017635 100644
+--- a/include/rex/kernel/heap.h
++++ b/include/rex/kernel/heap.h
+@@ -169,7 +169,12 @@ union PageEntry {
+     u32 state : 2;
+     /** Set on a committed page that counts against the title memory budget. */
+     u32 title : 1;
+-    u32 reserved : 13;
++    /**
++     * Set while the host memory of the page is committed read write, so committing it read write
++     * again needs no host call. Kept by Decommit and Release, which leave host memory committed.
++     */
++    u32 host_read_write : 1;
++    u32 reserved : 12;
+   };
+ };
+ 
+diff --git a/include/rex/kernel/runtime_settings.h b/include/rex/kernel/runtime_settings.h
+index e4155663..834d8d9b 100644
+--- a/include/rex/kernel/runtime_settings.h
++++ b/include/rex/kernel/runtime_settings.h
+@@ -27,6 +27,8 @@ class REX_KERNEL_API RuntimeSettings final : public SettingOwner {
+   REX_SETTING(bool, protect_zero, true, "The first 64 KiB fault on any access", kLockedInGame);
+   REX_SETTING(bool, protect_on_release, false, "Released memory faults on access", kLockedInGame);
+   REX_SETTING(bool, scribble_heap, false, "Fill new heap memory with a pattern", kLockedInGame);
++  REX_SETTING(bool, host_commit_cache, true,
++              "Skip the host commit of virtual pages already committed read write", kLockedInGame);
+   REX_SETTING(bool, ignore_thread_priorities, true, "Ignore guest thread priorities");
+   REX_SETTING(bool, ignore_thread_affinities, true, "Ignore guest thread affinities");
+   REX_SETTING(bool, ffmpeg_verbose, false, "Log FFmpeg messages for XMA decoding");
+diff --git a/src/kernel/memory.cpp b/src/kernel/memory.cpp
+index 28eda194..05745444 100644
+--- a/src/kernel/memory.cpp
++++ b/src/kernel/memory.cpp
+@@ -932,6 +932,30 @@ static rex::memory::PageAccess HostAccessFor(const BaseHeap& heap, u32 protect)
+   return IsRawPhysicalView(heap) ? rex::memory::PageAccess::kReadWrite : ToPageAccess(protect);
+ }
+ 
++// A virtual heap with guest pages at least as large as a host page is a view of one mapping that
++// the host never decommits: Decommit and Release only change the page table. A page committed read
++// write stays so until its host protection changes, so committing it again needs no host call.
++// Titles decommit and commit their job memory again many times a second.
++static bool TracksHostReadWrite(const BaseHeap& heap) {
++  return heap.GetHeapType() == kernel::HeapType::kGuestVirtual &&
++         heap.GetPageSize() >= rex::memory::GetPageSize() &&
++         GetRuntimeSettings().host_commit_cache.Get();
++}
++
++static bool IsHostReadWrite(std::span<const PageEntry> pages) {
++  return std::ranges::all_of(pages,
++                             [](const PageEntry& entry) { return entry.host_read_write != 0; });
++}
++
++// The entry of a released page. The host memory stays committed with its protection, unless
++// protect_on_release took the access away.
++static PageEntry ReleasedPageEntry(PageEntry page_entry) {
++  PageEntry released{};
++  released.host_read_write =
++      page_entry.host_read_write && !GetRuntimeSettings().protect_on_release.Get();
++  return released;
++}
++
+ u32 FromPageAccess(rex::memory::PageAccess protect) {
+   switch (protect) {
+     case memory::PageAccess::kNoAccess:
+@@ -1255,14 +1279,18 @@ bool BaseHeap::AllocFixedLocked(u32 base_address, u32 size, u32 alignment, u32 a
+     }
+   }
+ 
++  const rex::memory::PageAccess host_access = HostAccessFor(*this, protect);
++  const bool tracks_host =
++      (allocation_type & kernel::kMemoryAllocationCommit) && TracksHostReadWrite(*this);
+   if (allocation_type == kernel::kMemoryAllocationReserve) {
+-  } else if (page_size_ >= memory_->system_page_size_) {
++  } else if (page_size_ >= memory_->system_page_size_ &&
++             !(tracks_host && host_access == rex::memory::PageAccess::kReadWrite &&
++               IsHostReadWrite(std::span(page_table_).subspan(start_page_number, page_count)))) {
+     auto alloc_type = (allocation_type & kernel::kMemoryAllocationCommit)
+                           ? rex::memory::AllocationType::kCommit
+                           : rex::memory::AllocationType::kReserve;
+     void* result = rex::memory::AllocFixed(TranslateRelative(start_page_number << page_size_shift_),
+-                                           page_count << page_size_shift_, alloc_type,
+-                                           HostAccessFor(*this, protect));
++                                           page_count << page_size_shift_, alloc_type, host_access);
+     if (!result) {
+       memory_->ReleaseBudgetPages(title_pages);
+       DeferLog(rex::log::Level::kError, "BaseHeap::AllocFixed failed to alloc range from host");
+@@ -1275,6 +1303,9 @@ bool BaseHeap::AllocFixedLocked(u32 base_address, u32 size, u32 alignment, u32 a
+     if (title_pages && (page_entry.state & kernel::kMemoryAllocationCommit) == 0) {
+       page_entry.title = 1;
+     }
++    if (tracks_host) {
++      page_entry.host_read_write = host_access == rex::memory::PageAccess::kReadWrite;
++    }
+     if ((allocation_type & kernel::kMemoryAllocationCommit) &&
+         !(page_entry.state & kernel::kMemoryAllocationCommit)) {
+       OnPageCommitted(page_number);
+@@ -1415,14 +1446,18 @@ bool BaseHeap::AllocRangeLocked(u32 low_address, u32 high_address, u32 size, u32
+     return false;
+   }
+ 
++  const rex::memory::PageAccess host_access = HostAccessFor(*this, protect);
++  const bool tracks_host =
++      (allocation_type & kernel::kMemoryAllocationCommit) && TracksHostReadWrite(*this);
+   if (allocation_type == kernel::kMemoryAllocationReserve) {
+-  } else if (page_size_ >= memory_->system_page_size_) {
++  } else if (page_size_ >= memory_->system_page_size_ &&
++             !(tracks_host && host_access == rex::memory::PageAccess::kReadWrite &&
++               IsHostReadWrite(std::span(page_table_).subspan(start_page_number, page_count)))) {
+     auto alloc_type = (allocation_type & kernel::kMemoryAllocationCommit)
+                           ? rex::memory::AllocationType::kCommit
+                           : rex::memory::AllocationType::kReserve;
+     void* result = rex::memory::AllocFixed(TranslateRelative(start_page_number << page_size_shift_),
+-                                           page_count << page_size_shift_, alloc_type,
+-                                           HostAccessFor(*this, protect));
++                                           page_count << page_size_shift_, alloc_type, host_access);
+     if (!result) {
+       memory_->ReleaseBudgetPages(title_pages);
+       DeferLog(rex::log::Level::kError, "BaseHeap::Alloc failed to alloc range from host");
+@@ -1435,6 +1470,9 @@ bool BaseHeap::AllocRangeLocked(u32 low_address, u32 high_address, u32 size, u32
+     if (!page_entry.state) {
+       unreserved_page_count_--;
+     }
++    if (tracks_host) {
++      page_entry.host_read_write = host_access == rex::memory::PageAccess::kReadWrite;
++    }
+     if ((allocation_type & kernel::kMemoryAllocationCommit) &&
+         !(page_entry.state & kernel::kMemoryAllocationCommit)) {
+       OnPageCommitted(page_number);
+@@ -1541,7 +1579,7 @@ bool BaseHeap::ReleaseLocked(u32 base_address, u32* out_region_size) {
+     if (page_entry.state & kernel::kMemoryAllocationCommit) {
+       OnPageDecommitted(page_number);
+     }
+-    StorePageEntry(page_table_[page_number], PageEntry{});
++    StorePageEntry(page_table_[page_number], ReleasedPageEntry(page_entry));
+     unreserved_page_count_++;
+   }
+   memory_->ReleaseBudgetPages(released * (page_size_ >> 12));
+@@ -1611,7 +1649,7 @@ bool BaseHeap::ReleaseRangeLocked(u32 address, u32 size, u32* out_address, u32*
+     if (page_entry.state & kernel::kMemoryAllocationCommit) {
+       OnPageDecommitted(page_number);
+     }
+-    StorePageEntry(page_table_[page_number], PageEntry{});
++    StorePageEntry(page_table_[page_number], ReleasedPageEntry(page_entry));
+     unreserved_page_count_++;
+   }
+   memory_->ReleaseBudgetPages(released * (page_size_ >> 12));
+@@ -1763,6 +1801,7 @@ bool BaseHeap::ProtectLocked(u32 address, u32 size, u32 protect, u32* old_protec
+   for (u32 page_number = start_page_number; page_number <= end_page_number; ++page_number) {
+     PageEntry page_entry = page_table_[page_number];
+     page_entry.current_protect = protect;
++    page_entry.host_read_write = 0;
+     StorePageEntry(page_table_[page_number], page_entry);
+   }
+ 
+-- 
+2.55.0.windows.5
+

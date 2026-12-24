@@ -1,0 +1,143 @@
+From dfe5b6201aa8f7a494d6da325bea6cff52102622 Mon Sep 17 00:00:00 2001
+From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 12:51:28 -0700
+Subject: [PATCH] Saints Reborn: memory views without placeholders for Wine 7.7
+
+Game Porting Toolkit's Wine 7.7 refuses MEM_RESERVE_PLACEHOLDER
+("NtAllocateVirtualMemory called with wrong alloc type flags (00042000)"),
+so every MapFileView failed and memory init stopped with "Unable to find
+a continuous block in the 64bit address space", in codegen and the game.
+
+MapFileView still tries placeholders first. When the reserve or the
+replace fails it maps with MapViewOfFileEx, which needs the file offset
+and base on the 64 KiB allocation granularity.
+
+The 0xE0000000 view maps at file offset 0x1000, which MapViewOfFileEx
+cannot do, so REX_PHYSICAL_OFFSET_IN_CODE becomes an option on Windows
+(off by default): on, every view maps on the granularity and code adds
+the 0x1000, as on macOS arm64. Memory init now refuses only off on pages
+above 4 KiB; on 4 KiB pages either way works. Windows builds without the
+option are unchanged.
+---
+ cmake/rexglue_physical_offset.cmake    |  7 ++++++
+ src/base/memory_win.cpp                | 34 ++++++++++++++++++++------
+ src/kernel/memory.cpp                  | 10 ++++++--
+ tests/unit/kernel/memory_view_test.cpp |  8 +++---
+ 4 files changed, 47 insertions(+), 12 deletions(-)
+
+diff --git a/cmake/rexglue_physical_offset.cmake b/cmake/rexglue_physical_offset.cmake
+index 7ecf0166..9465827a 100644
+--- a/cmake/rexglue_physical_offset.cmake
++++ b/cmake/rexglue_physical_offset.cmake
+@@ -35,6 +35,13 @@ elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND _rex_offset_arm64)
+          "Add the 0x1000 offset of the 0xE0000000 view in code, for hosts with pages above 4 KiB"
+          ${_rex_offset_default}
+   )
++elseif (WIN32)
++  # ON for Wine without placeholders (Game Porting Toolkit on macOS): every view then maps at an
++  # offset on the 64 KiB allocation granularity.
++  option(REX_PHYSICAL_OFFSET_IN_CODE
++         "Add the 0x1000 offset of the 0xE0000000 view in code, for Wine without placeholders"
++         OFF
++  )
+ else ()
+   set(REX_PHYSICAL_OFFSET_IN_CODE OFF)
+ endif ()
+diff --git a/src/base/memory_win.cpp b/src/base/memory_win.cpp
+index fb9fff63..37ccdc3f 100644
+--- a/src/base/memory_win.cpp
++++ b/src/base/memory_win.cpp
+@@ -283,16 +283,36 @@ void* MapFileView(FileMappingHandle handle, void* base_address, size_t length, P
+   // A view that replaces a placeholder needs a page aligned file offset, not a multiple of the
+   // allocation granularity, so the mapping can start at a 4 KiB offset.
+   void* placeholder = ReservePlaceholder(base_address, length);
+-  if (!placeholder) {
+-    return nullptr;
+-  }
+-  void* mapping =
+-      ReplacePlaceholder(handle, placeholder, length, ToWin32ProtectFlags(access), file_offset);
+-  if (!mapping) {
++  if (placeholder) {
++    void* mapping =
++        ReplacePlaceholder(handle, placeholder, length, ToWin32ProtectFlags(access), file_offset);
++    if (mapping) {
++      return mapping;
++    }
+     VirtualFree(placeholder, 0, MEM_RELEASE);
++  }
++#ifdef REX_BASE_MEMORY_WIN_USE_DESKTOP_FUNCTIONS
++  // Wine before 8 (Game Porting Toolkit's 7.7) refuses MEM_RESERVE_PLACEHOLDER. A plain view
++  // needs a file offset and base address on the allocation granularity, which a build with
++  // REX_PHYSICAL_OFFSET_IN_CODE gives every view.
++  const size_t granularity = GetAllocationGranularity();
++  if (file_offset % granularity != 0 ||
++      reinterpret_cast<uintptr_t>(base_address) % granularity != 0) {
+     return nullptr;
+   }
+-  return mapping;
++  DWORD view_access = FILE_MAP_READ;
++  if ((static_cast<u8>(access) & static_cast<u8>(PageAccess::kReadWrite)) ==
++      static_cast<u8>(PageAccess::kReadWrite)) {
++    view_access = FILE_MAP_ALL_ACCESS;
++  }
++  if (static_cast<u8>(access) & (1 << 2)) {
++    view_access |= FILE_MAP_EXECUTE;
++  }
++  return MapViewOfFileEx(handle, view_access, static_cast<DWORD>(file_offset >> 32),
++                         static_cast<DWORD>(file_offset & 0xFFFFFFFF), length, base_address);
++#else
++  return nullptr;
++#endif
+ }
+ 
+ bool UnmapFileView([[maybe_unused]] FileMappingHandle handle, void* base_address,
+diff --git a/src/kernel/memory.cpp b/src/kernel/memory.cpp
+index 61e6dfe4..f94070df 100644
+--- a/src/kernel/memory.cpp
++++ b/src/kernel/memory.cpp
+@@ -280,7 +280,10 @@ bool GuestAddressSpace::Initialize() {
+     REXSYS_ERROR("Unable to allocate the kernel pool page table.");
+     return false;
+   }
+-  if ((system_page_size_ > 0x1000) != rex::memory::detail::kPhysicalOffsetInCode) {
++  // Pages above 4 KiB need the offset in code. On 4 KiB pages either way works: the offset in
++  // code also gives every view an offset on the allocation granularity, for Wine without
++  // placeholders.
++  if (system_page_size_ > 0x1000 && !rex::memory::detail::kPhysicalOffsetInCode) {
+     REXSYS_ERROR(
+         "The host page size is 0x{:X}, which does not match how this build applies the 0xE0000000 "
+         "view offset. Rebuild with the CMake option REX_PHYSICAL_OFFSET_IN_CODE {}.",
+@@ -536,7 +539,10 @@ int GuestAddressSpace::MapViewsMac() {
+ 
+ int GuestAddressSpace::MapViews(u8* mapping_base) {
+   REX_ASSERT(rex::CountOf(kViewRanges) == rex::CountOf(views_.all_views));
+-  u64 page_mask = ~static_cast<u64>(system_page_size_ - 1);
++  // With the offset in code the 0xE0000000 view starts at physical 0 like the others.
++  const u64 page_mask = rex::memory::detail::kPhysicalOffsetInCode
++                            ? ~static_cast<u64>(std::max<u32>(system_page_size_, 0x10000) - 1)
++                            : ~static_cast<u64>(system_page_size_ - 1);
+   for (size_t n = 0; n < rex::CountOf(kViewRanges); n++) {
+     const ViewRange range = GetViewRange(n, physical_ext_layout_);
+     views_.all_views[n] = reinterpret_cast<u8*>(rex::memory::MapFileView(
+diff --git a/tests/unit/kernel/memory_view_test.cpp b/tests/unit/kernel/memory_view_test.cpp
+index 3c758814..b28f49d7 100644
+--- a/tests/unit/kernel/memory_view_test.cpp
++++ b/tests/unit/kernel/memory_view_test.cpp
+@@ -410,9 +410,11 @@ REX_TEST_CASE("The 0xE0000000 view shows the physical bytes the 0xA0000000 view
+   CHECK(heap->Release(block));
+ }
+ 
+-REX_TEST_CASE("The offset is added in code exactly on hosts with pages above 4 KiB", "[kernel]") {
+-  CHECK(rex::memory::detail::kPhysicalOffsetInCode == (rex::memory::GetPageSize() > 0x1000));
++REX_TEST_CASE("The offset is added in code on hosts with pages above 4 KiB", "[kernel]") {
++  if (rex::memory::GetPageSize() > 0x1000) {
++    CHECK(rex::memory::detail::kPhysicalOffsetInCode);
++  }
+   CHECK(rex::memory::detail::PhysicalHostOffset(0xE0000000u) ==
+-        (rex::memory::GetPageSize() > 0x1000 ? 0x1000u : 0u));
++        (rex::memory::detail::kPhysicalOffsetInCode ? 0x1000u : 0u));
+   CHECK(rex::memory::detail::PhysicalHostOffset(0xDFFFFFFFu) == 0u);
+ }
+-- 
+2.55.0.windows.5
+

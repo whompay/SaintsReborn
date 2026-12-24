@@ -205,5 +205,5 @@
 
 This license covers the original files in this repository. It does not cover
 Saints Row or any file extracted or generated from it, and it does not change
-the license of the ReXGlue SDK, which patches/rexglue-sdk.patch modifies (see
-THIRD_PARTY_NOTICES.md).
+the license of the ReXGlue SDK, which the patches in patches/rexglue-sdk
+modify (see THIRD_PARTY_NOTICES.md).

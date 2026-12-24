@@ -86,7 +86,7 @@ PPC_FUNC(sub_8264E598) {
     const u32 n = ctx.r3.u32;
     if (mode == 0 || n > 64) { if (mode == 2 && n > 64) ++big; __imp__sub_8264E598(ctx, base); return; }
     u32 words[64 * 2 * 3];
-    ctx.fpscr.disableFlushMode();
+    ctx.fpscr.DisableFlushMode();
     const u32 out = ctx.r5.u32;
     const u32 cnt = Clip(base, n, ctx.r4.u32, ctx.r6.u32, words);
     if (mode == 2) {
@@ -149,7 +149,7 @@ PPC_FUNC(sub_82125A98) {
     using namespace native_clip;
     const int mode = Mode();
     if (mode == 0) { __imp__sub_82125A98(ctx, base); return; }
-    ctx.fpscr.disableFlushMode();
+    ctx.fpscr.DisableFlushMode();
     const u32 r = Frustum(base, ctx.r3.u32, ctx.r4.u32);
     if (mode == 2) {
         static thread_local uint32_t tick = 0;

@@ -1,7 +1,7 @@
 // Epic Online Services link for the co-op session: anonymous device-ID login,
-// a lobby whose ID is the join code, and P2P packets (NAT traversal, Epic's
-// relays as fallback). Used by NetSend / NetRecv in coop.cpp when a session
-// is started online. Everything runs on the session's network thread.
+// a lobby whose ID is the join code, and P2P packets (through Epic's relays
+// only; mod.ini online_direct = 1: NAT traversal, the relays as fallback).
+// Used by NetSend / NetRecv in coop.cpp when a session is started online. Everything runs on the session's network thread.
 //
 // The EOS SDK DLL (EOSSDK-Win64-Shipping.dll) is loaded at run time from the
 // mod folder; credentials come from eos.ini next to it ([eos] product,
@@ -33,7 +33,8 @@ namespace eos {
   X(EOS_P2P_AcceptConnection) X(EOS_P2P_AddNotifyPeerConnectionRequest) X(EOS_P2P_RemoveNotifyPeerConnectionRequest) \
   X(EOS_P2P_AddNotifyPeerConnectionEstablished) X(EOS_P2P_RemoveNotifyPeerConnectionEstablished) \
   X(EOS_P2P_SetPacketQueueSize) X(EOS_P2P_GetPacketQueueInfo) X(EOS_P2P_ClearPacketQueue) X(EOS_P2P_CloseConnection) \
-  X(EOS_Platform_Release)
+  X(EOS_Platform_Release) \
+  X(EOS_P2P_SetRelayControl) X(EOS_P2P_GetRelayControl) X(EOS_Connect_DeleteDeviceId)
 #define EOS_PTR(name) inline decltype(&::name) p_##name = nullptr;
 EOS_FUNCS(EOS_PTR)
 #undef EOS_PTR
@@ -64,6 +65,18 @@ inline EOS_P2P_SocketId socket_id{};
 // refused. Both read by the Perf line.
 inline std::atomic<int> link_kind{0};
 inline std::atomic<uint32_t> send_refused{0};
+// Privacy (2026-12-20): a direct connection shows each game the other's
+// internet address, and join codes reach people the host doesn't know. So
+// co-op's connections go through Epic's relay servers only (EOS_RC_ForceRelays):
+// the other players see Epic's servers, never this PC's address. mod.ini
+// online_direct = 1 allows direct connections again (less delay; addresses
+// shared), the relay then only when a direct one can't be made. Read for each
+// session (Platform). Epic's table: ForceRelays and AllowRelays connect (through
+// the relay), so players with different settings still play together.
+inline bool direct_allowed = false;
+inline EOS_ERelayControl RelayFor(bool direct) {
+  return direct ? EOS_ERelayControl::EOS_RC_AllowRelays : EOS_ERelayControl::EOS_RC_ForceRelays;
+}
 // Outgoing queue cap (1.71): unlimited before, so whatever the link couldn't
 // carry waited in line and everything arrived later and later (in the 1.69
 // test the other player's shots 20-30 s late, their poses 2-3 s old). A full
@@ -121,15 +134,21 @@ inline std::string Ini(const std::string& file, const char* key) {
   return s;
 }
 
-// The game (rexruntime: System Link over the internet, MULTIPLAYER > PLAYERS)
-// runs its own EOS platform on its own thread; a second one next to it
-// corrupts the heap. So co-op online borrows Epic from the game for the
-// session (SrEosLend: the game leaves its lobby and releases its platform)
-// and gives it back at the end (SrEosReturn).
+// The game (its online layer, SaintsRebornOnline.dll from the online pack:
+// System Link over the internet, MULTIPLAYER > PLAYERS) runs its own EOS
+// platform on its own thread; a second one next to it corrupts the heap. So
+// co-op online borrows Epic from the game for the session (SrEosLend: the
+// game leaves its lobby and releases its platform) and gives it back at the
+// end (SrEosReturn).
 inline bool lent = false;
+// The online layer's functions: exported by the exe on SDK v0.15 builds
+// (it passes them on to SaintsRebornOnline.dll), by rexruntime.dll before.
 inline FARPROC RuntimeFunction(const char* name) {
-  HMODULE m = GetModuleHandleA("rexruntime.dll");
-  return m ? GetProcAddress(m, name) : nullptr;
+  for (const char* module : {static_cast<const char*>(nullptr), "rexruntime.dll"}) {
+    HMODULE m = GetModuleHandleA(module);
+    if (FARPROC f = m ? GetProcAddress(m, name) : nullptr) return f;
+  }
+  return nullptr;
 }
 inline bool Borrow() {
   if (lent) return true;
@@ -211,6 +230,32 @@ inline bool Platform(const std::string& folder) {
         (known ? (now.OutgoingPacketQueueMaxSizeBytes ? std::to_string(now.OutgoingPacketQueueMaxSizeBytes / 1024) + " KB" : std::string("unlimited")) : std::string("?")) +
         "), incoming " + (known ? (now.IncomingPacketQueueMaxSizeBytes ? std::to_string(now.IncomingPacketQueueMaxSizeBytes / 1024) + " KB" : std::string("unlimited")) : std::string("?")) +
         ": " + R(r));
+  }
+  {
+    // Relay only unless mod.ini says online_direct = 1 (see direct_allowed),
+    // set before the login, so before any connection. It belongs to this
+    // platform: the game's own Epic (System Link, PLAYERS) makes its own
+    // platform after co-op hands Epic back and sets its own relay rule there,
+    // so nothing needs putting back. Not set means not online: a privacy
+    // setting that silently didn't apply would share the address after all.
+    direct_allowed = GetPrivateProfileIntA("settings", "online_direct", 0, (folder + "\\mod.ini").c_str()) != 0;
+    EOS_P2P_SetRelayControlOptions rc{}; rc.ApiVersion = EOS_P2P_SETRELAYCONTROL_API_LATEST;
+    rc.RelayControl = RelayFor(direct_allowed);
+    const EOS_EResult r = p_EOS_P2P_SetRelayControl(p2p, &rc);
+    EOS_P2P_GetRelayControlOptions gc{}; gc.ApiVersion = EOS_P2P_GETRELAYCONTROL_API_LATEST;
+    EOS_ERelayControl now = EOS_ERelayControl::EOS_RC_AllowRelays;
+    const bool read = p_EOS_P2P_GetRelayControl(p2p, &gc, &now) == EOS_EResult::EOS_Success;
+    Log(std::string("mod.ini online_direct = ") + (direct_allowed ? "1: direct connections allowed (less delay; the other players see this PC's internet address), Epic's relay when direct fails"
+                                                                  : "0: connections only through Epic's relay servers (other players never see this PC's address)") +
+        ": " + R(r) + ", Epic reads back " + (!read ? std::string("?") : now == EOS_ERelayControl::EOS_RC_ForceRelays ? std::string("relay only") :
+                                               now == EOS_ERelayControl::EOS_RC_AllowRelays ? std::string("relay allowed") : std::string("no relay")));
+    if (!direct_allowed && (r != EOS_EResult::EOS_Success || (read && now != EOS_ERelayControl::EOS_RC_ForceRelays))) {
+      p_EOS_Platform_Release(platform);   // (not left beside the game's own platform: see Borrow)
+      platform = nullptr; connect = nullptr; lobby = nullptr; p2p = nullptr;
+      error = std::string("Epic would not send co-op through its relay servers, which keep your address hidden (") + R(r) +
+              "). Set online_direct = 1 in mod.ini to go online anyway, or play by direct IP";
+      return false;
+    }
   }
   std::snprintf(socket_id.SocketName, sizeof(socket_id.SocketName), "WHOMPAYSCOOP");
   socket_id.ApiVersion = EOS_P2P_SOCKETID_API_LATEST;
@@ -295,9 +340,48 @@ inline void RefreshOwner() {
   if (changed) { ++owner_changes; Log(std::string("the lobby's owner is ") + (owner.load() ? "this game" : "another player") + " (read again)"); }
 }
 
+// Device ID (issue #83, 2026-12-20). Co-op logs in anonymously: CreateDeviceId
+// saves a device ID for this Windows user (EOS_DuplicateNotAllowed: one is
+// saved already), then Login uses it. On one PC Epic made the device ID but
+// couldn't save it ("Failed to save DeviceId access credentials on the local
+// device", EOS_UnexpectedError) and co-op stopped at "device ID:
+// EOS_UnexpectedError". A device ID that can't be made or read is deleted and
+// made again, once per session (never a loop), and the login runs again; if
+// that fails too the message says why and what still works.
+// Only then (2026-12-21): a new device ID is a new Epic player ID, and the
+// game's own online layer logs in with the same device ID, so its friend code
+// changes too and friends who added the old code no longer find this player.
+// Credential, token and service errors at the login (Epic's service, a clock
+// that is off, the product's settings) and network errors fail as before,
+// with the saved device ID left alone.
+inline bool device_renewed = false;   // this session's one delete-and-make-again (Begin clears it)
+inline bool DeviceIdUnusable(bool login, EOS_EResult r) {
+  return login ? r == EOS_EResult::EOS_NotFound            // (no device ID saved, or it can't be read)
+               : r == EOS_EResult::EOS_UnexpectedError;    // (#83: made but not saved on this PC)
+}
+inline void DeviceIdFailed(const char* step, EOS_EResult r) {
+  Fail(std::string("Epic could not save or use this PC's device ID (") + step + ": " + R(r) +
+       ", also after making a new one). Play by direct IP instead: the host presses F6 then 1, the others type the host's IP in Join Co-op");
+}
+inline void MakeDeviceId();
+inline void RenewDeviceId(const char* step, EOS_EResult why) {
+  device_renewed = true;
+  Log(std::string("device ID unusable (") + step + ": " + R(why) + "): deleting it and making a new one (once)");
+  EOS_Connect_DeleteDeviceIdOptions d{}; d.ApiVersion = EOS_CONNECT_DELETEDEVICEID_API_LATEST;
+  p_EOS_Connect_DeleteDeviceId(connect, &d, nullptr, [](const EOS_Connect_DeleteDeviceIdCallbackInfo* i) {
+    if (!connect || state != State::LoggingIn) return;   // (the session ended meanwhile)
+    Log(std::string("device ID deleted: ") + R(i->ResultCode) + " - making a new one");   // (EOS_NotFound: none was saved)
+    MakeDeviceId();
+  });
+}
+
 inline void OnLogin(const EOS_Connect_LoginCallbackInfo* d) {
-  if (d->ResultCode == EOS_EResult::EOS_Success) { me = d->LocalUserId; Online(); return; }
+  if (d->ResultCode == EOS_EResult::EOS_Success) {
+    if (device_renewed) Log("logged in with the new device ID");
+    me = d->LocalUserId; Online(); return;
+  }
   if (d->ResultCode == EOS_EResult::EOS_InvalidUser && d->ContinuanceToken) {
+    Log("no player ID for this device ID yet: making one");
     EOS_Connect_CreateUserOptions c{};
     c.ApiVersion = EOS_CONNECT_CREATEUSER_API_LATEST; c.ContinuanceToken = d->ContinuanceToken;
     p_EOS_Connect_CreateUser(connect, &c, nullptr, [](const EOS_Connect_CreateUserCallbackInfo* u) {
@@ -306,26 +390,43 @@ inline void OnLogin(const EOS_Connect_LoginCallbackInfo* d) {
     });
     return;
   }
+  if (DeviceIdUnusable(true, d->ResultCode)) {
+    if (!device_renewed) RenewDeviceId("login", d->ResultCode); else DeviceIdFailed("login", d->ResultCode);
+    return;
+  }
   Fail(std::string("login: ") + R(d->ResultCode));
 }
 
 inline std::string display_name;
-inline void Login() {
-  state = State::LoggingIn; SetText("Logging in to Epic Online Services...");
+inline void LoginWithDeviceId() {
+  static EOS_Connect_Credentials cred{};
+  cred.ApiVersion = EOS_CONNECT_CREDENTIALS_API_LATEST; cred.Token = nullptr; cred.Type = EOS_EExternalCredentialType::EOS_ECT_DEVICEID_ACCESS_TOKEN;
+  static EOS_Connect_UserLoginInfo info{};
+  info.ApiVersion = EOS_CONNECT_USERLOGININFO_API_LATEST; info.DisplayName = display_name.c_str();
+  EOS_Connect_LoginOptions l{};
+  l.ApiVersion = EOS_CONNECT_LOGIN_API_LATEST; l.Credentials = &cred; l.UserLoginInfo = &info;
+  p_EOS_Connect_Login(connect, &l, nullptr, [](const EOS_Connect_LoginCallbackInfo* r) { OnLogin(r); });
+}
+inline void MakeDeviceId() {
   EOS_Connect_CreateDeviceIdOptions c{};
   c.ApiVersion = EOS_CONNECT_CREATEDEVICEID_API_LATEST; c.DeviceModel = "PC";
   p_EOS_Connect_CreateDeviceId(connect, &c, nullptr, [](const EOS_Connect_CreateDeviceIdCallbackInfo* d) {
-    if (d->ResultCode != EOS_EResult::EOS_Success && d->ResultCode != EOS_EResult::EOS_DuplicateNotAllowed) {
-      Fail(std::string("device ID: ") + R(d->ResultCode)); return;
+    if (!connect || state != State::LoggingIn) return;
+    if (d->ResultCode == EOS_EResult::EOS_Success || d->ResultCode == EOS_EResult::EOS_DuplicateNotAllowed) {
+      Log(std::string("device ID ") + (d->ResultCode == EOS_EResult::EOS_Success ? (device_renewed ? "made again" : "made and saved") : "already saved on this PC") + ": logging in");
+      LoginWithDeviceId();
+      return;
     }
-    static EOS_Connect_Credentials cred{};
-    cred.ApiVersion = EOS_CONNECT_CREDENTIALS_API_LATEST; cred.Token = nullptr; cred.Type = EOS_EExternalCredentialType::EOS_ECT_DEVICEID_ACCESS_TOKEN;
-    static EOS_Connect_UserLoginInfo info{};
-    info.ApiVersion = EOS_CONNECT_USERLOGININFO_API_LATEST; info.DisplayName = display_name.c_str();
-    EOS_Connect_LoginOptions l{};
-    l.ApiVersion = EOS_CONNECT_LOGIN_API_LATEST; l.Credentials = &cred; l.UserLoginInfo = &info;
-    p_EOS_Connect_Login(connect, &l, nullptr, [](const EOS_Connect_LoginCallbackInfo* r) { OnLogin(r); });
+    if (DeviceIdUnusable(false, d->ResultCode)) {
+      if (!device_renewed) RenewDeviceId("making it", d->ResultCode); else DeviceIdFailed("making it", d->ResultCode);
+      return;
+    }
+    Fail(std::string("device ID: ") + R(d->ResultCode));
   });
+}
+inline void Login() {
+  state = State::LoggingIn; SetText("Logging in to Epic Online Services...");
+  MakeDeviceId();
 }
 
 inline std::string wanted_code;
@@ -363,8 +464,11 @@ inline void Online() {
     const bool direct = i->NetworkType == EOS_ENetworkConnectionType::EOS_NCT_DirectConnection;
     const bool relayed = i->NetworkType == EOS_ENetworkConnectionType::EOS_NCT_RelayedConnection;
     link_kind.store(direct ? 1 : relayed ? 2 : 0);
+    // (2026-12-20) Says whose address the other game sees: online_direct.
     Log(std::string(i->ConnectionType == EOS_EConnectionEstablishedType::EOS_CET_Reconnection ? "reconnected" : "connected") +
-        (direct ? " directly" : relayed ? " through Epic's relay servers" : " (no connection type)"));
+        (direct ? (direct_allowed ? " directly (online_direct = 1: the two games see each other's internet address)"
+                                  : " directly - NOT expected with online_direct = 0 (relay only)")
+                : relayed ? " through Epic's relay servers (neither game sees the other's address)" : " (no connection type)"));
   });
   // (Migration) Who owns the lobby now: EOS picks a new owner when the old
   // one leaves, a promotion moves it.
@@ -412,7 +516,7 @@ inline void Online() {
 
 // Start an online session (network thread). Returns false with `error` set.
 inline bool Begin(const std::string& folder, bool host, const std::string& join_code, const std::string& name, uint32_t players, bool migration = false) {
-  peers.clear(); peer_from_text.clear(); owner_id = nullptr; lobby_id.clear(); error.clear(); promote_logged = 0;
+  peers.clear(); peer_from_text.clear(); owner_id = nullptr; lobby_id.clear(); error.clear(); promote_logged = 0; device_renewed = false;
   is_host = host; max_players = players; migrate = migration; owner = false; owner_changes = 0; display_name = name.substr(0, EOS_CONNECT_USERLOGININFO_DISPLAYNAME_MAX_LENGTH);
   if (display_name.empty()) display_name = "Player";
   { std::lock_guard l(text_mutex); code = host ? "" : join_code; }

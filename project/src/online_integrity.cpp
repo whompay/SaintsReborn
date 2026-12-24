@@ -22,6 +22,8 @@
 // It also shows the runtime's online notices (cvar online_notice) over the
 // game for a few seconds.
 #include "online_integrity.h"
+#include "online/online.h"
+#include "sr_online.h"
 
 #include <algorithm>
 #include <atomic>
@@ -32,8 +34,7 @@
 #include <thread>
 #include <vector>
 
-#include <rex/cvar.h>
-#include <rex/logging.h>
+#include <rex/logging/log_category.h>
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -76,8 +77,8 @@ void Publish() {
   std::string reason = g_static_reason;
   if (!g_tool_reason.empty()) reason += (reason.empty() ? "" : "; ") + g_tool_reason;
   // Reason first, then the flag: the runtime reads the reason once it sees the flag.
-  rex::cvar::SetFlagByName("online_modded_reason", reason);
-  rex::cvar::SetFlagByName("online_modded", reason.empty() ? "false" : "true");
+  sr::SetOnlineValue("online_modded_reason", reason);
+  sr::SetOnlineValue("online_modded", reason.empty() ? "false" : "true");
 }
 
 std::string FindCheatTool() {
@@ -122,9 +123,8 @@ void Notices() {
   bool notice_shown = false;
   while (true) {
     const auto now = std::chrono::steady_clock::now();
-    const std::string notice = rex::cvar::GetFlagByName("online_notice");
+    const std::string notice = sr::online::TakeValue("online_notice");
     if (!notice.empty()) {
-      rex::cvar::SetFlagByName("online_notice", "");
       wml::SetHostOverlayText(notice);
       notice_until = now + std::chrono::seconds(13);  // panel shows 12 s, then fades
       notice_shown = true;

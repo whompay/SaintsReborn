@@ -53,8 +53,33 @@ To update, run Setup again or use the **Update Saints Reborn** shortcut. Only
 what changed is rebuilt, and your saves and mod list are kept. Installs made
 with the old Setup can be updated the same way.
 
+**Updating to the ReXGlue SDK v0.15 build:** the Setup from before it can't
+build it. If an update stops with *could not read …\patches\rexglue-sdk.patch*,
+download the newest **SaintsReborn-Setup.exe** from the
+[latest release](https://github.com/whompay/SaintsReborn/releases/latest), run
+it and choose your Saints Reborn folder. From then on Setup fetches a newer Setup
+by itself whenever an update needs one. The first update rebuilds everything,
+about as long as a first install. Your saves are copied into the new build's
+`dist\user` folder, and the old game is kept in `dist-v0.10` (Start menu:
+**Saints Reborn (v0.10)**) in case the new one has trouble on your PC; delete
+that folder once you don't need it. Native mods made for the old build need a
+new version for mod API 2 (see [modding](modding/README.md)).
+
+To try a test version before it's released, run
+`SaintsReborn-Setup.exe --update --branch <name>`; `--branch main` goes back.
+
 Co-op and multiplayer are built in, so they don't appear in the mod loader's
 list. They are always on.
+
+### Mac (Apple silicon)
+
+Download **SaintsReborn-Mac-Setup.zip** from the
+[latest release](https://github.com/whompay/SaintsReborn/releases/latest), unpack it,
+right-click **Install Saints Reborn** and choose **Open**, then choose your `.iso`. It
+installs the free tools it needs (Homebrew, Apple's Game Porting Toolkit, the same
+build tools as on Windows), builds the game in `~/SaintsReborn` and adds a
+**Saints Reborn** app. To update, double-click **Update Saints Reborn** in that folder.
+Details, the Terminal way and the Mac keys: [scripts/mac/README.md](scripts/mac/README.md).
 
 ### Linux (Steam Deck, desktop Linux)
 
@@ -67,9 +92,8 @@ Proton.
 - Windows 10 or 11 (64-bit) and a GPU with Direct3D 12 support.
 - [Visual Studio 2022](https://visualstudio.microsoft.com/downloads/)
   (Community or Build Tools, both free) with the **Desktop development with
-  C++** workload and these individual components:
-  - C++ Clang Compiler for Windows
-  - C++ CMake tools for Windows
+  C++** workload and the individual component C++ CMake tools for Windows.
+  Setup downloads the compiler (LLVM/clang 22.1.8, about 820 MB) once.
 - [Git for Windows](https://git-scm.com/download/win).
 - About 15 GB of free disk space and 16 GB of RAM. The first build takes
   30–90 minutes depending on your CPU.
@@ -129,8 +153,11 @@ Options, set by creating a file next to `saintsrow.exe`:
 | `res_scale.txt` | Internal resolution scale: `1` (720p), `2` (default) or `3`. |
 | `start_windowed` | Start in a window instead of fullscreen. The file can be empty. |
 | `mouse_sensitivity.txt` | Mouse sensitivity, `1.0` by default. |
+| `aa.txt` | Anti-aliasing of the finished picture: `none` (the default on a PC), `fxaa` (the default on a Mac) or `fxaa_extreme`. |
+| `look.txt` | The picture's look, as mods set it with `set_look`: the 14 numbers described in `modding/include/wml.h`, or `off`. Off by default on a PC; on a Mac a little sharpening and contrast. |
+| `audio_gain.txt` | Sound volume as a factor from `0.05` to `2.0`; `1.0` is the game's own mix. |
 | `fps_cap.txt` | Frame rate cap. F10 writes it for you. |
-| `ram_cache_mb.txt` | Memory for caching reads from the game's packfiles, in MB (`0` turns it off). The default depends on your RAM. |
+| `physical_ext.txt` | A second 512 MB block of console memory, used by the co-op mod for other players' clothing and bodies: `1` (the default) or `0` for the console's 512 MB only. The block needs Direct3D 12 on an AMD GPU; with other GPUs or Vulkan the game runs without it. |
 | `gpu_queue.txt` | How many GPU command buffers may be queued, `4` by default. `0` waits for every buffer (slower, for troubleshooting). |
 | `gpu_max_lag.txt` | How far the GPU thread may fall behind the game, in microseconds, `4000` by default. `0` means no limit. |
 | `gpu_timing` | An empty file with this name logs the GPU time per frame by kind of work (draws, render target copies, texture loads, resolves, uploads) every 2 seconds. |
@@ -152,7 +179,7 @@ input. This repository adds the Saints Row-specific parts:
 
 | Path | Contents |
 |---|---|
-| `config/saintsrow_manifest.toml` | Recompiler configuration: ABI helpers, functions static analysis misses, mid-function hooks |
+| `project/saintsrow_manifest.toml` | Recompiler configuration: functions static analysis misses, mid-function hooks |
 | `project/src/stubs.cpp` | Game-specific replacements for recompiled functions and kernel calls |
 | `project/src/main.cpp` | Program entry: memory setup, window, runtime |
 | `project/src/render_fixes.cpp` | Rendering setup changes for PC (single-pass rendering) |
@@ -160,7 +187,8 @@ input. This repository adds the Saints Row-specific parts:
 | `tools/glyphgen` | Makes the keyboard button pictures from your game files during setup |
 | `project/src/wml`, `project/launcher` | Whompay's Mod Loader and its launcher |
 | `modding` | Mod API header, examples and documentation |
-| `patches/rexglue-sdk.patch` | Changes to the SDK that the game needs |
+| `patches/rexglue-sdk` | Changes to the SDK that the game needs (a patch series per topic) |
+| `patches/minhook-trampoline.patch` | MinHook fix so mods can hook functions that start with AVX code |
 | `tools/xiso_extract` | Xbox disc image (XDVDFS) extractor |
 | `scripts/setup.ps1` | The build script behind `setup.bat` |
 
@@ -193,4 +221,6 @@ works with.
   contributors.
 - [Xenia](https://xenia.jp) by Ben Vanik and contributors, which the SDK is
   derived from.
+- [Game Porting Toolkit](https://developer.apple.com/games) by Apple, packaged by
+  [Gcenx](https://github.com/Gcenx/game-porting-toolkit), which the Mac setup uses.
 - Volition, for the game.

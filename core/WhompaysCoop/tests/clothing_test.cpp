@@ -18,6 +18,287 @@ void Check(bool ok, const std::string& what) {
   if (!ok) ++failures;
 }
 
+// ---- A full server (research notes/server/clothing_at_the_cap.md) ----
+// The pool's plan and tick as coop.cpp runs them (ClothingPlan,
+// ClothingBaseReserve, ClothingGiveBack, ClothingPoolTick), on the real
+// Slot_sizes and the outfits of the 11-player test of 2026-12-19: this game's
+// own player (14 items, the game's own set) and 10 others joining 3 s apart,
+// all within 15 m. core_first = false is the rule before (the base layer as a
+// whole). Returns what the 10 are shown in after 5 min.
+struct ServerResult { unsigned bare_torso = 0, bare_legs = 0, hair = 0, shoes = 0, hats = 0, extras = 0, core_only = 0, takes = 0, dressings = 0; double mb = 0; };
+ServerResult FullServer(bool core_first, unsigned pool_mb, unsigned players = 10) {
+  static const uint32_t slot[kCategories] = {275000, 91000, 103000, 91000, 58000, 320000, 600000, 476000, 308000, 715000, 103000, 152000, 431000, 0, 0, 123000, 123000,
+                                             55000, 55000, 55000, 125000, 125000, 60000, 119000, 197000, 82000, 82000, 82000, 82000,
+                                             16500, 16500, 16500, 16500, 16500, 16500, 16500, 16500, 16500, 16500, 16500, 16500, 16500, 16500, 16500,
+                                             747000, 70000, 70000, 70000, 70000, 70000, 70000, 70000, 70000, 104000};
+  const std::vector<int> basic{9, 8, 11, 5, 10, 53, 0, 3, 4, 12};   // (coop_bot "basic" and its fedora)
+  const std::vector<int> big{8, 11, 10, 3, 53, 24, 15, 16, 1, 2, 4, 0, 9, 6, 17, 18, 21, 20, 19, 22, 12, 25, 26, 27, 28};   // ("big")
+  const std::vector<int> real{0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 24, 53};   // (the other game's player, 13 items)
+  const std::vector<int> own{9, 8, 11, 5, 10, 53, 1, 2, 3, 4, 24, 12, 0, 6};
+  struct Comp { uint32_t buffer = 0, bytes = 0; int owner = -1; bool coop = false; };   // owner -1: free, -2: this game's player
+  struct Player {
+    std::vector<int> cats; Tier tier = kFull; bool here = false; Fit fit; uint64_t ess = 0, next_change = 0, upgrade_after = 0; uint32_t epoch = 0;
+    bool upgrading = false; uint64_t hold = 0;
+  };
+  std::vector<Comp> ring[kCategories];
+  std::vector<Arena> arenas;
+  std::vector<Spare> spares;
+  std::vector<Player> pl(players);
+  ServerResult out;
+  uint32_t epoch = 1, next_base = 0xA0000000;
+  for (int c = 0; c < kCategories; ++c) if (slot[c]) ring[c].push_back({0, 0, -1, false});
+  for (int c : own) ring[c][0].owner = -2;
+  for (unsigned i = 0; i < players; ++i) pl[i].cats = i == 0 ? real : (i == 1 || i == 5 || i == 7 || i == 8) ? basic : big;
+  const uint64_t promoted = Bit(kHeadwear);   // (every outfit here wears its hair in the hat wear: the hat goes with it, Promote)
+  auto held = [&](int i, uint16_t* h) { std::fill(h, h + kCategories, uint16_t(0)); for (int c = 0; c < kCategories; ++c) for (const Comp& k : ring[c]) h[c] += k.owner == i; };
+  auto arena_room = [&]() { return ArenasBytes(arenas) + kArenaBytes <= uint64_t(pool_mb) << 20; };
+  auto add = [&](int c) {
+    const uint32_t bytes = BufferBytes(slot[c]);
+    uint32_t buffer = SpareTake(spares, bytes);
+    if (!buffer) buffer = ArenaTake(arenas, bytes);
+    if (!buffer && arena_room()) { arenas.push_back({next_base, 0, kArenaBytes}); next_base += kArenaBytes; ++epoch; buffer = ArenaTake(arenas, bytes); }
+    if (!buffer) return false;
+    ring[c].push_back({buffer, bytes, -1, true});
+    return true;
+  };
+  auto plan = [&](int i, Tier tier) {
+    Player& p = pl[i];
+    const unsigned n = unsigned(p.cats.size());
+    p.ess = core_first ? Essential(p.cats.data(), n) : 0;
+    const uint64_t base_bits = promoted | p.ess;
+    uint16_t want[kCategories], mine[kCategories], reserve[kReserveSlots] = {};
+    Want(p.cats.data(), n, tier, want, base_bits, p.ess);
+    held(i, mine);
+    for (unsigned j = 0; j < players; ++j) {
+      if (int(j) == i || !pl[j].here) continue;
+      uint16_t theirs[kCategories];
+      held(int(j), theirs);
+      const uint64_t e = core_first ? Essential(pl[j].cats.data(), unsigned(pl[j].cats.size())) : 0;
+      for (int c : pl[j].cats) if (BaseFor(c, promoted | e) && !theirs[c]) { ++reserve[c]; if (e & Bit(c)) ++reserve[kCategories + c]; }
+    }
+    Grow g[kCategories];
+    uint64_t headroom = 0;
+    for (int c = 0; c < kCategories; ++c) {
+      if (!want[c] && !reserve[c]) continue;
+      unsigned in_use = 0;
+      for (const Comp& k : ring[c]) in_use += k.owner != -1;
+      g[c].count = unsigned(ring[c].size()); g[c].others = in_use - mine[c];
+      if (BaseFor(c, base_bits)) g[c].base = want[c]; else g[c].rest = want[c];
+      if (p.ess & Bit(c)) g[c].ess = want[c];
+      g[c].reserve = reserve[c]; g[c].reserve_ess = reserve[kCategories + c];
+      if (BaseFor(c, base_bits)) headroom += uint64_t(want[c]) * BufferBytes(slot[c]);
+    }
+    auto rest_ok = [&](const Grow* gg, int stage) {
+      uint64_t need = 0, room = 0;
+      std::vector<Spare> sp = spares;
+      for (int c = 0; c < kCategories; ++c)
+        for (unsigned k = gg[c].count; k < StageTarget(gg[c], stage); ++k) if (!SpareTake(sp, BufferBytes(slot[c]))) need += BufferBytes(slot[c]);
+      if (!need) return true;
+      for (const Arena& a : arenas) { const uint32_t at = AlignUp(a.used, kBufferAlign); if (at < a.size) room += a.size - at; }
+      room += (uint64_t(pool_mb) << 20) - std::min<uint64_t>(uint64_t(pool_mb) << 20, ArenasBytes(arenas));
+      return RestFits(need, headroom, room);
+    };
+    const int stages = GrowRings(g, add, rest_ok);
+    int usable[kCategories] = {};
+    for (int c = 0; c < kCategories; ++c)
+      usable[c] = (p.ess & Bit(c)) ? Usable(g[c].count, g[c].others) : BaseFor(c, base_bits) ? UsableBase(g[c].count, g[c].others, g[c].reserve_ess)
+                                                                                         : UsableRest(g[c].count, g[c].others, g[c].reserve);
+    const unsigned before = p.fit.kept;
+    p.fit = FitOutfit(p.cats.data(), n, tier, usable, base_bits, p.ess);
+    p.fit.grown = stages; p.fit.essential = p.ess;
+    for (int c = 0; c < kCategories; ++c) for (Comp& k : ring[c]) if (k.owner == i) k.owner = -1;   // (its pieces come off, what the plan kept goes on)
+    for (unsigned k = 0; k < n; ++k) {
+      if (!p.fit.keep[k]) continue;
+      for (Comp& comp : ring[p.cats[k]]) if (comp.owner == -1) { comp.owner = i; break; }
+    }
+    if (p.here && p.fit.kept < before) ++epoch;
+    p.tier = tier; p.here = true; p.epoch = epoch; ++out.dressings;
+  };
+  auto give_back = [&](uint64_t cats) {
+    unsigned back = 0;
+    for (int c = 0; c < kCategories; ++c) {
+      if (!(cats & Bit(c))) continue;
+      for (size_t k = 0; k < ring[c].size();)
+        if (ring[c][k].coop && ring[c][k].owner == -1) { SpareAdd(spares, arenas, {ring[c][k].buffer, ring[c][k].bytes}); ring[c].erase(ring[c].begin() + long(k)); ++back; }
+        else ++k;
+    }
+    if (back) ++epoch;
+  };
+  auto buffer_room = [&](uint64_t cats) {
+    for (int c = 0; c < kCategories; ++c) if ((cats & Bit(c)) && slot[c] && BufferRoom(spares, arenas, BufferBytes(slot[c]))) return true;
+    return false;
+  };
+  auto take_helps = [&](int i, uint64_t lacking) {   // (coop.cpp ClothingTakeHelps)
+    std::vector<Spare> sp = spares; std::vector<Arena> ar = arenas;
+    unsigned freed = 0;
+    for (int c = 0; c < kCategories; ++c) for (const Comp& k : ring[c]) {
+      if (k.owner != i || (pl[i].ess & Bit(c))) continue;
+      if (lacking & Bit(c)) return true;
+      if (k.coop) { SpareAdd(sp, ar, {k.buffer, k.bytes}); ++freed; }
+    }
+    if (!freed) return false;
+    for (int c = 0; c < kCategories; ++c) if ((lacking & Bit(c)) && BufferRoom(sp, ar, BufferBytes(slot[c]))) return true;
+    return false;
+  };
+  bool base_pressure = false, core_pressure = false;
+  uint64_t next_pool = 0;
+  for (uint64_t t = 0; t <= 300000; t += 1000) {
+    // A join every 3 s: its first dressing (the base layer, or torso and legs only, while someone lacks them).
+    if (t % 3000 == 0 && t / 3000 < players) {
+      const int i = int(t / 3000);
+      plan(i, core_pressure ? kCore : base_pressure ? kBase : kFull);
+      pl[i].next_change = t + kSwapMs;
+      continue;
+    }
+    View v[12];
+    uint64_t coop_extras = 0, free_cats = 0, waiting = 0;
+    unsigned n = 0; int who[12];
+    for (unsigned i = 0; i < players; ++i) {
+      const Player& p = pl[i];
+      if (!p.here) continue;
+      View& x = v[n]; who[n++] = int(i);
+      x.dressed = true; x.distance = 2.0f + float(i); x.tier = p.tier; x.extras = p.fit.extras; x.distant = p.fit.distant; x.lacking = p.fit.lacking;
+      x.next_change = p.next_change; x.upgrade_after = p.upgrade_after; x.changed = p.epoch != epoch; x.wearing = p.fit.kept > 0; x.on_screen = true;
+      for (int c = 0; c < kCategories; ++c) if ((p.fit.lacking & Bit(c)) && BaseFor(c, promoted)) x.base_lacking |= Bit(c);
+      x.core_lacking = p.fit.lacking & p.ess; x.base_lacking |= x.core_lacking;
+      waiting |= x.lacking | x.distant;
+    }
+    for (int c = 0; c < kCategories; ++c) {
+      bool coop = false, free = false;
+      for (const Comp& k : ring[c]) { coop |= k.coop; free |= k.owner == -1; }
+      if (coop && !BaseLayer(c)) coop_extras |= Bit(c);
+      if (free) free_cats |= Bit(c);
+    }
+    const bool room = arena_room();
+    const uint64_t base_lacking = room ? 0 : BaseLackingAll(v, n), core_lacking = core_first && !room ? CoreLackingAll(v, n) : 0;
+    const bool core = core_lacking != 0;
+    base_pressure = base_lacking != 0; core_pressure = core;
+    bool base_room = room, core_room = room;
+    if (base_lacking) {
+      give_back(core ? ~core_lacking : ~base_lacking);
+      base_room = buffer_room(base_lacking); core_room = core && buffer_room(core_lacking);
+      free_cats = 0;
+      for (int c = 0; c < kCategories; ++c) for (const Comp& k : ring[c]) if (k.owner == -1) free_cats |= Bit(c);
+      for (unsigned i = 0; i < n; ++i) v[i].changed = pl[size_t(who[i])].epoch != epoch;
+    }
+    if (t < next_pool) continue;
+    bool any_lacking = false;
+    for (unsigned i = 0; i < n; ++i) any_lacking |= v[i].lacking != 0;
+    const Change change = PickChange(v, n, any_lacking, free_cats, core ? core_room : base_lacking ? base_room : room || buffer_room(waiting), t, base_lacking != 0, core);
+    if (change.index >= 0) {
+      Player& p = pl[size_t(who[change.index])];
+      const bool up = (p.tier == kBase && change.tier == kFull && v[change.index].distance > kNearM) || (p.tier == kCore && change.tier == kBase);
+      plan(who[change.index], change.tier);
+      if (up) { p.hold = NextUpgradeHold(p.hold, p.fit.left_short != 0); p.upgrade_after = t + p.hold; }
+      p.next_change = t + kSwapMs; next_pool = t + (core ? kCoreGapMs : kPoolGapMs);
+      continue;
+    }
+    if (!MayTakeExtras(core ? core_lacking : base_lacking, free_cats, core ? core_room : base_room, false)) continue;
+    Change take = PickTake(v, n, coop_extras, t);
+    if (take.index < 0 && core) {
+      for (unsigned i = 0; i < n; ++i) v[i].core_take = take_helps(who[i], core_lacking);
+      take = PickTake(v, n, 0, t, true);
+    }
+    if (take.index < 0) continue;
+    Player& d = pl[size_t(who[take.index])];
+    if (take.tier == kCore) d.upgrade_after = t + kUpgradeHoldMs;
+    plan(who[take.index], take.tier);
+    d.next_change = t + kSwapMs; next_pool = t + (core ? kCoreGapMs : kPoolGapMs); ++out.takes;
+  }
+  for (unsigned i = 0; i < players; ++i) {
+    uint16_t h[kCategories];
+    held(int(i), h);
+    uint64_t worn = 0, on = 0;
+    for (int c : pl[i].cats) worn |= Bit(c);
+    for (int c = 0; c < kCategories; ++c) if (h[c]) on |= Bit(c);
+    out.bare_torso += BareTorso(worn, on); out.bare_legs += BareLegs(worn, on);
+    out.hair += h[0] != 0; out.shoes += h[11] != 0; out.hats += h[12] != 0; out.core_only += pl[i].tier == kCore;
+    for (int c : pl[i].cats) if (!BaseFor(c, promoted) && c != kCoat && h[c]) ++out.extras;
+  }
+  uint64_t bytes = 0;
+  for (int c = 0; c < kCategories; ++c) for (const Comp& k : ring[c]) if (k.coop) bytes += k.bytes;
+  out.mb = double(bytes) / 1048576.0;
+  return out;
+}
+
+// ---- A change of plan on one character (clothing_at_the_cap.md, round 2) ----
+// The game's side as read in its code: a wear is a queued request (8248D088)
+// whose node is linked when the queue runs it, once a frame (8248B588), and
+// its piece shows `load` frames later (8248AD88); a take-off unlinks the node
+// at once (8248D198). A piece of a category the record already wears takes a
+// free component beside the old one (free: the old node stays until taken
+// off) or, with none, the old node's own when its load is done (8248BAE0).
+// Pieces are (category << 8 | cut). Returns the frames in which the
+// character had no loaded top or no loaded trousers while the plan going on
+// had one (BareNow), and counts the frames an item of both plans was off.
+struct Toy {
+  struct Node { uint32_t piece; int left; };
+  std::vector<Node> nodes;
+  std::vector<uint32_t> queue;
+  unsigned load = 6; bool free_component = true;
+  static int Cat(uint32_t piece) { return int(piece >> 8); }
+  void Wear(uint32_t piece) { queue.push_back(piece); }
+  void TakeOff(uint32_t piece) { for (size_t i = 0; i < nodes.size(); ++i) if (nodes[i].piece == piece) { nodes.erase(nodes.begin() + long(i)); return; } }
+  void Frame() {
+    for (uint32_t piece : queue) nodes.push_back({piece, int(load)});
+    queue.clear();
+    for (size_t i = 0; i < nodes.size(); ++i) {
+      if (nodes[i].left <= 0 || --nodes[i].left) continue;
+      if (free_component) continue;
+      for (size_t k = 0; k < i; ++k) if (Cat(nodes[k].piece) == Cat(nodes[i].piece)) { nodes.erase(nodes.begin() + long(k)); --i; break; }   // (the swap)
+    }
+  }
+  bool Busy() const { if (!queue.empty()) return true; for (const Node& x : nodes) if (x.left > 0) return true; return false; }
+  // (left -1: a node whose piece is gone, no component: what the clothes check finds.)
+  std::vector<RecordNode> Nodes() const { std::vector<RecordNode> out; for (const Node& x : nodes) out.push_back({x.piece, x.left >= 0}); return out; }
+  bool Loaded(uint32_t piece) const { for (const Node& x : nodes) if (x.piece == piece && !x.left) return true; return false; }
+  uint64_t LoadedCats() const { uint64_t b = 0; for (const Node& x : nodes) if (!x.left) b |= Bit(Cat(x.piece)); return b; }
+};
+struct ChangeResult { unsigned bare = 0, both_off = 0, frames = 0, full = 0, loaded_off = 0; };   // loaded_off: frames a piece of both plans that was loaded at the start wasn't
+// was / next: the pieces of the plan on the character and of the one going on.
+// before_round_2: everything the diff names comes off first, the wear is read
+// right after it was asked (no node yet), so it is dressed again in full.
+ChangeResult ChangePlan(Toy& toy, const std::vector<uint32_t>& was, const std::vector<uint32_t>& next, bool before_round_2) {
+  ChangeResult out;
+  uint64_t planned = 0;
+  for (uint32_t p : next) planned |= Bit(Toy::Cat(p));
+  std::vector<uint32_t> stay;
+  for (uint32_t p : next) if (std::find(was.begin(), was.end(), p) != was.end() && toy.Loaded(p)) stay.push_back(p);
+  auto frame = [&]() {
+    toy.Frame(); ++out.frames;
+    out.bare += BareNow(planned, 0, toy.LoadedCats());
+    for (uint32_t p : stay) if (!toy.Loaded(p)) { ++out.loaded_off; break; }
+    for (uint32_t p : next) if (std::find(was.begin(), was.end(), p) != was.end() && !toy.Loaded(p)) { ++out.both_off; break; }
+  };
+  const Diff d = DressDiff(next.data(), unsigned(next.size()), toy.Nodes());
+  for (uint32_t p : d.stale) toy.TakeOff(p);
+  if (before_round_2) for (uint32_t p : d.off) toy.TakeOff(p);
+  frame();                                                            // step 0 -> step 2
+  for (size_t i = 0; i < next.size(); ++i) if (d.wear[i]) toy.Wear(next[i]);
+  if (before_round_2) {
+    if (NotWorn(next.data(), d.wear, toy.Nodes())) {                  // (read before the queue ran: every new item)
+      ++out.full;
+      for (uint32_t p : was) toy.TakeOff(p);
+      for (uint32_t p : next) toy.TakeOff(p);
+      toy.queue.clear();
+      frame(); frame();                                               // steps 0, 1
+      for (uint32_t p : next) toy.Wear(p);
+    }
+    while (toy.Busy()) frame();
+    return out;
+  }
+  bool same_update = true;
+  for (uint64_t waited = 0; !WearSettled(same_update, !toy.queue.empty(), toy.Busy(), waited); waited += 20) { frame(); same_update = false; }
+  for (uint32_t p : d.off) {                                          // step 3
+    bool replaced = false, loaded = false;
+    for (size_t i = 0; i < next.size(); ++i) if (d.wear[i] && Toy::Cat(next[i]) == Toy::Cat(p)) { replaced = true; loaded = toy.Loaded(next[i]); }
+    if (MayTakeOff(replaced, loaded)) toy.TakeOff(p);
+  }
+  out.full += NotWorn(next.data(), d.wear, toy.Nodes()) != 0;        // (after the queue ran: none)
+  frame();
+  return out;
+}
+
 }  // namespace
 
 int main() {
@@ -145,8 +426,8 @@ int main() {
     // New outfit: hair, another shirt 0x21, pants, the hat.
     const uint32_t next[] = {0x10, 0x21, 0x30, 0x40};
     const Diff d = DressDiff(next, 4, nodes);
-    Check(d.ok && d.off == std::vector<uint32_t>{0x20, 0x40} && d.wear == std::vector<uint8_t>{0, 1, 0, 1} && d.worn == 2 && d.kept == 2,
-          "dress diff: the old shirt comes off, the new one goes on; hair and pants stay; a piece taken over comes off and goes on again");
+    Check(d.ok && d.off == std::vector<uint32_t>{0x20} && d.stale == std::vector<uint32_t>{0x40} && d.wear == std::vector<uint8_t>{0, 1, 0, 1} && d.worn == 2 && d.kept == 2,
+          "dress diff: the old shirt comes off (after the new one is on), the new one goes on; hair and pants stay; a piece taken over comes off first and goes on again");
     // The plan left the hat off now (memory): it comes off, nothing new goes on.
     const uint32_t base[] = {0x10, 0x20, 0x30};
     const Diff b = DressDiff(base, 3, {{0x10, true}, {0x20, true}, {0x30, true}, {0x40, true}});
@@ -163,7 +444,91 @@ int main() {
     Check(e.ok && e.off.empty() && e.worn == 4, "dress diff: nothing on yet, all of it goes on");
     // After the wear: the new shirt has a node, the hat doesn't (the game didn't put it on alone).
     Check(NotWorn(next, d.wear, {{0x10, true}, {0x21, false}, {0x30, true}}) == 1 && NotWorn(next, d.wear, {{0x21, false}, {0x40, false}}) == 0,
-          "dress diff: an item the game didn't put on alone is seen (that outfit is dressed in full once)");
+          "dress diff: an item the game left off is seen once its queue ran");
+    // When the wear may be read, and when a dropped piece may come off.
+    Check(!WearSettled(true, false, false, 5000) && !WearSettled(false, true, false, 100) && !WearSettled(false, false, true, 100) && WearSettled(false, false, false, 20) &&
+          WearSettled(false, true, true, kWearWaitMs),
+          "wear settled: not in the update of the wear, not with requests queued or a piece loading; after 3 s whatever is queued");
+    Check(MayTakeOff(false, false) && MayTakeOff(true, true) && !MayTakeOff(true, false), "take-off: a replaced piece stays until its replacement is loaded; one just dropped goes");
+  }
+  // Round 2: a change of plan (tier) on a dressed character, on the game's model (Toy). The outfit of the 11-player test's
+  // real player: hair, undershirt, overshirt, pants, shoes, a hat, glasses; the overshirt in another cut in the smaller plans.
+  {
+    enum : uint32_t { hair = 0x001, under = 0x501, over = 0x601, over_b = 0x602, pants = 0x901, shoes = 0xB01, hat = 0xC01, glasses = 0x1801 };   // (category << 8 | cut)
+    const std::vector<uint32_t> core{under, pants}, base{hair, under, over_b, pants, shoes}, full{hair, under, over, pants, shoes, hat, glasses};
+    const std::vector<std::vector<uint32_t>> walk{core, base, full, base, core, full};
+    for (int free_component = 0; free_component < 2; ++free_component) {
+      ChangeResult before, after;
+      for (int old = 0; old < 2; ++old) {
+        Toy toy; toy.free_component = free_component != 0;
+        for (uint32_t p : full) toy.Wear(p);
+        while (toy.Busy()) toy.Frame();
+        std::vector<uint32_t> was = full;
+        ChangeResult sum;
+        for (const std::vector<uint32_t>& next : walk) {
+          const ChangeResult r = ChangePlan(toy, was, next, old != 0);
+          sum.bare += r.bare; sum.both_off += r.both_off; sum.frames += r.frames; sum.full += r.full;
+          was = next;
+        }
+        bool exact = toy.nodes.size() == was.size();
+        for (uint32_t p : was) exact = exact && toy.Loaded(p);
+        Check(exact, std::string("plan change (") + (old ? "before" : "round 2") + (free_component ? ", a free component" : ", the swap") + "): the character ends in exactly the last plan");
+        (old ? before : after) = sum;
+      }
+      std::printf("      6 plan changes (%s): before %u bare frames, %u with an item of both plans off, %u dressed in full; round 2: %u, %u, %u\n",
+                  free_component ? "a free component beside" : "the game's swap", before.bare, before.both_off, before.full, after.bare, after.both_off, after.full);
+      Check(before.full > 0 && before.bare > 0 && before.both_off > 0, "plan change, before: read right after the wear every new item looks refused: dressed in full, bare meanwhile");
+      Check(after.bare == 0 && after.both_off == 0 && after.full == 0, "plan change, round 2: no frame without a top or trousers, no item of both plans ever off, no full dressing");
+    }
+    // The new piece of a category never loads (no component): the old one stays on, nothing is bare.
+    Toy stuck;
+    for (uint32_t p : base) stuck.Wear(p);
+    while (stuck.Busy()) stuck.Frame();
+    stuck.load = 100000;
+    const ChangeResult s = ChangePlan(stuck, base, full, false);
+    Check(s.bare == 0 && stuck.Loaded(over_b) && !stuck.Loaded(over), "plan change, round 2: a new shirt that doesn't load leaves the old one on (3 s, then noted as it is)");
+  }
+  // Round 2: a piece the clothes check finds gone (the stand-ins' hair on the Mac: a node, no component, 10 s after the
+  // first dressing) is put back alone; before, the whole outfit came off and went on again for it.
+  {
+    enum : uint32_t { hair = 0x001, under = 0x501, over = 0x601, pants = 0x901, shoes = 0xB01, hat = 0xC01 };
+    const std::vector<uint32_t> outfit{hair, under, over, pants, shoes, hat};
+    Check(PutBackLost(true, true, true, 1) && !PutBackLost(true, false, true, 1) && !PutBackLost(true, true, false, 1) && !PutBackLost(false, true, true, 1) &&
+          !PutBackLost(true, true, true, 0),
+          "lost pieces: put back by difference on the same record with the count as expected; a new record, another count or no pool dresses in full");
+    Toy toy;
+    for (uint32_t p : outfit) toy.Wear(p);
+    while (toy.Busy()) toy.Frame();
+    toy.nodes[0].left = -1;   // (the hair: listed, no component)
+    const Diff d = DressDiff(outfit.data(), unsigned(outfit.size()), toy.Nodes());
+    Check(d.ok && d.stale == std::vector<uint32_t>{hair} && d.off.empty() && d.worn == 1 && d.kept == 5, "lost pieces: only the piece that is gone comes off and goes on again");
+    const ChangeResult r = ChangePlan(toy, outfit, outfit, false);
+    bool whole = toy.nodes.size() == outfit.size();
+    for (uint32_t p : outfit) whole = whole && toy.Loaded(p);
+    Check(whole && r.bare == 0 && r.loaded_off == 0 && r.full == 0, "lost pieces: the hair is back, the shirt and trousers never left, no piece that was loaded came off");
+    // Before: every listed piece off, then all of it on again.
+    Toy old;
+    for (uint32_t p : outfit) old.Wear(p);
+    while (old.Busy()) old.Frame();
+    old.nodes[0].left = -1;
+    for (uint32_t p : outfit) old.TakeOff(p);
+    unsigned bare = 0;
+    old.Frame(); old.Frame();
+    for (uint32_t p : outfit) old.Wear(p);
+    do { old.Frame(); bare += BareNow(Bit(kUndershirt) | Bit(kOvershirt) | Bit(kPants), 0, old.LoadedCats()); } while (old.Busy());
+    Check(bare > 0, "lost pieces, before: the whole outfit off and on for one piece, bare until it loaded again");
+  }
+  // Round 2: bare while dressing, and the first dressing kept hidden.
+  {
+    const uint64_t top = Bit(kUndershirt), legs = Bit(kPants), hat = Bit(kHeadwear);
+    Check(BareNow(top | legs, 0, legs) && BareNow(top | legs, 0, top) && !BareNow(top | legs, 0, top | legs) && !BareNow(top | legs | hat, 0, top | legs) &&
+          !BareNow(legs, 0, legs) && !BareNow(top | legs, top, legs) && BareNow(Bit(kCoat) | legs, 0, legs) && !BareNow(top | Bit(kOvershirt) | legs, 0, Bit(kOvershirt) | legs),
+          "bare: a planned top or trousers with no loaded piece (any top counts; one the game refused doesn't; a plan without a top isn't bare here)");
+    Check(HideBare(top | legs, legs) && HideBare(top | legs, top | hat) && !HideBare(top | legs, hat) && !HideBare(0, top),
+          "hide: a first dressing that left its top or trousers off for memory, not one that left a hat off");
+    Check(!ShowAgain(top | legs, 0, legs, 5000) && ShowAgain(top | legs, 0, top | legs, 5000) && ShowAgain(top | legs, 0, 0, kBareHideMs) && ShowAgain(top | legs, top, legs, 100) &&
+          ShowAgain(legs, 0, legs, 100),
+          "hide: shown once both are loaded, when the game refuses one, and after 20 s whatever is on");
   }
   // Which outfit changes next.
   {
@@ -696,6 +1061,284 @@ int main() {
     // (review L4) Dropped without a release.
     BodyRefs d; d.Take(2); d.Take(5); d.Drop(2);
     Check(d.held == (1u << 5) && d.Tick(1u << 5, 1000) == 0 && d.MayTake(7, 2), "body refs: a reference a world reset took is forgotten (its slot counts free)");
+  }
+
+  // Torso and legs first (research notes/server/clothing_at_the_cap.md).
+  {
+    // The outfit's top is the cheapest one that covers the chest: the undershirt, else the overshirt, else the coat; and the pants.
+    const int both[] = {0, 5, 6, 9, 12}, shirt[] = {6, 9, 11}, coat[] = {7, 0}, none[] = {0, 11, 12};
+    Check(Essential(both, 5) == (Bit(5) | Bit(9)) && Essential(shirt, 3) == (Bit(6) | Bit(9)) && Essential(coat, 2) == Bit(7) && Essential(none, 3) == 0,
+          "core: torso and legs = the undershirt (else the overshirt, else the coat) and the pants; nothing for an outfit without them");
+    Check(BareTorso(Bit(6) | Bit(9), Bit(9)) && !BareTorso(Bit(5) | Bit(6), Bit(5)) && !BareTorso(Bit(9), Bit(9)) && BareLegs(Bit(9), Bit(6)) && !BareLegs(Bit(0), 0),
+          "core: bare = the outfit lists a top / trousers and no piece of one is loaded (any top counts; an outfit without one is not bare)");
+    // kCore keeps only them; the coat that is an outfit's only top counts as its base layer (the caller passes promoted | essential).
+    const int cats[] = {0, 5, 6, 9, 11, 12};
+    const uint64_t ess = Essential(cats, 6);
+    uint16_t want[kCategories];
+    Want(cats, 6, kCore, want, ess, ess);
+    int usable[kCategories];
+    std::fill(usable, usable + kCategories, 1);
+    const Fit f = FitOutfit(cats, 6, kCore, usable, ess, ess);
+    Check(want[5] == 1 && want[9] == 1 && !want[0] && !want[6] && !want[11] && f.kept == 2 && f.on == ess && f.distant == (Bit(0) | Bit(6) | Bit(11) | Bit(12)) && !f.lacking,
+          "core: the torso-and-legs tier keeps the top and the pants, the rest is left off as for the distance (not 'short')");
+    const int c2[] = {7, 9};
+    std::fill(usable, usable + kCategories, 1);
+    const Fit g = FitOutfit(c2, 2, kBase, usable, Essential(c2, 2), Essential(c2, 2));
+    Check(g.kept == 2 && !g.extras, "core: a coat that is the only top goes on with the base layer");
+  }
+  {
+    // X (hair, shirt, pants, a hat) plans while Y stands bare (lacks shirt, pants and hair). Memory for 4, then 5, components.
+    auto rings = [](Grow* g) {
+      for (int c = 0; c < kCategories; ++c) g[c] = Grow{};
+      g[0] = {1, 1, 1, 0, 1, 0, 0};    // hair: X's base, Y's base
+      g[5] = {1, 1, 1, 0, 1, 1, 1};    // undershirt: X's top, Y's top
+      g[9] = {1, 1, 1, 0, 1, 1, 1};    // pants: the same
+      g[12] = {0, 0, 0, 1, 0, 0, 0};   // hat: X's rest
+    };
+    auto grow = [](unsigned budget, unsigned& added, Grow* g) {
+      added = 0;
+      return GrowRings(g, [&](int) { if (added == budget) return false; ++added; return true; }, [](const Grow*, int) { return true; });
+    };
+    Grow g[kCategories];
+    unsigned added = 0;
+    rings(g);
+    const int four = grow(4, added, g);
+    const bool tops = g[5].count == 3 && g[9].count == 3 && g[0].count == 1 && g[12].count == 0;
+    Check(four == kStageBase && tops && UsableBase(g[0].count, g[0].others, g[0].reserve_ess) == 0 && Usable(g[5].count, g[5].others) == 2,
+          "core: memory for 4: X's and Y's shirt and pants before X's own hair (X goes without hair, Y is not bare)");
+    rings(g);
+    const int five = grow(5, added, g);
+    Check(five == kStageOthersBase && g[0].count == 2 && g[12].count == 0, "core: then X's hair, then Y's, and only then the hat");
+    rings(g);
+    Check(grow(2, added, g) == kStageOthersCore && g[5].count == 2 && g[9].count == 2, "core: memory for 2: X's own shirt and pants first");
+    // A second-layer undershirt never takes the component another player's only top needs.
+    Check(UsableBase(3, 1, 1) == 1 && UsableBase(2, 1, 1) == 0 && UsableBase(2, 1, 0) == 1, "core: a second layer leaves the others' tops in its category alone");
+    // (Without essentials the stages are the old ones.)
+    Grow o{2, 1, 1, 0, 1};
+    Check(StageTarget(o, kStageCore) == 0 && StageTarget(o, kStageOthersCore) == 0 && StageTarget(o, kStageBase) == 2 && StageTarget(o, kStageOthersBase) == 3 &&
+          StageTarget(o, kStageSpare) == 4, "core: clothing_core_first = 0 grows as before (base layer, the others', the rest, a spare)");
+  }
+  {
+    // While a top or trousers are lacked: only that player's retry; then extras, then another's hair and shoes when that frees a buffer that fits.
+    const uint64_t hat = Bit(12), pants = Bit(9), hair = Bit(0);
+    View v[3];
+    v[0] = {true, 10, kFull, hat, 0, 0, 0};          // wears a hat
+    v[1] = {true, 30, kBase, 0, hat, hair, 0};       // lacks its hair (base layer)
+    v[2] = {true, 50, kBase, 0, hat, pants, 0};      // lacks its pants
+    v[1].base_lacking = hair; v[2].base_lacking = v[2].core_lacking = pants;
+    Check(CoreLackingAll(v, 3) == pants && PickChange(v, 3, true, hair, false, 1000, true, true).index < 0 &&
+              PickChange(v, 3, true, pants, false, 1000, true, true).index == 2 && PickChange(v, 3, true, 0, true, 1000, true, true).index == 2,
+          "core: while trousers are lacked nobody's hair is retried; the bare player is, on a free component or room");
+    Change take = PickTake(v, 3, hat, 1000, true);
+    const bool extras_first = take.index == 0 && take.tier == kBase;
+    v[0].tier = kBase; v[0].extras = 0;
+    const bool none = PickTake(v, 3, hat, 1000, true).index < 0;   // (nobody's other items would free a buffer that fits)
+    v[0].core_take = v[1].core_take = true;
+    take = PickTake(v, 3, hat, 1000, true);
+    Check(extras_first && none && take.index == 1 && take.tier == kCore && PickTake(v, 3, hat, 1000).index < 0,
+          "core: extras first; then the farthest player whose hair and shoes free a buffer that fits, down to its torso and legs; never without the pressure");
+    // Its way back: once nobody is bare, memory changed, and what it left off fits; not before its hold.
+    View k{true, 40, kCore, 0, hair | Bit(11), 0, 0};
+    k.upgrade_after = 60000;
+    const bool held = PickChange(&k, 1, false, hair | Bit(11), false, 30000).index < 0;
+    const Change back = PickChange(&k, 1, false, hair | Bit(11), false, 60000);
+    const bool part = PickChange(&k, 1, false, hair, false, 60000).index < 0;
+    const Change room = PickChange(&k, 1, true, 0, true, 60000, true);
+    k.changed = false;
+    Check(held && back.index == 0 && back.tier == kBase && part && room.index == 0 && room.tier == kBase && PickChange(&k, 1, false, hair | Bit(11), true, 60000).index < 0,
+          "core: back into its base layer (not straight into the full outfit) after its hold, when all it left off fits and memory changed");
+    View s{true, 200, kNone, 0, pants | hair, 0, 0};
+    s.core_lacking = 0;
+    Check(PickChange(&s, 1, true, 0, true, 1000, true, true).index < 0, "core: a shed player waits while another's top or trousers are short");
+  }
+  {
+    // The wear option the game takes. The 11-player test: a workshirt sent as wear option 7, "tucked" for high pants in this
+    // game's table (the sender's table had the extra-high cut there), worn with zoot pants (extra high): left off by the game.
+    enum { kHigh = 3, kExtraHigh = 4, kSuspenders = 9, kZoot = 70, kBling = 200 };
+    WearOption o[4];
+    o[0].name = 1; o[0].incompatible.Set(kZoot); o[0].piece = true;                              // untucked: not with zoot pants
+    o[1].name = 2; o[1].required.Set(kHigh); o[1].piece = true;                                  // tucked, high pants (sent)
+    o[2].name = 2; o[2].required.Set(kExtraHigh); o[2].required.Set(kSuspenders); o[2].piece = true;   // tucked, suspenders
+    o[3].name = 2; o[3].incompatible.Set(kSuspenders); o[3].piece = true;                        // tucked, extra high
+    Flags zoot, jeans, nothing, braces;
+    zoot.Set(kExtraHigh); zoot.Set(kZoot); jeans.Set(kHigh); braces = zoot; braces.Set(kSuspenders);
+    Check(PickWearOption(o, 4, 1, jeans) == 1 && PickWearOption(o, 4, 1, zoot) == 3 && PickWearOption(o, 4, 1, braces) == 2 && PickWearOption(o, 4, 1, nothing) == 3,
+          "wear: the sent option when the game takes it; else the same style in a cut whose flags are set (zoot pants: the extra-high one)");
+    o[3].piece = false;
+    Check(PickWearOption(o, 4, 1, zoot) == 1 && PickWearOption(o, 4, 0, zoot) == 0 && PickWearOption(o, 4, 9, zoot) == 9,
+          "wear: nothing that fits (no piece, or ruled out): as sent; an option whose flags are set is never changed, nor an index out of range");
+    o[0].incompatible = Flags{};
+    Check(PickWearOption(o, 4, 1, zoot) == 0, "wear: another style when no cut of the same one fits (a shirt rather than none)");
+    Flags f; f.Set(255); f.Set(256); f.Set(0);
+    Check(f.w[0] == 1 && f.w[3] == (uint64_t(1) << 63) && zoot.HasAll(nothing) && !jeans.HasAll(zoot) && braces.Any(zoot) && !jeans.Any(zoot), "wear: 256 flags");
+  }
+  {
+    // Round 2: any item the game left off, asked with the slot's own flags. A hat in three wears: over big hair, over short
+    // hair, a second style for short hair; and a necklace that needs a neckline.
+    enum { kBigHair = 20, kShortHair = 21, kHood = 22, kNeck = 30 };
+    WearOption hat[3];
+    hat[0].name = 5; hat[0].required.Set(kBigHair); hat[0].piece = true;
+    hat[1].name = 5; hat[1].required.Set(kShortHair); hat[1].incompatible.Set(kHood); hat[1].piece = true;
+    hat[2].name = 6; hat[2].required.Set(kShortHair); hat[2].piece = true;
+    Flags big, shortcut, hooded, none;
+    big.Set(kBigHair); shortcut.Set(kShortHair); hooded = shortcut; hooded.Set(kHood);
+    Check(RetryWearOption(hat, 3, 0, shortcut) == 1 && RetryWearOption(hat, 3, 1, big) == 0 && RetryWearOption(hat, 3, 0, hooded) == 2,
+          "retry: a hat sent in the wear for other hair goes on in the one this game's flags allow, the same name first, else another");
+    Check(RetryWearOption(hat, 3, 1, hooded) == 2 && RetryWearOption(hat, 3, 1, shortcut) == 1 && RetryWearOption(hat, 3, 0, none) == 0 && RetryWearOption(hat, 3, 7, big) == 7,
+          "retry: an option a set flag rules out counts as refused too; one that passes isn't changed (left off for another reason); nothing fits: as sent");
+    hat[1].piece = false; hat[2].piece = false;
+    Check(RetryWearOption(hat, 3, 0, shortcut) == 0, "retry: never an option that has no piece here");
+    WearOption chain[2];
+    chain[0].name = 9; chain[0].required.Set(kNeck); chain[0].piece = true;
+    chain[1].name = 9; chain[1].piece = true;
+    Check(RetryWearOption(chain, 2, 0, none) == 1 && RetryWearOption(chain, 2, 0, shortcut) == 1 && PickWearOption(chain, 2, 0, none) == 1,
+          "retry: a necklace cut for a neckline nothing sets goes on in its plain cut");
+  }
+  {
+    // Round 2: which cut an item means. The long-sleeve workshirt's 14 wear options (MeshIDs) in the game's own table and
+    // in the built-in Playa Choice table (customization_items.xtbl and core/SaintsRebornClothing/playa_choice/items.xml).
+    const uint16_t game[14] = {394, 393, 396, 380, 379, 381, 382, 383, 384, 385, 395, 397, 398, 399};
+    const uint16_t playa[14] = {394, 393, 396, 380, 379, 381, 382, 384, 385, 395, 398, 399, 383, 397};
+    Check(CutIndex(playa, 14, 7, game[7]) == 12 && CutIndex(game, 14, 12, playa[12]) == 7 && CutIndex(playa, 14, 3, game[3]) == 3 && CutIndex(playa, 14, 11, game[11]) == 13,
+          "cut: the stand-ins' tucked workshirt (index 7 in the game's table) is index 12 with Playa Choice, and back; an option that didn't move stays");
+    Check(CutIndex(playa, 14, 7, kCutUnknown) == 7 && CutIndex(playa, 14, 7, 700) == 7 && CutIndex(playa, 14, 20, 383) == 12 && CutIndex(playa, 0, 3, 383) == 3,
+          "cut: an id not known or not in this table leaves the sent index (the wear-option fallback decides); an index past the list is still found by id");
+    const uint16_t twice[4] = {366, 0, 0, 0};
+    Check(CutIndex(twice, 4, 2, 0) == 2 && CutIndex(twice, 4, 0, 0) == 1, "cut: an id several entries share keeps the sent index when that holds it, else the first (as 82318318)");
+    // The ids in the worn message's unused bytes: a 3-item list, 256 bytes of room.
+    uint8_t bytes[256] = {3, 0x18, 0xE1, 0xC3, 0x0E, 1, 2, 3, 4, 5, 6, 7, 8};
+    const size_t length = 13;
+    const std::vector<uint16_t> ids{383, 332, 844, 749, kCutUnknown, 0};
+    const bool put = PutCuts(bytes, sizeof(bytes), length, ids);
+    Check(put && bytes[0] == 3 && bytes[4] == 0x0E && bytes[12] == 8 && bytes[13] == 'C' && bytes[13 + 3 + 9] == 0, "cut ids: written after the list, the list itself untouched");
+    Check(GetCuts(bytes, sizeof(bytes), length) == ids, "cut ids: read back (12 bits each: MeshID to 844, VariantID to 749, unknown)");
+    uint8_t old_game[256] = {3, 0x18, 0xE1, 0xC3, 0x0E, 1, 2, 3, 4, 5, 6, 7, 8};
+    Check(GetCuts(old_game, sizeof(old_game), length).empty() && GetCuts(bytes, sizeof(bytes), 9).empty() && GetCuts(bytes, sizeof(bytes), 0).empty(),
+          "cut ids: none from a game that sends none (zero bytes after the list), nor for a list of another length");
+    uint8_t big_list[256] = {37};
+    std::vector<uint16_t> many(74, 1);
+    uint8_t fits[256] = {36};
+    Check(!PutCuts(big_list, sizeof(big_list), 149, many) && PutCuts(fits, sizeof(fits), 145, std::vector<uint16_t>(72, 5)) && GetCuts(fits, sizeof(fits), 145).size() == 72 &&
+          !PutCuts(bytes, sizeof(bytes), length, {1, 2}) && !PutCuts(bytes, sizeof(bytes), 12, ids),
+          "cut ids: up to 36 items fit in the message; more, or not one pair per item: left out (the list goes as before)");
+  }
+  {
+    // Round 2: a player lacking its top isn't held by its own 10 s (the retry still needs memory to have changed).
+    View j{true, 5, kCore, 0, 0, Bit(kPants), 60000};
+    j.core_lacking = Bit(kPants); j.changed = true;
+    const Change now = PickChange(&j, 1, true, Bit(kPants), false, 52000, true, true);
+    j.changed = false;
+    Check(now.index == 0 && now.tier == kCore && PickChange(&j, 1, true, Bit(kPants), false, 52000, true, true).index < 0,
+          "core: the retry of a player without trousers comes before its 10 s are up, once memory changed");
+  }
+  {
+    // The 11-player test's outfits on its memory (20 MB of arenas at the floor) and with more and less.
+    const ServerResult before = FullServer(false, 20), after = FullServer(true, 20), roomy = FullServer(true, 30);
+    std::printf("      20 MB, the base layer as a whole: bare torso %u, bare legs %u, hair %u, shoes %u, hats %u of 10; %.1f MB, %u takes, %u dressings\n",
+                before.bare_torso, before.bare_legs, before.hair, before.shoes, before.hats, before.mb, before.takes, before.dressings);
+    std::printf("      20 MB, torso and legs first:      bare torso %u, bare legs %u, hair %u, shoes %u, hats %u of 10 (%u in torso and legs only); %.1f MB, %u takes, %u dressings\n",
+                after.bare_torso, after.bare_legs, after.hair, after.shoes, after.hats, after.core_only, after.mb, after.takes, after.dressings);
+    Check(before.bare_torso + before.bare_legs > 0 && after.bare_torso == 0 && after.bare_legs == 0,
+          "full server, 20 MB: the base layer as a whole leaves players without trousers; torso and legs first leaves none bare");
+    Check(roomy.bare_torso + roomy.bare_legs == 0 && roomy.hair == 10 && roomy.hats == 10 && roomy.core_only == 0 && roomy.takes <= 1,
+          "full server, 30 MB (render_inst_pool_mb = 4): everyone in full, nobody taken down");
+    bool never_worse = true;
+    for (unsigned mb : {12u, 14u, 16u, 18u, 22u, 24u}) {
+      const ServerResult a = FullServer(false, mb), b = FullServer(true, mb);
+      std::printf("      %u MB: bare torso + legs %u -> %u\n", mb, a.bare_torso + a.bare_legs, b.bare_torso + b.bare_legs);
+      never_worse = never_worse && b.bare_torso + b.bare_legs <= a.bare_torso + a.bare_legs && (mb < 14 || b.bare_torso == 0);
+    }
+    Check(never_worse, "full server, 12-24 MB: never more bare players than before, and from 14 MB never a bare torso");
+  }
+
+  // ---- performance_review_2026-12-20 ----
+  {
+    // #6: the small extras, by the game's category names (0x827ACBD8).
+    Check(SmallExtra("finger left ring") && SmallExtra("socks") && SmallExtra("hair beard") && SmallExtra("hair eyebrows") && SmallExtra("piercing nose middle") &&
+          SmallExtra("necklace low") && SmallExtra("medallion medium") && SmallExtra("pennant high") && SmallExtra("left wrist") && SmallExtra("right wrist") &&
+          !SmallExtra("hair head") && !SmallExtra("headwear") && !SmallExtra("eyewear") && !SmallExtra("coat") && !SmallExtra("shoes") && !SmallExtra("belts") &&
+          !SmallExtra("tattoo back") && !SmallExtra("undershirt") && !SmallExtra("overshirt") && !SmallExtra("pants") && !SmallExtra("Skin") && !SmallExtra(nullptr),
+          "detail: the small extras by name; torso, legs, coat, shoes, hair, headwear, eyewear, belts, tattoos stay");
+    Check(!DetailFar(39, false, 40) && DetailFar(41, false, 40) && DetailFar(35, true, 40) && !DetailFar(29, true, 40) && !DetailFar(500, false, 0) && !DetailFar(500, true, 0),
+          "detail: off beyond 40 m, back within 30 m; never with clothing_detail_m = 0");
+    bool off = false; unsigned flips = 0;
+    for (int t = 0; t < 120; ++t) { const bool f = DetailFar(t % 2 ? 45.0f : 35.0f, off, 40); flips += f != off; off = f; }
+    Check(flips == 1, "detail: a player walking 35-45 m back and forth for 2 min changes once (10 m hysteresis)");
+    // The test's category numbers: 1-4 facial hair, 10 socks, 15-16 wrists, 17-22 necklaces / medallions / pennant, 25-28 fingers, 29-43 piercings.
+    uint64_t mask = Bit(1) | Bit(2) | Bit(3) | Bit(4) | Bit(10);
+    for (int c = 15; c <= 22; ++c) mask |= Bit(c);
+    for (int c = 25; c <= 43; ++c) mask |= Bit(c);
+    const std::vector<int> big{8, 11, 10, 3, 53, 24, 15, 16, 1, 2, 4, 0, 9, 6, 17, 18, 21, 20, 19, 22, 12, 25, 26, 27, 28};
+    const uint64_t ess = Essential(big.data(), unsigned(big.size()));
+    uint16_t want[kCategories];
+    Want(big.data(), unsigned(big.size()), kFull, want, 0, ess, mask);
+    int usable[kCategories];
+    std::fill(usable, usable + kCategories, 5);
+    const Fit far_fit = FitOutfit(big.data(), unsigned(big.size()), kFull, usable, 0, ess, mask);
+    std::fill(usable, usable + kCategories, 5);
+    const Fit near_fit = FitOutfit(big.data(), unsigned(big.size()), kFull, usable, 0, ess, 0);
+    std::fill(usable, usable + kCategories, 5);
+    const Fit base_fit = FitOutfit(big.data(), unsigned(big.size()), kBase, usable, 0, ess, mask);
+    Check(want[25] == 0 && want[10] == 0 && want[12] == 1 && want[24] == 1 && want[0] == 1 && want[9] == 1 && want[6] == 1 &&
+          far_fit.left_detail == 17 && far_fit.kept == 8 && far_fit.detail == (mask & ~Bit(29) & ~Bit(30) & ~Bit(31) & ~Bit(32) & ~Bit(33) & ~Bit(34) & ~Bit(35) & ~Bit(36) & ~Bit(37) & ~Bit(38) & ~Bit(39) & ~Bit(40) & ~Bit(41) & ~Bit(42) & ~Bit(43)) &&
+          !far_fit.distant && !far_fit.lacking && (far_fit.on & (Bit(12) | Bit(24) | Bit(0) | Bit(6) | Bit(9) | Bit(11))) == (Bit(12) | Bit(24) | Bit(0) | Bit(6) | Bit(9) | Bit(11)) &&
+          near_fit.kept == 25 && !near_fit.left_detail && base_fit.left_detail == 0 && base_fit.left_far == near_fit.kept - base_fit.kept,
+          "detail: the 25-item outfit far away: 17 small extras off (no component asked for them), its hair, hat, glasses, shirt, pants, shoes on; near: all 25");
+    // Which player's small extras change: the farthest off first, then the nearest back on (not with someone lacking its base layer).
+    View v[3];
+    v[0].dressed = v[1].dressed = v[2].dressed = true;
+    v[0].distance = 50; v[0].detail_on = Bit(25);
+    v[1].distance = 70; v[1].detail_on = Bit(25);
+    v[2].distance = 20; v[2].detail_far = true; v[2].detail_off = Bit(25);
+    const DetailChange d1 = PickDetail(v, 3, 40, 1000, true);
+    v[1].detail_far = true; v[1].detail_on = 0; v[1].detail_off = Bit(25); v[1].next_change = 11000;
+    const DetailChange d2 = PickDetail(v, 3, 40, 1000, true);
+    v[0].detail_far = true; v[0].detail_on = 0; v[0].detail_off = Bit(25);
+    const DetailChange d3 = PickDetail(v, 3, 40, 1000, true), d4 = PickDetail(v, 3, 40, 1000, false), d5 = PickDetail(v, 3, 0, 1000, true);
+    v[2].detail_off = 0;
+    const DetailChange d6 = PickDetail(v, 3, 40, 1000, true);
+    Check(d1.index == 1 && d1.off && d2.index == 0 && d2.off && d3.index == 2 && !d3.off && d4.index < 0 && d5.index < 0 && d6.index < 0,
+          "detail: the farthest goes first, then the nearest comes back; none while a base layer is lacking, none with clothing_detail_m = 0, none with nothing to change");
+  }
+  {
+    // #2: the re-dress loop at the cap (PC round 3, Player 10: "room for headwear" 13 times in 130 s, the hat left off each time).
+    Check(NextRoomHold(0, false) == kUpgradeHoldMs && NextRoomHold(kUpgradeHoldMs, false) == 2 * kUpgradeHoldMs && NextRoomHold(kUpgradeHoldMaxMs, false) == kUpgradeHoldMaxMs &&
+          NextRoomHold(2 * kUpgradeHoldMs, true) == 0, "room: a retry that put nothing on holds the next one 60 s, doubling to 480 s; one that put something on clears it");
+    Fit same; same.lacking = Bit(12); same.kept = 5; same.on = Bit(0) | Bit(9);
+    Fit hat = same; hat.on |= Bit(12); hat.kept = 6; hat.lacking = 0;
+    Check(!RoomGained(Bit(12), 5, same) && RoomGained(Bit(12), 5, hat), "room: gained only when something it lacked went on");
+    auto loop = [&](bool hold) {
+      View x; x.dressed = true; x.distance = 10; x.tier = kFull; x.lacking = Bit(12);
+      uint64_t next_pool = 0, next_change = 0, room_hold = 0, room_after = 0, bump_at = 0;
+      uint32_t epoch = 1, dressed_epoch = 0;
+      unsigned tries = 0;
+      for (uint64_t t = 0; t <= 130000; t += 1000) {
+        if (bump_at && t >= bump_at) { ++epoch; bump_at = 0; }   // (its plan's unused component given back 5 s later: the epoch moves)
+        x.changed = dressed_epoch != epoch; x.next_change = next_change; x.room_after = hold ? room_after : 0;
+        if (t < next_pool || PickChange(&x, 1, true, 0, true, t).index < 0) continue;
+        ++tries;
+        dressed_epoch = ++epoch; bump_at = t + 5000;   // (its own component added: the epoch moves before it is noted)
+        room_hold = NextRoomHold(room_hold, RoomGained(Bit(12), 5, same)); room_after = t + room_hold;
+        next_change = t + kSwapMs; next_pool = t + kPoolGapMs;
+      }
+      return tries;
+    };
+    const unsigned before = loop(false), after = loop(true);
+    std::printf("      room retries in 130 s that put nothing on: %u before, %u with the hold\n", before, after);
+    View y; y.dressed = true; y.lacking = Bit(12); y.room_after = 100000;
+    Check(before >= 12 && after <= 2 && PickChange(&y, 1, true, 0, true, 1000).index < 0 && PickChange(&y, 1, true, Bit(12), true, 1000).index == 0,
+          "room: the loop of 13 retries in 130 s is 2 with the hold; a free component in what it lacks is never held back");
+  }
+  {
+    // #1: a queued first dressing's character is shown once its top and trousers are loaded, at most 5 s after the wear.
+    const uint64_t e = Bit(kOvershirt) | Bit(kPants);
+    Check(ShowFirst(e, 0, e, 100) && !ShowFirst(e, 0, Bit(kPants), 1000) && ShowFirst(e, 0, Bit(kPants), kFirstHideMs) && ShowFirst(e, Bit(kOvershirt), Bit(kPants), 100) &&
+          ShowFirst(0, 0, 0, 0), "first dressing: shown with its top and trousers loaded, 5 s after the wear at most, at once when the game refuses one or it wears neither");
+    // (The merged test) Hidden from its character made: while its first dressing isn't on (waiting for its turn, under way) it
+    // stays hidden whatever is loaded, and never past 20 s from being made.
+    Check(!ShowFirstNow(true, e, 0, e, 0, 3200) && !ShowFirstNow(true, 0, 0, 0, 99999, 19999) && ShowFirstNow(true, e, 0, 0, 0, kBareHideMs) &&
+          ShowFirstNow(false, e, 0, e, 100, 3300) && !ShowFirstNow(false, e, 0, Bit(kPants), 1000, 4000) && ShowFirstNow(false, e, 0, Bit(kPants), 1000, kBareHideMs),
+          "first dressing: hidden from its character made until it is on and loaded, 20 s at most in all");
   }
 
   std::printf("%s: %d failure(s)\n", failures ? "FAILED" : "ALL PASSED", failures);

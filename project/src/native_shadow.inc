@@ -28,8 +28,8 @@ inline void S16(u8* b, u32 a, u32 v) { u16 x = __builtin_bswap16(u16(v)); std::m
 inline void S32(u8* b, u32 a, u32 v) { v = __builtin_bswap32(v); std::memcpy(G(b, a), &v, 4); }
 inline void S64(u8* b, u32 a, u64 v) { v = __builtin_bswap64(v); std::memcpy(G(b, a), &v, 8); }
 inline double LFd(u8* b, u32 a) { const u32 v = L32(b, a); float f; std::memcpy(&f, &v, 4); return double(f); }
-inline __m128i MaskL(u32 lo) { return _mm_load_si128(reinterpret_cast<const __m128i*>(&rex::ppc::VectorMaskL[lo * 16])); }
-inline __m128i MaskR(u32 lo) { return _mm_load_si128(reinterpret_cast<const __m128i*>(&rex::ppc::VectorMaskR[lo * 16])); }
+inline __m128i MaskL(u32 lo) { return _mm_load_si128(reinterpret_cast<const __m128i*>(&rex::ppc::simd::kVectorMaskL[lo * 16])); }
+inline __m128i MaskR(u32 lo) { return _mm_load_si128(reinterpret_cast<const __m128i*>(&rex::ppc::simd::kVectorMaskR[lo * 16])); }
 // lvlx / lvrx on guest memory (as the recompiler emits them).
 inline __m128 Lvlx(u8* b, u32 a) {
     return _mm_castsi128_ps(_mm_shuffle_epi8(_mm_load_si128(reinterpret_cast<const __m128i*>(G(b, a & ~15u))), MaskL(a & 15)));
@@ -146,7 +146,7 @@ bool Run(PPCContext& ctx, u8* base, bool count) {
     {
         const u32 nstrips = L16(b, P + 40);
         if (nstrips) {
-            ctx.fpscr.disableFlushMode();
+            ctx.fpscr.DisableFlushMode();
             const double f0 = LFd(b, 0x820875ECu);
             const float f0f = float(f0);
             bool flush_on = false;
@@ -180,18 +180,18 @@ bool Run(PPCContext& ctx, u8* base, bool count) {
                         double dx, dy, dz;
                         if (!flush_on) {
                             // First lit/unlit test of this call: the original's exact sequence.
-                            ctx.fpscr.disableFlushMode();
+                            ctx.fpscr.DisableFlushMode();
                             dx = F(lxb) - F(vxb); dy = F(lyb) - F(vyb); dz = F(lzb) - F(vzb);
-                            ctx.fpscr.enableFlushModeUnconditional();
+                            ctx.fpscr.EnableFlushModeUnconditional();
                             flush_on = true;
                         } else {
                             // Flush mode stays on between tests: same results unless a denormal is
                             // involved (then this test runs with flush mode off, as the original).
                             dx = F(lxb) - F(vxb); dy = F(lyb) - F(vyb); dz = F(lzb) - F(vzb);
                             if (Den(lxb) | Den(lyb) | Den(lzb) | Den(vxb) | Den(vyb) | Den(vzb) | Tiny(dx) | Tiny(dy) | Tiny(dz)) {
-                                ctx.fpscr.disableFlushModeUnconditional();
+                                ctx.fpscr.DisableFlushModeUnconditional();
                                 dx = F(lxb) - F(vxb); dy = F(lyb) - F(vyb); dz = F(lzb) - F(vzb);
-                                ctx.fpscr.enableFlushModeUnconditional();
+                                ctx.fpscr.EnableFlushModeUnconditional();
                                 ++slow_tests;
                             }
                         }
@@ -223,7 +223,7 @@ bool Run(PPCContext& ctx, u8* base, bool count) {
                     end = s32(s16(L16(b, S + 0))) + s32(s16(L16(b, S + 2)));
                 }
             }
-            if (flush_on) ctx.fpscr.disableFlushModeUnconditional();  // as after the original's last test
+            if (flush_on) ctx.fpscr.DisableFlushModeUnconditional();  // as after the original's last test
         }
     }
     const uint64_t T2 = timing ? __rdtsc() : 0;
@@ -422,7 +422,7 @@ void Verify(PPCContext& ctx, u8* base) {
     const uint64_t t3 = __rdtsc();
     if (!ran) {
         std::memcpy(G(base, P + kLo), v_orig.data(), kHi - kLo);
-        ctx.fpscr.setcsr(ctx.fpscr.csr);
+        ctx.fpscr.SetCSR(ctx.fpscr.csr);
         return;
     }
     u32 diff = 0xFFFFFFFF;
@@ -432,7 +432,7 @@ void Verify(PPCContext& ctx, u8* base) {
     }
     const bool csr_bad = (c0.fpscr.csr & 0xFFC0) != (ctx.fpscr.csr & 0xFFC0);
     std::memcpy(G(base, P + kLo), v_orig.data(), kHi - kLo);  // the original's result stands
-    ctx.fpscr.setcsr(ctx.fpscr.csr);
+    ctx.fpscr.SetCSR(ctx.fpscr.csr);
     std::lock_guard lock(vm);
     ++v_calls;
     if (diff != 0xFFFFFFFF) { ++v_bad; if (v_first_off == 0xFFFFFFFF) v_first_off = diff; }

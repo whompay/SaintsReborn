@@ -1,0 +1,1319 @@
+From 06db951d0eee9801a795ac322ba18ec258735b3d Mon Sep 17 00:00:00 2001
+From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 20:20:58 -0700
+Subject: [PATCH 09/14] Saints Reborn: texture cache: direct resolve, cube
+ faces, lookup memos
+
+Stage 4 (texture cache part of the renderer bridge port).
+
+- Direct resolve, texture side: snapshots of scaled resolves (48, LRU,
+  freed by submission) are copied straight into the consuming texture
+  instead of a reload from the scaled resolve buffer; on at resolution scale
+  > 1 unless "direct_resolve_off"; memory skip only with
+  "direct_resolve_skip_memory". The render target cache drives it.
+- Cube textures: one watch per face; only the outdated faces reload
+  ("cube_partial_load.off"), inside upstream's UpdateAndWatch / watch-lock
+  rewrite.
+- Texture lookup cache (4096 entries, "texture_lookup_cache.off"),
+  fetch-constant and sampler-parameter memos ("gpu_memo.off").
+- Bindful null SRVs sample white, as the bindless ones.
+- Dropped: the per-load statistics, resolve_test, the A/B switch.
+---
+ src/gpu/xenos/d3d12/texture_cache.cpp    | 568 ++++++++++++++++++++++-
+ src/gpu/xenos/d3d12/texture_cache.h      | 151 ++++++
+ src/gpu/xenos/pipeline/texture/cache.cpp | 177 ++++++-
+ src/gpu/xenos/pipeline/texture/cache.h   |  61 ++-
+ 4 files changed, 940 insertions(+), 17 deletions(-)
+
+diff --git a/src/gpu/xenos/d3d12/texture_cache.cpp b/src/gpu/xenos/d3d12/texture_cache.cpp
+index 002ab7b9..1d3d99a9 100644
+--- a/src/gpu/xenos/d3d12/texture_cache.cpp
++++ b/src/gpu/xenos/d3d12/texture_cache.cpp
+@@ -14,10 +14,15 @@
+ #include <cfloat>
+ #include <cstddef>
+ #include <cstring>
++#include <format>
+ #include <memory>
++#include <mutex>
++#include <string>
+ #include <utility>
++#include <vector>
+ 
+ #include <rex/assert.h>
++#include <rex/chrono.h>
+ #include <rex/platform/perf.h>
+ #include "gpu/xenos/d3d12/command_processor.h"
+ #include "gpu/xenos/d3d12/shared_memory.h"
+@@ -30,6 +35,7 @@
+ #include <rex/bit.h>
+ #include "gpu/xenos/host/d3d12/d3d12_upload_buffer_pool.h"
+ #include "gpu/xenos/host/d3d12/d3d12_objects.h"
++#include "gpu/xenos/d3d12/flag_files.h"  // cached dist switch-file checks
+ 
+ namespace rex::gpu::d3d12 {
+ 
+@@ -570,9 +576,11 @@ bool D3D12TextureCache::Initialize() {
+   null_srv_descriptor_heap_start_ = null_srv_descriptor_heap_->GetCPUDescriptorHandleForHeapStart();
+   D3D12_SHADER_RESOURCE_VIEW_DESC null_srv_desc;
+   null_srv_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
++  // Saints Reborn: unbound textures sample as opaque white (1, 1, 1, 1) rather than transparent
++  // black, so materials multiplying by them are not blacked out.
+   null_srv_desc.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(
+-      D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0, D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0,
+-      D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0, D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0);
++      D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1, D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1,
++      D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1, D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1);
+   null_srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+   null_srv_desc.Texture2DArray.MostDetailedMip = 0;
+   null_srv_desc.Texture2DArray.MipLevels = 1;
+@@ -601,12 +609,30 @@ bool D3D12TextureCache::Initialize() {
+       provider.OffsetViewDescriptor(null_srv_descriptor_heap_start_,
+                                     std::to_underlying(NullSRVDescriptorIndex::kCube)));
+ 
++  // Saints Reborn: switches read once from dist files.
++  if (!RexFlagExistsW(L"gpu_memo.off")) {
++    sampler_memo_ = std::make_unique<SamplerMemoEntry[]>(kSamplerMemoSize);
++  }
++  cube_partial_load_ = !RexFlagExistsW(L"cube_partial_load.off");
++  REXGPU_INFO("Partial cube texture reload {}", cube_partial_load_ ? "ON" : "OFF");
++
+   return true;
+ }
+ 
+ void D3D12TextureCache::ClearCache() {
+   TextureCache::ClearCache();
+ 
++  // Saints Reborn: direct resolve snapshots are dropped with the textures, later resolves take
++  // new ones.
++  {
++    std::lock_guard<std::mutex> lock(direct_resolve_mutex_);
++    for (DirectResolveSnapshot& snapshot : direct_resolves_) {
++      snapshot.valid = false;
++      snapshot.consumer = nullptr;
++      snapshot.written_to_consumer = false;
++    }
++  }
++
+   srv_descriptor_cache_free_.clear();
+   srv_descriptor_cache_free_count_ = 0;
+   srv_descriptor_cache_allocated_ = 0;
+@@ -631,6 +657,12 @@ void D3D12TextureCache::BeginSubmission(u64 new_submission_index) {
+ }
+ 
+ void D3D12TextureCache::BeginFrame() {
++  // Saints Reborn: direct resolve snapshots are replaced least recently used first.
++  ++direct_resolve_frame_;
++  if (IsDrawResolutionScaled()) {
++    LogDirectResolveStats();
++  }
++
+   TextureCache::BeginFrame();
+ 
+   std::memset(unsupported_format_features_used_, 0, sizeof(unsupported_format_features_used_));
+@@ -878,7 +910,43 @@ D3D12TextureCache::SamplerParameters D3D12TextureCache::GetSamplerParameters(
+     const D3D12Shader::SamplerBinding& binding) const {
+   const auto& regs = GetRegisterFile();
+   xenos::TextureFetch fetch = regs.GetTextureFetch(binding.fetch_constant);
++  i32 anisotropic_override = command_processor_.GetGraphicsDriver().GetAnisotropicOverride();
++  if (!sampler_memo_) {
++    return GetSamplerParametersUncached(binding, fetch, anisotropic_override);
++  }
++
++  // Saints Reborn: taken from the memo when the same inputs were seen before.
++  u32 filters = static_cast<u32>(binding.mag_filter) |
++                (static_cast<u32>(binding.min_filter) << 8) |
++                (static_cast<u32>(binding.mip_filter) << 16) |
++                (static_cast<u32>(binding.aniso_filter) << 24);
++  u32 dwords[6];
++  static_assert(sizeof(dwords) == sizeof(fetch));
++  std::memcpy(dwords, &fetch, sizeof(dwords));
++  u64 hash = UINT64_C(0xC2B2AE3D27D4EB4F) ^ filters;
++  for (u32 dword : dwords) {
++    hash = (hash ^ dword) * UINT64_C(0xFF51AFD7ED558CCD);
++  }
++  hash ^= hash >> 31;
++  SamplerMemoEntry& memo = sampler_memo_[static_cast<u32>(hash) & (kSamplerMemoSize - 1)];
++  SamplerParameters parameters;
++  if (memo.filled && memo.filters == filters && memo.anisotropic_override == anisotropic_override &&
++      !std::memcmp(memo.dwords, dwords, sizeof(dwords))) {
++    parameters.value = memo.value;
++    return parameters;
++  }
++  parameters = GetSamplerParametersUncached(binding, fetch, anisotropic_override);
++  std::memcpy(memo.dwords, dwords, sizeof(dwords));
++  memo.filters = filters;
++  memo.anisotropic_override = anisotropic_override;
++  memo.value = parameters.value;
++  memo.filled = true;
++  return parameters;
++}
+ 
++D3D12TextureCache::SamplerParameters D3D12TextureCache::GetSamplerParametersUncached(
++    const D3D12Shader::SamplerBinding& binding, const xenos::TextureFetch& fetch,
++    i32 anisotropic_override) const {
+   SamplerParameters parameters;
+ 
+   xenos::ClampMode fetch_clamp_x, fetch_clamp_y, fetch_clamp_z;
+@@ -918,7 +986,6 @@ D3D12TextureCache::SamplerParameters D3D12TextureCache::GetSamplerParameters(
+   xenos::AnisoFilter aniso_filter = binding.aniso_filter == xenos::AnisoFilter::kUseFetchConst
+                                         ? fetch.aniso_filter
+                                         : binding.aniso_filter;
+-  i32 anisotropic_override = command_processor_.GetGraphicsDriver().GetAnisotropicOverride();
+   if (anisotropic_override > -1 && anisotropic_override < 6 && has_mips && !mip_base_map &&
+       min_mag_linear && mip_filter_bilinear_or_trilinear) {
+     aniso_filter = static_cast<xenos::AnisoFilter>(anisotropic_override);
+@@ -1337,6 +1404,7 @@ D3D12TextureCache::D3D12Texture::D3D12Texture(D3D12TextureCache& texture_cache,
+ 
+ D3D12TextureCache::D3D12Texture::~D3D12Texture() {
+   auto& d3d12_texture_cache = static_cast<D3D12TextureCache&>(GetTextureCache());
++  d3d12_texture_cache.ForgetDirectResolveTexture(this);
+   for (const auto& descriptor_pair : srv_descriptors_) {
+     d3d12_texture_cache.ReleaseTextureDescriptor(descriptor_pair.second);
+   }
+@@ -1455,6 +1523,14 @@ std::unique_ptr<TextureCache::Texture> D3D12TextureCache::CreateTexture(TextureK
+   desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+   // Untiling goes through a buffer rather than unordered access, as copying is infrequent.
+   desc.Flags = D3D12_RESOURCE_FLAG_NONE;
++  // Saints Reborn: direct resolve may write resolved render targets straight into single level 2D
++  // scaled resolve textures of the formats it handles, also with compute shaders.
++  if (key.scaled_resolve && key.dimension == xenos::DataDimension::k2DOrStacked &&
++      !key.mip_max_level &&
++      (key.format == xenos::TextureFormat::k_8_8_8_8 ||
++       key.format == xenos::TextureFormat::k_24_8_FLOAT)) {
++    desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
++  }
+   const gpu::d3d12::D3D12Provider& provider = command_processor_.GetD3D12Provider();
+   ID3D12Device* device = provider.GetDevice();
+   D3D12_RESOURCE_STATES resource_state = D3D12_RESOURCE_STATE_COPY_DEST;
+@@ -1473,6 +1549,12 @@ bool D3D12TextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
+   D3D12Texture& d3d12_texture = static_cast<D3D12Texture&>(texture);
+   TextureKey texture_key = d3d12_texture.GetKey();
+ 
++  // Saints Reborn: a texture written by its last resolve directly, or snapshotted by it, needs no
++  // untiling.
++  if (texture_key.scaled_resolve && TryLoadFromDirectResolve(texture, load_base, load_mips)) {
++    return true;
++  }
++
+   DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
+   ID3D12Device* device = command_processor_.GetD3D12Provider().GetDevice();
+ 
+@@ -1498,6 +1580,14 @@ bool D3D12TextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
+   u32 depth_or_array_size = texture_key.GetDepthOrArraySize();
+   u32 depth = is_3d ? depth_or_array_size : 1;
+   u32 array_size = is_3d ? 1 : depth_or_array_size;
++  // Saints Reborn: render to cube passes often update a face or two, and the faces have separate
++  // watches, so only the outdated faces of a cube base level are untiled and copied.
++  bool load_base_layers_partially =
++      load_base && cube_partial_load_ && dimension == xenos::DataDimension::kCube;
++  u32 base_layer_mask = load_base_layers_partially ? d3d12_texture.GetBaseOutdatedLayerMask() : 0;
++  auto is_base_layer_loaded = [&](u32 layer) {
++    return !load_base_layers_partially || (base_layer_mask & (UINT32_C(1) << layer));
++  };
+   xenos::TextureFormat guest_format = texture_key.format;
+   const xenos::FormatInfo* guest_format_info = xenos::FormatInfo::Get(guest_format);
+   u32 block_width = guest_format_info->block_width;
+@@ -1732,9 +1822,11 @@ bool D3D12TextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
+         command_list.D3DSetComputeRoot32BitConstants(
+             0, 1, &load_constants.host_offset, offsetof(LoadConstants, host_offset) / sizeof(u32));
+       }
+-      REX_ASSERT(copy_buffer_state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+-      command_processor_.SubmitBarriers();
+-      command_list.D3DDispatch(group_count_x, group_count_y, load_constants.size_blocks[2]);
++      if (!is_base || is_base_layer_loaded(layer)) {
++        REX_ASSERT(copy_buffer_state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++        command_processor_.SubmitBarriers();
++        command_list.D3DDispatch(group_count_x, group_count_y, load_constants.size_blocks[2]);
++      }
+       load_constants.guest_offset += level_array_layer_stride_bytes_scaled;
+       load_constants.host_offset += host_layer_size;
+     }
+@@ -1785,7 +1877,10 @@ bool D3D12TextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
+       source_box_ptr = nullptr;
+     }
+     for (u32 layer = 0; layer < array_size; ++layer) {
+-      command_list.D3DCopyTextureRegion(&location_dest, 0, 0, 0, &location_source, source_box_ptr);
++      if (level != 0 || is_base_layer_loaded(layer)) {
++        command_list.D3DCopyTextureRegion(&location_dest, 0, 0, 0, &location_source,
++                                          source_box_ptr);
++      }
+       location_dest.SubresourceIndex += texture_level_count;
+       location_source.PlacedFootprint.Offset += host_layer_size;
+     }
+@@ -1796,6 +1891,465 @@ bool D3D12TextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
+   return true;
+ }
+ 
++bool D3D12TextureCache::IsDirectResolveEnabled() {
++  if (!IsDrawResolutionScaled()) {
++    return false;
++  }
++  // Checked twice a second, so the switch works without a restart.
++  u64 now = rex::Clock::QueryHostUptimeMillis();
++  if (direct_resolve_enabled_ < 0 || now >= direct_resolve_enabled_next_check_) {
++    direct_resolve_enabled_next_check_ = now + 500;
++    int enabled = RexFlagExistsW(L"direct_resolve_off") ? 0 : 1;
++    if (enabled != direct_resolve_enabled_) {
++      direct_resolve_enabled_ = enabled;
++      REXGPU_INFO("Direct resolve {}", enabled ? "ON" : "OFF (direct_resolve_off file)");
++      if (!enabled) {
++        std::lock_guard<std::mutex> lock(direct_resolve_mutex_);
++        for (DirectResolveSnapshot& snapshot : direct_resolves_) {
++          snapshot.valid = false;
++        }
++      }
++    }
++  }
++  return direct_resolve_enabled_ == 1;
++}
++
++void D3D12TextureCache::CountDirectResolveSkip(u32 base, const char* reason) {
++  std::lock_guard<std::mutex> lock(direct_resolve_mutex_);
++  ++direct_resolve_stat_skips_[reason];
++  DirectResolveDestStats& dest_stats = direct_resolve_dest_stats_[base];
++  ++dest_stats.not_direct;
++  dest_stats.not_direct_reason = reason;
++}
++
++void D3D12TextureCache::CountResolveForStats(u32 base, u32 width, u32 height,
++                                             bool memory_skipped) {
++  std::lock_guard<std::mutex> lock(direct_resolve_mutex_);
++  DirectResolveDestStats& dest_stats = direct_resolve_dest_stats_[base];
++  dest_stats.width = width;
++  dest_stats.height = height;
++  ++dest_stats.resolves;
++  if (memory_skipped) {
++    ++dest_stats.memory_skipped;
++  }
++}
++
++void D3D12TextureCache::InvalidateDirectResolves(u32 start, u32 length, bool memory_written) {
++  u32 end = start + length;
++  std::lock_guard<std::mutex> lock(direct_resolve_mutex_);
++  for (DirectResolveSnapshot& snapshot : direct_resolves_) {
++    if (start >= snapshot.extent_end || snapshot.extent_start >= end) {
++      continue;
++    }
++    if (memory_written) {
++      snapshot.memory_stale = false;
++    }
++    if (snapshot.valid) {
++      snapshot.valid = false;
++      ++direct_resolve_stat_invalidated_;
++    }
++  }
++}
++
++bool D3D12TextureCache::IsDirectResolveMemorySkipEnabled() {
++  u64 now = rex::Clock::QueryHostUptimeMillis();
++  if (now >= direct_resolve_skip_memory_next_check_) {
++    direct_resolve_skip_memory_next_check_ = now + 500;
++    bool skip_memory = RexFlagExistsW(L"direct_resolve_skip_memory");
++    if (skip_memory != direct_resolve_skip_memory_) {
++      direct_resolve_skip_memory_ = skip_memory;
++      REXGPU_INFO("Direct resolve memory skip {}", skip_memory ? "ON" : "off");
++    }
++  }
++  return direct_resolve_skip_memory_ && IsDirectResolveEnabled();
++}
++
++bool D3D12TextureCache::CanSkipResolveMemory(u32 base) {
++  std::lock_guard<std::mutex> lock(direct_resolve_mutex_);
++  for (const DirectResolveSnapshot& snapshot : direct_resolves_) {
++    if (snapshot.base == base) {
++      return snapshot.consumer && !snapshot.never_skip && snapshot.consumer_streak >= 3;
++    }
++  }
++  return false;
++}
++
++void D3D12TextureCache::SetDirectResolveMemorySkipped(u32 base, bool skipped) {
++  std::lock_guard<std::mutex> lock(direct_resolve_mutex_);
++  for (DirectResolveSnapshot& snapshot : direct_resolves_) {
++    if (snapshot.base == base) {
++      snapshot.memory_stale = skipped;
++      if (skipped) {
++        ++direct_resolve_stat_memory_skips_;
++      }
++    }
++  }
++}
++
++void D3D12TextureCache::ForgetDirectResolveTexture(const Texture* texture) {
++  std::lock_guard<std::mutex> lock(direct_resolve_mutex_);
++  for (DirectResolveSnapshot& snapshot : direct_resolves_) {
++    if (snapshot.consumer == texture) {
++      snapshot.consumer = nullptr;
++      if (snapshot.written_to_consumer) {
++        // The contents were only in the destroyed texture.
++        snapshot.valid = false;
++      }
++      snapshot.written_to_consumer = false;
++    }
++  }
++}
++
++void D3D12TextureCache::OnScaledResolveRangeWrittenByCpu(u32 address_first, u32 address_last) {
++  std::lock_guard<std::mutex> lock(direct_resolve_mutex_);
++  for (DirectResolveSnapshot& snapshot : direct_resolves_) {
++    if (snapshot.valid && address_first < snapshot.extent_end &&
++        snapshot.extent_start <= address_last) {
++      snapshot.valid = false;
++      ++direct_resolve_stat_cpu_invalidated_;
++    }
++  }
++}
++
++ID3D12Resource* D3D12TextureCache::BeginDirectResolve(u32 base, u32 extent_start,
++                                                      u32 extent_length, u32 width, u32 height,
++                                                      u32 pitch_div_32,
++                                                      xenos::TextureFormat format,
++                                                      xenos::Endian endian,
++                                                      D3D12_RESOURCE_STATES state) {
++  DXGI_FORMAT dxgi_format = GetDXGIResourceFormat(format, width, height);
++  if (dxgi_format == DXGI_FORMAT_UNKNOWN) {
++    return nullptr;
++  }
++  u32 scaled_width = width * GetDrawResolutionScaleX();
++  u32 scaled_height = height * GetDrawResolutionScaleY();
++  u64 completed_submission = command_processor_.GetCompletedSubmission();
++  std::lock_guard<std::mutex> lock(direct_resolve_mutex_);
++  // Release replaced snapshot textures the GPU is done with.
++  direct_resolve_graveyard_.erase(
++      std::remove_if(direct_resolve_graveyard_.begin(), direct_resolve_graveyard_.end(),
++                     [completed_submission](const auto& released) {
++                       return released.first <= completed_submission;
++                     }),
++      direct_resolve_graveyard_.end());
++  // Every other snapshot overlapping the range is out of date now.
++  u32 extent_end = extent_start + extent_length;
++  DirectResolveSnapshot* slot = nullptr;
++  for (DirectResolveSnapshot& snapshot : direct_resolves_) {
++    if (snapshot.base == base && snapshot.width == width && snapshot.height == height &&
++        snapshot.dxgi_format == dxgi_format) {
++      slot = &snapshot;
++    } else if (snapshot.valid && extent_start < snapshot.extent_end &&
++               snapshot.extent_start < extent_end) {
++      snapshot.valid = false;
++      ++direct_resolve_stat_invalidated_;
++    }
++  }
++  // A matching consumer texture is written directly.
++  if (slot && slot->consumer) {
++    D3D12Texture& consumer = *static_cast<D3D12Texture*>(slot->consumer);
++    const TextureKey& consumer_key = consumer.GetKey();
++    if (consumer_key.GetWidth() == width && consumer_key.GetHeight() == height &&
++        consumer_key.format == format && consumer_key.pitch == pitch_div_32 &&
++        consumer_key.endianness == endian && GetDXGIResourceFormat(consumer_key) == dxgi_format) {
++      command_processor_.PushTransitionBarrier(consumer.GetResource(),
++                                               consumer.SetResourceState(state), state);
++      slot->extent_start = extent_start;
++      slot->extent_end = extent_end;
++      slot->valid = true;
++      slot->written_to_consumer = true;
++      slot->last_used_frame = direct_resolve_frame_;
++      ++direct_resolve_stat_direct_writes_;
++      ++direct_resolve_dest_stats_[base].direct_writes;
++      direct_resolve_last_wrote_consumer_ = true;
++      return consumer.GetResource();
++    }
++    slot->consumer = nullptr;
++  }
++  direct_resolve_last_wrote_consumer_ = false;
++  if (slot) {
++    slot->written_to_consumer = false;
++    slot->memory_stale = false;
++  } else {
++    if (direct_resolves_.size() >= kMaxDirectResolveSnapshots) {
++      // Replace the least recently used snapshot.
++      auto lru = std::min_element(
++          direct_resolves_.begin(), direct_resolves_.end(),
++          [](const DirectResolveSnapshot& a, const DirectResolveSnapshot& b) {
++            return a.last_used_frame < b.last_used_frame;
++          });
++      direct_resolve_graveyard_.emplace_back(command_processor_.GetCurrentSubmission(),
++                                             std::move(lru->resource));
++      *lru = DirectResolveSnapshot();
++      slot = &*lru;
++    } else {
++      slot = &direct_resolves_.emplace_back();
++    }
++    D3D12_RESOURCE_DESC desc = {};
++    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
++    desc.Width = scaled_width;
++    desc.Height = scaled_height;
++    desc.DepthOrArraySize = 1;
++    desc.MipLevels = 1;
++    desc.Format = dxgi_format;
++    desc.SampleDesc.Count = 1;
++    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
++    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
++    const gpu::d3d12::D3D12Provider& provider = command_processor_.GetD3D12Provider();
++    // The resolve writes the whole snapshot.
++    if (FAILED(provider.GetDevice()->CreateCommittedResource(
++            &gpu::d3d12::objects::kHeapPropertiesDefault, provider.GetHeapFlagCreateNotZeroed(),
++            &desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&slot->resource)))) {
++      REXGPU_ERROR("Direct resolve: failed to create a {}x{} snapshot texture", scaled_width,
++                   scaled_height);
++      *slot = DirectResolveSnapshot();
++      return nullptr;
++    }
++    slot->state = D3D12_RESOURCE_STATE_COPY_DEST;
++  }
++  slot->base = base;
++  slot->extent_start = extent_start;
++  slot->extent_end = extent_end;
++  slot->width = width;
++  slot->height = height;
++  slot->pitch_div_32 = pitch_div_32;
++  slot->format = format;
++  slot->endian = endian;
++  slot->dxgi_format = dxgi_format;
++  slot->valid = true;
++  slot->last_used_frame = direct_resolve_frame_;
++  if (slot->state != state) {
++    command_processor_.PushTransitionBarrier(slot->resource.Get(), slot->state, state);
++    slot->state = state;
++  }
++  ++direct_resolve_stat_snapshots_;
++  return slot->resource.Get();
++}
++
++bool D3D12TextureCache::TryLoadFromDirectResolve(Texture& texture, bool load_base,
++                                                 bool load_mips) {
++  bool handled = TryLoadFromDirectResolveInner(texture, load_base, load_mips);
++  // With direct resolve off every load goes the old way, which says nothing about the readers.
++  if (handled || !IsDirectResolveEnabled()) {
++    return handled;
++  }
++  // Loaded the old way: if the memory write of a resolve there was skipped, the memory is stale,
++  // and that destination is never skipped again.
++  const TextureKey& key = texture.GetKey();
++  u32 start = key.base_page << 12;
++  u32 end = start + texture.GetGuestBaseSize();
++  std::string why;
++  std::lock_guard<std::mutex> lock(direct_resolve_mutex_);
++  for (DirectResolveSnapshot& snapshot : direct_resolves_) {
++    if (start >= snapshot.extent_end || snapshot.extent_start >= end) {
++      continue;
++    }
++    if (why.empty()) {
++      why = std::format("{} ({}x{} fmt {} base {:08X}{})", direct_resolve_last_miss_reason_,
++                        key.GetWidth(), key.GetHeight(), static_cast<u32>(key.format), start,
++                        key.mip_max_level ? " mips" : "");
++    }
++    DirectResolveDestStats& dest_stats = direct_resolve_dest_stats_[snapshot.base];
++    ++dest_stats.old_way_loads;
++    dest_stats.old_way_reason = why;
++    if (!snapshot.never_skip) {
++      dest_stats.never_skip_reason = why;
++    }
++    // Only a read of memory whose last write was skipped matters. Other readers of the same
++    // memory, such as a depth view written by a later depth resolve, are fine while a normal
++    // write came last.
++    if (snapshot.memory_stale) {
++      ++direct_resolve_stat_stale_reads_;
++      REXGPU_WARN(
++          "Direct resolve: memory at {:08X} was read the old way after its write was skipped "
++          "({}) - no more skipping there",
++          snapshot.base, why);
++      snapshot.never_skip = true;
++      snapshot.consumer_streak = 0;
++    }
++  }
++  return false;
++}
++
++bool D3D12TextureCache::TryLoadFromDirectResolveInner(Texture& texture, bool load_base,
++                                                      bool load_mips) {
++  const TextureKey& key = texture.GetKey();
++  auto miss = [this](const char* reason) {
++    direct_resolve_last_miss_reason_ = reason;
++    std::lock_guard<std::mutex> lock(direct_resolve_mutex_);
++    ++direct_resolve_stat_load_misses_[reason];
++    ++direct_resolve_stat_scaled_loads_normal_;
++    return false;
++  };
++  if (!IsDirectResolveEnabled()) {
++    return miss("off");
++  }
++  if (!load_base || load_mips || key.mip_max_level) {
++    return miss("mips");
++  }
++  if (key.dimension != xenos::DataDimension::k2DOrStacked || key.depth_or_array_size_minus_1) {
++    return miss("not 2D");
++  }
++  if (!key.tiled) {
++    return miss("linear");
++  }
++  if (key.signed_separate) {
++    return miss("signed");
++  }
++  u32 base = key.base_page << 12;
++  ID3D12Resource* source = nullptr;
++  {
++    std::lock_guard<std::mutex> lock(direct_resolve_mutex_);
++    DirectResolveSnapshot* found = nullptr;
++    for (DirectResolveSnapshot& snapshot : direct_resolves_) {
++      if (snapshot.valid && snapshot.base == base) {
++        found = &snapshot;
++        break;
++      }
++    }
++    const char* reason = nullptr;
++    if (!found) {
++      direct_resolve_last_miss_reason_ = "no valid snapshot";
++      reason = "no snapshot";
++    } else if (found->format != key.format) {
++      reason = "format differs";
++    } else if (found->width != key.GetWidth() || found->height != key.GetHeight()) {
++      reason = "size differs";
++    } else if (found->pitch_div_32 != key.pitch) {
++      reason = "pitch differs";
++    } else if (found->endian != key.endianness) {
++      reason = "endian differs";
++    } else if (found->dxgi_format != GetDXGIResourceFormat(key)) {
++      reason = "host format differs";
++    } else if (found->written_to_consumer && found->consumer != &texture) {
++      // Written into another texture of the same memory, there is no snapshot to copy.
++      reason = "other consumer";
++    }
++    if (reason) {
++      if (found) {
++        direct_resolve_last_miss_reason_ = reason;
++      }
++      ++direct_resolve_stat_load_misses_[reason];
++      ++direct_resolve_stat_scaled_loads_normal_;
++      return false;
++    }
++    found->last_used_frame = direct_resolve_frame_;
++    if (found->written_to_consumer) {
++      // The resolve has already written this texture.
++      ++direct_resolve_stat_noop_loads_;
++      ++found->consumer_streak;
++      texture.MarkAsUsed();
++      return true;
++    }
++    found->consumer = &texture;
++    source = found->resource.Get();
++    if (found->state != D3D12_RESOURCE_STATE_COPY_SOURCE) {
++      command_processor_.PushTransitionBarrier(source, found->state,
++                                               D3D12_RESOURCE_STATE_COPY_SOURCE);
++      found->state = D3D12_RESOURCE_STATE_COPY_SOURCE;
++    }
++    ++direct_resolve_stat_loads_;
++  }
++  D3D12Texture& d3d12_texture = static_cast<D3D12Texture&>(texture);
++  ID3D12Resource* texture_resource = d3d12_texture.GetResource();
++  command_processor_.PushTransitionBarrier(
++      texture_resource, d3d12_texture.SetResourceState(D3D12_RESOURCE_STATE_COPY_DEST),
++      D3D12_RESOURCE_STATE_COPY_DEST);
++  command_processor_.SubmitBarriers();
++  D3D12_TEXTURE_COPY_LOCATION location_source, location_dest;
++  location_source.pResource = source;
++  location_source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++  location_source.SubresourceIndex = 0;
++  location_dest.pResource = texture_resource;
++  location_dest.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++  location_dest.SubresourceIndex = 0;
++  command_processor_.GetDeferredCommandList().D3DCopyTextureRegion(&location_dest, 0, 0, 0,
++                                                                   &location_source, nullptr);
++  d3d12_texture.MarkAsUsed();
++  return true;
++}
++
++void D3D12TextureCache::LogDirectResolveStats() {
++  u64 now = rex::Clock::QueryHostUptimeMillis();
++  std::lock_guard<std::mutex> lock(direct_resolve_mutex_);
++  if (!direct_resolve_stat_time_) {
++    direct_resolve_stat_time_ = now;
++  }
++  if (now - direct_resolve_stat_time_ < 10000) {
++    return;
++  }
++  double seconds = static_cast<double>(now - direct_resolve_stat_time_) / 1000.0;
++  direct_resolve_stat_time_ = now;
++  std::string skips, misses;
++  for (const auto& [reason, count] : direct_resolve_stat_skips_) {
++    skips += std::format(" [{}: {:.1f}/s]", reason, static_cast<double>(count) / seconds);
++  }
++  for (const auto& [reason, count] : direct_resolve_stat_load_misses_) {
++    misses += std::format(" [{}: {:.1f}/s]", reason, static_cast<double>(count) / seconds);
++  }
++  size_t valid_count = 0;
++  for (const DirectResolveSnapshot& snapshot : direct_resolves_) {
++    valid_count += snapshot.valid ? 1 : 0;
++  }
++  auto per_second = [seconds](u64 count) { return static_cast<double>(count) / seconds; };
++  REXGPU_INFO(
++      "DIRECT RESOLVE per second: direct writes into textures {:.1f}, loads skipped {:.1f}, "
++      "snapshots {:.1f}, loads from snapshots {:.1f}, scaled loads the old way {:.1f}, "
++      "invalidated {:.1f} (by CPU {:.1f}), memory writes skipped {:.1f}, stale reads {:.1f} | "
++      "snapshots kept {} ({} valid) | resolves not snapshotted:{} | loads not from snapshots:{}",
++      per_second(direct_resolve_stat_direct_writes_), per_second(direct_resolve_stat_noop_loads_),
++      per_second(direct_resolve_stat_snapshots_), per_second(direct_resolve_stat_loads_),
++      per_second(direct_resolve_stat_scaled_loads_normal_),
++      per_second(direct_resolve_stat_invalidated_),
++      per_second(direct_resolve_stat_cpu_invalidated_),
++      per_second(direct_resolve_stat_memory_skips_), per_second(direct_resolve_stat_stale_reads_),
++      direct_resolves_.size(), valid_count, skips, misses);
++  // The destinations resolved to most often, with why they are not written directly or skipped.
++  std::vector<std::pair<u32, DirectResolveDestStats>> dest_stats(
++      direct_resolve_dest_stats_.begin(), direct_resolve_dest_stats_.end());
++  std::sort(dest_stats.begin(), dest_stats.end(), [](const auto& a, const auto& b) {
++    return a.second.resolves > b.second.resolves;
++  });
++  for (size_t i = 0; i < dest_stats.size() && i < 16; ++i) {
++    const DirectResolveDestStats& dest = dest_stats[i].second;
++    const char* skip_state = "?";
++    for (const DirectResolveSnapshot& snapshot : direct_resolves_) {
++      if (snapshot.base != dest_stats[i].first) {
++        continue;
++      }
++      if (!snapshot.consumer) {
++        skip_state = "no consumer";
++      } else if (snapshot.never_skip) {
++        skip_state = "read old way";
++      } else if (snapshot.consumer_streak < 3) {
++        skip_state = "streak<3";
++      } else {
++        skip_state = "ok";
++      }
++      break;
++    }
++    REXGPU_INFO(
++        "  DR dest {:08X} {}x{}: resolves {:.1f}/s, direct {:.1f}, memory skipped {:.1f}, not "
++        "direct {:.1f} [{}], old-way loads {:.1f} [{}], skip state: {} [{}]",
++        dest_stats[i].first, dest.width, dest.height, per_second(dest.resolves),
++        per_second(dest.direct_writes), per_second(dest.memory_skipped),
++        per_second(dest.not_direct), dest.not_direct_reason, per_second(dest.old_way_loads),
++        dest.old_way_reason, skip_state, dest.never_skip_reason);
++  }
++  direct_resolve_dest_stats_.clear();
++  direct_resolve_stat_skips_.clear();
++  direct_resolve_stat_load_misses_.clear();
++  direct_resolve_stat_snapshots_ = 0;
++  direct_resolve_stat_loads_ = 0;
++  direct_resolve_stat_scaled_loads_normal_ = 0;
++  direct_resolve_stat_invalidated_ = 0;
++  direct_resolve_stat_cpu_invalidated_ = 0;
++  direct_resolve_stat_direct_writes_ = 0;
++  direct_resolve_stat_noop_loads_ = 0;
++  direct_resolve_stat_memory_skips_ = 0;
++  direct_resolve_stat_stale_reads_ = 0;
++}
++
+ void D3D12TextureCache::UpdateHostTextureBindings(u32 fetch_constant_mask) {
+   u32 bindings_remaining = fetch_constant_mask;
+   u32 binding_index;
+diff --git a/src/gpu/xenos/d3d12/texture_cache.h b/src/gpu/xenos/d3d12/texture_cache.h
+index cb35482a..2f9b24a2 100644
+--- a/src/gpu/xenos/d3d12/texture_cache.h
++++ b/src/gpu/xenos/d3d12/texture_cache.h
+@@ -14,6 +14,8 @@
+ #include <array>
+ #include <functional>
+ #include <memory>
++#include <mutex>
++#include <string>
+ #include <unordered_map>
+ #include <utility>
+ #include <vector>
+@@ -199,6 +201,58 @@ class D3D12TextureCache final : public TextureCache {
+     GetCurrentScaledResolveBuffer().SetUAVBarrierPending();
+   }
+ 
++  // Saints Reborn: direct resolve. With resolution scaling, a resolve that copies a whole plain
++  // render target also copies the host render target region into a host texture (a snapshot), or
++  // straight into the texture that loaded the destination last (its consumer). Loading that
++  // texture then copies the snapshot, or does nothing, instead of untiling the scaled resolve
++  // memory. Called on the command processor thread. The dist file direct_resolve_off turns it off.
++
++  /** Reports whether direct resolve is on: resolution scaling and no direct_resolve_off file. */
++  bool IsDirectResolveEnabled();
++  /**
++   * Returns the texture the resolve must write its render target region to, in the requested
++   * state (barrier pushed), registered as the newest contents of the range: the consumer texture
++   * when it matches, otherwise a snapshot texture. Null when none can be made.
++   *
++   * @param base Destination base address.
++   * @param extent_start Start of the destination memory the resolve writes.
++   * @param extent_length Length of the destination memory the resolve writes.
++   * @param width Unscaled width of the copied region.
++   * @param height Unscaled height of the copied region.
++   * @param pitch_div_32 Destination pitch in texels divided by 32.
++   * @param format Texture format of the destination.
++   * @param endian Endianness of the destination.
++   * @param state State the texture is wanted in.
++   */
++  ID3D12Resource* BeginDirectResolve(u32 base, u32 extent_start, u32 extent_length, u32 width,
++                                     u32 height, u32 pitch_div_32, xenos::TextureFormat format,
++                                     xenos::Endian endian, D3D12_RESOURCE_STATES state);
++  /**
++   * Invalidates the snapshots overlapping the range.
++   *
++   * @param memory_written True when the resolve wrote the scaled memory normally, so that memory
++   *                       is no longer stale for overlapping destinations.
++   */
++  void InvalidateDirectResolves(u32 start, u32 length, bool memory_written = true);
++  /**
++   * Reports whether a resolve may skip its write to the scaled memory once its only reader takes
++   * the render target directly: the dist file direct_resolve_skip_memory, off by default.
++   */
++  bool IsDirectResolveMemorySkipEnabled();
++  /**
++   * Reports whether the destination's consumer loaded it directly several times in a row and
++   * nothing ever read the memory of a skipped write.
++   */
++  bool CanSkipResolveMemory(u32 base);
++  /** Records whether the memory write of the last direct resolve to the destination was skipped. */
++  void SetDirectResolveMemorySkipped(u32 base, bool skipped);
++  /** Reports whether the last BeginDirectResolve returned the consumer texture. */
++  bool LastDirectResolveWroteConsumer() const { return direct_resolve_last_wrote_consumer_; }
++  /** Counts a resolve that was not snapshotted, for the statistics. */
++  void CountDirectResolveSkip(u32 base, const char* reason);
++  /** Counts a scaled resolve with a copy, for the per-destination statistics. */
++  void CountResolveForStats(u32 base, u32 width, u32 height, bool memory_skipped);
++
+   /**
+    * Returns the front buffer texture in NON_PIXEL_SHADER_RESOURCE state and writes its SRV
+    * description, or null on failure. May call LoadTextureData, so the caller must not change
+@@ -230,6 +284,8 @@ class D3D12TextureCache final : public TextureCache {
+ 
+   void UpdateHostTextureBindings(u32 fetch_constant_mask) override;
+ 
++  void OnScaledResolveRangeWrittenByCpu(u32 address_first, u32 address_last) override;
++
+  private:
+   struct HostFormat {
+     /** Typeless when the signedness or number representation differs. */
+@@ -448,6 +504,68 @@ class D3D12TextureCache final : public TextureCache {
+ 
+   xenos::ClampMode NormalizeClampMode(xenos::ClampMode clamp_mode) const;
+ 
++  SamplerParameters GetSamplerParametersUncached(const D3D12Shader::SamplerBinding& binding,
++                                                 const xenos::TextureFetch& fetch,
++                                                 i32 anisotropic_override) const;
++
++  // Saints Reborn: memo of GetSamplerParameters, which runs for every sampler of every draw and
++  // depends only on the fetch constant, the binding's filter overrides and the anisotropic
++  // override.
++  struct SamplerMemoEntry {
++    u32 dwords[6] = {};
++    u32 filters = 0;
++    i32 anisotropic_override = 0;
++    u32 value = 0;
++    bool filled = false;
++  };
++  static constexpr u32 kSamplerMemoSize = 2048;
++
++  // Saints Reborn: direct resolve (see BeginDirectResolve).
++  struct DirectResolveSnapshot {
++    u32 base = 0;
++    u32 extent_start = 0;
++    u32 extent_end = 0;
++    u32 width = 0;
++    u32 height = 0;
++    u32 pitch_div_32 = 0;
++    xenos::TextureFormat format = xenos::TextureFormat::k_8_8_8_8;
++    xenos::Endian endian = xenos::Endian::kNone;
++    DXGI_FORMAT dxgi_format = DXGI_FORMAT_UNKNOWN;
++    Microsoft::WRL::ComPtr<ID3D12Resource> resource;
++    D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COPY_DEST;
++    bool valid = false;
++    u64 last_used_frame = 0;
++    /** The texture that loaded the snapshot last. Later resolves write straight into it. */
++    Texture* consumer = nullptr;
++    bool written_to_consumer = false;
++    /** Loads in a row by the consumer that did nothing; skipping memory writes needs a few. */
++    u32 consumer_streak = 0;
++    /** The last resolve skipped the memory write. */
++    bool memory_stale = false;
++    /** The memory was read the old way after a skipped write. */
++    bool never_skip = false;
++  };
++  struct DirectResolveDestStats {
++    u32 width = 0;
++    u32 height = 0;
++    u64 resolves = 0;
++    u64 direct_writes = 0;
++    u64 memory_skipped = 0;
++    u64 not_direct = 0;
++    u64 old_way_loads = 0;
++    std::string not_direct_reason;
++    std::string old_way_reason;
++    std::string never_skip_reason;
++  };
++  static constexpr size_t kMaxDirectResolveSnapshots = 48;
++  /** Loads the texture from a snapshot or its own direct write. Returns false to load normally. */
++  bool TryLoadFromDirectResolve(Texture& texture, bool load_base, bool load_mips);
++  bool TryLoadFromDirectResolveInner(Texture& texture, bool load_base, bool load_mips);
++  /** Called when a texture is destroyed, as it may be a consumer. */
++  void ForgetDirectResolveTexture(const Texture* texture);
++  /** Logs the statistics every 10 seconds. */
++  void LogDirectResolveStats();
++
+   static const HostFormat kHostFormats[64];
+ 
+   D3D12CommandProcessor& command_processor_;
+@@ -515,6 +633,39 @@ class D3D12TextureCache final : public TextureCache {
+                                             30];
+   u64 scaled_resolve_current_range_start_scaled_;
+   u64 scaled_resolve_current_range_length_scaled_;
++
++  // Saints Reborn: null when the dist file gpu_memo.off exists. Command processor thread only.
++  mutable std::unique_ptr<SamplerMemoEntry[]> sampler_memo_;
++  // Saints Reborn: a cube base level reloads only its outdated faces, unless the dist file
++  // cube_partial_load.off exists.
++  bool cube_partial_load_ = true;
++
++  // Saints Reborn: direct resolve. The snapshots are guarded by the mutex, as CPU writes
++  // invalidate them on other threads; the rest is used on the command processor thread.
++  std::mutex direct_resolve_mutex_;
++  std::vector<DirectResolveSnapshot> direct_resolves_;
++  /** Replaced snapshot textures with the submission that may still use them. */
++  std::vector<std::pair<u64, Microsoft::WRL::ComPtr<ID3D12Resource>>> direct_resolve_graveyard_;
++  u64 direct_resolve_frame_ = 0;
++  int direct_resolve_enabled_ = -1;
++  u64 direct_resolve_enabled_next_check_ = 0;
++  bool direct_resolve_skip_memory_ = false;
++  u64 direct_resolve_skip_memory_next_check_ = 0;
++  bool direct_resolve_last_wrote_consumer_ = false;
++  const char* direct_resolve_last_miss_reason_ = "";
++  std::unordered_map<u32, DirectResolveDestStats> direct_resolve_dest_stats_;
++  std::unordered_map<std::string, u64> direct_resolve_stat_skips_;
++  std::unordered_map<std::string, u64> direct_resolve_stat_load_misses_;
++  u64 direct_resolve_stat_snapshots_ = 0;
++  u64 direct_resolve_stat_loads_ = 0;
++  u64 direct_resolve_stat_scaled_loads_normal_ = 0;
++  u64 direct_resolve_stat_invalidated_ = 0;
++  u64 direct_resolve_stat_cpu_invalidated_ = 0;
++  u64 direct_resolve_stat_direct_writes_ = 0;
++  u64 direct_resolve_stat_noop_loads_ = 0;
++  u64 direct_resolve_stat_memory_skips_ = 0;
++  u64 direct_resolve_stat_stale_reads_ = 0;
++  u64 direct_resolve_stat_time_ = 0;
+ };
+ 
+ }  // namespace rex::gpu::d3d12
+diff --git a/src/gpu/xenos/pipeline/texture/cache.cpp b/src/gpu/xenos/pipeline/texture/cache.cpp
+index 8f921483..25834360 100644
+--- a/src/gpu/xenos/pipeline/texture/cache.cpp
++++ b/src/gpu/xenos/pipeline/texture/cache.cpp
+@@ -11,7 +11,10 @@
+ 
+ #include <algorithm>
+ #include <cstdint>
++#include <cstring>
++#include <filesystem>
+ #include <iterator>
++#include <system_error>
+ #include <utility>
+ 
+ #include <rex/assert.h>
+@@ -39,6 +42,16 @@ const TextureCache::LoadShaderInfo TextureCache::kLoadShaderInfo[kLoadShaderCoun
+     {4, 4, 4, 3},
+ };
+ 
++namespace {
++
++// Saints Reborn: a dist switch file next to the executable, checked once.
++bool SwitchFile(const char* name) {
++  std::error_code error;
++  return std::filesystem::exists(name, error);
++}
++
++}  // namespace
++
+ TextureCache::TextureCache(const xenos::RegisterFile& register_file, const XenosSettings& settings,
+                            SharedMemory& shared_memory, u32 draw_resolution_scale_x,
+                            u32 draw_resolution_scale_y)
+@@ -59,6 +72,18 @@ TextureCache::TextureCache(const xenos::RegisterFile& register_file, const Xenos
+     scaled_resolve_global_watch_handle_ =
+         shared_memory.RegisterGlobalWatch(ScaledResolveGlobalWatchCallbackThunk, this);
+   }
++
++  // Saints Reborn: the game changes texture keys about 1.5 times per draw and rewrites fetch
++  // constants for nearly every draw, so texture lookups and fetch constant decoding are cached.
++  if (!SwitchFile("texture_lookup_cache.off")) {
++    lookup_cache_ = std::make_unique<LookupCacheEntry[]>(kLookupCacheSize);
++  }
++  bool fetch_constant_memo_enabled = !SwitchFile("gpu_memo.off");
++  if (fetch_constant_memo_enabled) {
++    fetch_constant_memo_ = std::make_unique<FetchConstantMemoEntry[]>(kFetchConstantMemoSize);
++  }
++  REXGPU_INFO("Texture fetch constant memo {}",
++              fetch_constant_memo_enabled ? "on" : "OFF (gpu_memo.off)");
+ }
+ 
+ TextureCache::~TextureCache() {
+@@ -81,6 +106,7 @@ bool TextureCache::GetConfigDrawResolutionScale(u32 requested_x, u32 requested_y
+ }
+ 
+ void TextureCache::ClearCache() {
++  InvalidateLookupCache();
+   DestroyAllTextures();
+ }
+ 
+@@ -113,6 +139,7 @@ void TextureCache::CompletedSubmissionUpdated(u64 completed_submission_index) {
+       // Bindings may reference the destroyed texture, so reset them.
+       ResetTextureBindings();
+     }
++    InvalidateLookupCache();
+     auto found_texture_it = textures_.find(texture->GetKey());
+     REX_ASSERT(found_texture_it != textures_.end());
+     if (found_texture_it != textures_.end()) {
+@@ -156,6 +183,11 @@ void TextureCache::MarkRangeAsResolved(u32 start_unscaled, u32 length_unscaled)
+       if (i == block_last && (page_last & 31) != 31) {
+         add_bits &= (UINT32_C(1) << ((page_last & 31) + 1)) - 1;
+       }
++      // Saints Reborn: lookups depend on which pages are scaled. The game resolves into the same
++      // memory every frame, so the lookup cache is invalidated only for newly marked pages.
++      if ((scaled_resolve_pages_[i] & add_bits) != add_bits) {
++        InvalidateLookupCache();
++      }
+       scaled_resolve_pages_[i] |= add_bits;
+       scaled_resolve_pages_l2_[i >> 6] |= UINT64_C(1) << (i & 63);
+     }
+@@ -322,9 +354,30 @@ void TextureCache::RequestTextures(u32 used_texture_mask) {
+       Texture* old_texture = binding.texture;
+       Texture* old_texture_signed = binding.texture_signed;
+       bool outdated = (outdated_check & index_bit) && IsTextureBindingOutdated(binding);
+-      GetTextureKeyFromFetchConstant(fetch, binding.key, &binding.swizzled_signs);
++      // Saints Reborn: the decoding below is taken from the memo when this fetch constant was
++      // decoded before.
++      FetchConstantMemoEntry* memo = GetFetchConstantMemoEntry(fetch);
++      bool memo_hit = memo && memo->filled;
++      auto fill_memo = [&]() {
++        if (!memo || memo_hit) {
++          return;
++        }
++        std::memcpy(memo->dwords, &fetch, sizeof(memo->dwords));
++        memo->key = binding.key;
++        memo->host_swizzle = binding.host_swizzle;
++        memo->integer_scale_bits = binding.integer_scale_bits;
++        memo->swizzled_signs = binding.swizzled_signs;
++        memo->filled = true;
++      };
++      if (memo_hit) {
++        binding.key = memo->key;
++        binding.swizzled_signs = memo->swizzled_signs;
++      } else {
++        GetTextureKeyFromFetchConstant(fetch, binding.key, &binding.swizzled_signs);
++      }
+       texture_bindings_in_sync_ |= index_bit;
+       if (!binding.key.is_valid) {
++        fill_memo();
+         if (old_key.is_valid) {
+           bindings_changed |= index_bit;
+         }
+@@ -332,9 +385,16 @@ void TextureCache::RequestTextures(u32 used_texture_mask) {
+         continue;
+       }
+       u32 old_host_swizzle = binding.host_swizzle;
+-      binding.host_swizzle = GuestToHostSwizzle(fetch.swizzle, GetHostFormatSwizzle(binding.key));
+-      binding.integer_scale_bits = GetIntegerScaleBits(
+-          fetch.format, fetch.num_format, binding.host_swizzle, binding.swizzled_signs);
++      if (memo_hit) {
++        binding.host_swizzle = memo->host_swizzle;
++        binding.integer_scale_bits = memo->integer_scale_bits;
++      } else {
++        binding.host_swizzle =
++            GuestToHostSwizzle(fetch.swizzle, GetHostFormatSwizzle(binding.key));
++        binding.integer_scale_bits = GetIntegerScaleBits(
++            fetch.format, fetch.num_format, binding.host_swizzle, binding.swizzled_signs);
++        fill_memo();
++      }
+ 
+       bool key_changed = binding.key != old_key;
+       bool any_sign_was_not_signed = xenos::HasNonSignedComponent(old_swizzled_signs);
+@@ -482,6 +542,10 @@ TextureCache::Texture::Texture(TextureCache& texture_cache, const TextureKey& ke
+ 
+   base_outdated_ = GetGuestLayout().base.level_data_extent_bytes != 0;
+   mips_outdated_ = GetGuestLayout().mips_total_extent_bytes != 0;
++  if (base_outdated_ && key_.dimension == xenos::DataDimension::kCube) {
++    // Saints Reborn: the first load includes all six faces.
++    base_outdated_face_mask_.store((UINT32_C(1) << 6) - 1, std::memory_order_relaxed);
++  }
+   outdated_mask_.store(
+       (base_outdated_ ? kOutdatedBitBase : 0) | (mips_outdated_ ? kOutdatedBitMips : 0),
+       std::memory_order_relaxed);
+@@ -498,6 +562,11 @@ TextureCache::Texture::~Texture() {
+     if (base_watch_handle_) {
+       shared_memory.UnwatchMemoryRange(lock, base_watch_handle_);
+     }
++    for (SharedMemory::WatchHandle face_watch_handle : base_face_watch_handles_) {
++      if (face_watch_handle) {
++        shared_memory.UnwatchMemoryRange(lock, face_watch_handle);
++      }
++    }
+   }
+ 
+   if (in_usage_list_) {
+@@ -518,7 +587,40 @@ TextureCache::Texture::~Texture() {
+ 
+ void TextureCache::Texture::UpdateAndWatch(const ScopeGuard& watch_lock) {
+   SharedMemory& shared_memory = GetTextureCache().GetSharedMemory();
+-  if (base_outdated_) {
++  if (base_outdated_ && GetKey().dimension == xenos::DataDimension::kCube) {
++    // Saints Reborn: every face of a cube base level has its own watch, and a face stays outdated
++    // when the CPU wrote it after it was loaded.
++    u32 base_address = GetKey().base_page << 12;
++    u32 base_size = GetGuestBaseSize();
++    u32 face_stride = GetGuestLayout().base.array_layer_stride_bytes;
++    u32 faces_outdated = base_outdated_face_mask_.load(std::memory_order_relaxed);
++    REX_ASSERT(faces_outdated != 0);
++    u32 faces_remaining = faces_outdated;
++    u32 face;
++    while (rex::bit_scan_forward(faces_remaining, &face)) {
++      u32 face_bit = UINT32_C(1) << face;
++      faces_remaining &= ~face_bit;
++      u32 face_offset = face * face_stride;
++      if (face_offset < base_size) {
++        u32 face_length = std::min(face_stride, base_size - face_offset);
++        if (!shared_memory.IsRangeValid(watch_lock, base_address + face_offset, face_length)) {
++          continue;
++        }
++        REX_ASSERT(base_face_watch_handles_[face] == nullptr);
++        base_face_watch_handles_[face] =
++            shared_memory.WatchMemoryRange(watch_lock, base_address + face_offset, face_length,
++                                           TextureCache::WatchCallback, this, nullptr, 2 + face);
++      }
++      faces_outdated &= ~face_bit;
++    }
++    base_outdated_face_mask_.store(faces_outdated, std::memory_order_release);
++    if (!faces_outdated) {
++      base_outdated_ = false;
++      outdated_mask_.fetch_and(~kOutdatedBitBase, std::memory_order_release);
++    } else {
++      GetTextureCache().texture_became_outdated_.store(true, std::memory_order_release);
++    }
++  } else if (base_outdated_) {
+     REX_ASSERT(GetGuestBaseSize() != 0);
+     if (shared_memory.IsRangeValid(watch_lock, GetKey().base_page << 12, GetGuestBaseSize())) {
+       base_outdated_ = false;
+@@ -569,8 +671,8 @@ void TextureCache::Texture::MarkAsUsed() {
+   texture_cache_.texture_used_last_ = this;
+ }
+ 
+-void TextureCache::Texture::WatchCallback(bool is_mip) {
+-  if (is_mip) {
++void TextureCache::Texture::WatchCallback(u64 argument) {
++  if (argument == 1) {
+     REX_ASSERT(GetGuestMipsSize() != 0);
+     mips_outdated_ = true;
+     mips_watch_handle_ = nullptr;
+@@ -578,7 +680,15 @@ void TextureCache::Texture::WatchCallback(bool is_mip) {
+   } else {
+     REX_ASSERT(GetGuestBaseSize() != 0);
+     base_outdated_ = true;
+-    base_watch_handle_ = nullptr;
++    if (argument >= 2) {
++      // Saints Reborn: the watch of one cube face.
++      u32 face = static_cast<u32>(argument - 2);
++      REX_ASSERT(face < 6);
++      base_face_watch_handles_[face] = nullptr;
++      base_outdated_face_mask_.fetch_or(UINT32_C(1) << face, std::memory_order_release);
++    } else {
++      base_watch_handle_ = nullptr;
++    }
+     outdated_mask_.fetch_or(kOutdatedBitBase, std::memory_order_release);
+   }
+ }
+@@ -586,12 +696,13 @@ void TextureCache::Texture::WatchCallback(bool is_mip) {
+ void TextureCache::WatchCallback(void* context, [[maybe_unused]] void* data, u64 argument,
+                                  [[maybe_unused]] bool invalidated_by_gpu) {
+   Texture& texture = *static_cast<Texture*>(context);
+-  texture.WatchCallback(argument != 0);
++  texture.WatchCallback(argument);
+   texture.GetTextureCache().texture_became_outdated_.store(true, std::memory_order_release);
+ }
+ 
+ void TextureCache::DestroyAllTextures(bool from_destructor) {
+   ResetTextureBindings(from_destructor);
++  InvalidateLookupCache();
+   textures_.clear();
+   REX_PROFILE_PLOT("gpu/texture_cache/textures", 0);
+ }
+@@ -630,6 +741,26 @@ u32 TextureCache::GetIntegerScaleBits(xenos::TextureFormat guest_format, u32 num
+ 
+ TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
+   REX_PROFILE_SCOPE("gpu");
++  // Saints Reborn: with resolution scaling, every lookup computes the guest layout and takes the
++  // memory watch lock to check for scaled resolve pages, so results are cached.
++  if (!lookup_cache_) {
++    return FindOrCreateTextureUncached(key);
++  }
++  u64 epoch = lookup_cache_epoch_.load(std::memory_order_acquire);
++  LookupCacheEntry& entry = lookup_cache_[TextureKey::Hasher()(key) & (kLookupCacheSize - 1)];
++  if (entry.epoch == epoch && entry.key == key) {
++    return entry.texture;
++  }
++  Texture* texture = FindOrCreateTextureUncached(key);
++  if (texture) {
++    entry.key = key;
++    entry.texture = texture;
++    entry.epoch = epoch;
++  }
++  return texture;
++}
++
++TextureCache::Texture* TextureCache::FindOrCreateTextureUncached(TextureKey key) {
+   if (IsDrawResolutionScaled() && key.tiled && IsScaledResolveSupportedForFormat(key)) {
+     xenos::GuestTextureLayout scaled_resolve_guest_layout = key.GetGuestLayout();
+     if ((scaled_resolve_guest_layout.base.level_data_extent_bytes &&
+@@ -853,6 +984,29 @@ void TextureCache::GetTextureKeyFromFetchConstant(const xenos::TextureFetch& fet
+   }
+ }
+ 
++TextureCache::FetchConstantMemoEntry* TextureCache::GetFetchConstantMemoEntry(
++    const xenos::TextureFetch& fetch) {
++  // The other fetch constant types depend on settings and log the problem.
++  if (!fetch_constant_memo_ || fetch.type != xenos::FetchConstantType::kTexture) {
++    return nullptr;
++  }
++  u32 dwords[6];
++  static_assert(sizeof(dwords) == sizeof(fetch));
++  std::memcpy(dwords, &fetch, sizeof(dwords));
++  u64 hash = UINT64_C(0x9E3779B97F4A7C15);
++  for (u32 dword : dwords) {
++    hash = (hash ^ dword) * UINT64_C(0xFF51AFD7ED558CCD);
++  }
++  hash ^= hash >> 29;
++  FetchConstantMemoEntry& entry =
++      fetch_constant_memo_[static_cast<u32>(hash) & (kFetchConstantMemoSize - 1)];
++  if (entry.filled && std::memcmp(entry.dwords, dwords, sizeof(dwords)) != 0) {
++    // Another fetch constant in this slot, decoded again and stored in its place.
++    entry.filled = false;
++  }
++  return &entry;
++}
++
+ void TextureCache::ResetTextureBindings(bool from_destructor) {
+   u32 bindings_reset = 0;
+   for (size_t i = 0; i < texture_bindings_.size(); ++i) {
+@@ -952,6 +1106,7 @@ void TextureCache::ScaledResolveGlobalWatchCallback(u32 address_first, u32 addre
+     // Resolves set these bits themselves, so invalidations by the GPU are ignored.
+     return;
+   }
++  OnScaledResolveRangeWrittenByCpu(address_first, address_last);
+   u32 resolve_page_first = address_first >> 12;
+   u32 resolve_page_last = address_last >> 12;
+   u32 resolve_block_first = resolve_page_first >> 5;
+@@ -979,6 +1134,10 @@ void TextureCache::ScaledResolveGlobalWatchCallback(u32 address_first, u32 addre
+       if (resolve_block_index == resolve_block_last && (resolve_page_last & 31) != 31) {
+         resolve_keep_bits |= ~((UINT32_C(1) << ((resolve_page_last & 31) + 1)) - 1);
+       }
++      // Saints Reborn: lookups of textures in these pages are no longer scaled.
++      if (scaled_resolve_pages_[resolve_block_index] & ~resolve_keep_bits) {
++        InvalidateLookupCache();
++      }
+       scaled_resolve_pages_[resolve_block_index] &= resolve_keep_bits;
+       if (scaled_resolve_pages_[resolve_block_index] == 0) {
+         scaled_resolve_pages_l2_[i] &= ~(UINT64_C(1) << resolve_block_relative_index);
+diff --git a/src/gpu/xenos/pipeline/texture/cache.h b/src/gpu/xenos/pipeline/texture/cache.h
+index 0e68e2df..7a185c9a 100644
+--- a/src/gpu/xenos/pipeline/texture/cache.h
++++ b/src/gpu/xenos/pipeline/texture/cache.h
+@@ -209,9 +209,19 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
+     bool IsMipsOutdated([[maybe_unused]] const ScopeGuard& watch_lock) const {
+       return mips_outdated_;
+     }
++    /**
++     * Saints Reborn: the base level layers to load. A cube has a watch per face, and bits 0 to 5
++     * are its outdated faces. Other dimensions report every layer.
++     */
++    u32 GetBaseOutdatedLayerMask() const {
++      return key_.dimension == xenos::DataDimension::kCube
++                 ? base_outdated_face_mask_.load(std::memory_order_acquire)
++                 : UINT32_MAX;
++    }
+     void UpdateAndWatch(const ScopeGuard& watch_lock);
+ 
+-    void WatchCallback(bool is_mip);
++    /** @param argument 0 for the base level, 1 for the mips, 2 to 7 for a cube base face. */
++    void WatchCallback(u64 argument);
+ 
+     /** Updates the last usage and moves the texture to the end of the LRU usage queue. */
+     void MarkAsUsed();
+@@ -249,6 +259,10 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
+     std::atomic<u32> outdated_mask_{0};
+     SharedMemory::WatchHandle base_watch_handle_ = nullptr;
+     SharedMemory::WatchHandle mips_watch_handle_ = nullptr;
++    // Saints Reborn: a cube base level is watched per face, so a render to cube pass that updates
++    // a face or two reloads only those. Written under the watch lock, read by the loader.
++    std::atomic<u32> base_outdated_face_mask_{0};
++    SharedMemory::WatchHandle base_face_watch_handles_[6] = {};
+   };
+ 
+   /**
+@@ -420,6 +434,15 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
+    */
+   Texture* FindOrCreateTexture(TextureKey key);
+ 
++  /**
++   * Saints Reborn: called on a CPU write (not a resolve) to scaled resolve memory, before its
++   * pages are marked unscaled. Runs with the memory watch lock held, on any thread.
++   *
++   * @param address_first First written address.
++   * @param address_last Last written address.
++   */
++  virtual void OnScaledResolveRangeWrittenByCpu(u32 /*address_first*/, u32 /*address_last*/) {}
++
+   static const LoadShaderInfo& GetLoadShaderInfo(LoadShaderIndex load_shader_index) {
+     REX_ASSERT(load_shader_index < kLoadShaderCount);
+     return kLoadShaderInfo[load_shader_index];
+@@ -481,6 +504,36 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
+   /** Reports whether the binding holds an outdated texture or lacks one it needs. */
+   bool IsTextureBindingOutdated(const TextureBinding& binding) const;
+ 
++  Texture* FindOrCreateTextureUncached(TextureKey key);
++  /**
++   * Saints Reborn: direct mapped cache of FindOrCreateTexture results by the requested key. An
++   * entry is valid for the epoch it was filled in; the epoch advances whenever a result may
++   * change, when a texture is destroyed or the scaled resolve state of a page changes.
++   */
++  struct LookupCacheEntry {
++    TextureKey key;
++    Texture* texture = nullptr;
++    u64 epoch = 0;
++  };
++  static constexpr u32 kLookupCacheSize = 4096;
++  void InvalidateLookupCache() { lookup_cache_epoch_.fetch_add(1, std::memory_order_acq_rel); }
++
++  /**
++   * Saints Reborn: memo of the fetch constant decoding in RequestTextures, a pure function of the
++   * 6 fetch constant dwords for the texture fetch constant type.
++   */
++  struct FetchConstantMemoEntry {
++    u32 dwords[6] = {};
++    TextureKey key;
++    u32 host_swizzle = 0;
++    u32 integer_scale_bits = 0;
++    u8 swizzled_signs = 0;
++    bool filled = false;
++  };
++  static constexpr u32 kFetchConstantMemoSize = 4096;
++  /** Returns the memo slot of the fetch constant, or null if the decoding is not memoized. */
++  FetchConstantMemoEntry* GetFetchConstantMemoEntry(const xenos::TextureFetch& fetch);
++
+   void UpdateTexturesTotalHostMemoryUsage(u64 add, u64 subtract);
+ 
+   static void WatchCallback(void* context, void* data, u64 argument, bool invalidated_by_gpu);
+@@ -530,6 +583,12 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
+ 
+   std::unordered_map<TextureKey, std::unique_ptr<Texture>, TextureKey::Hasher> textures_;
+ 
++  // Saints Reborn: null when switched off by the dist files texture_lookup_cache.off and
++  // gpu_memo.off. Used on the command processor thread only, except the epoch.
++  std::unique_ptr<LookupCacheEntry[]> lookup_cache_;
++  std::atomic<u64> lookup_cache_epoch_{1};
++  std::unique_ptr<FetchConstantMemoEntry[]> fetch_constant_memo_;
++
+   u64 textures_total_host_memory_usage_ = 0;
+ 
+   Texture* texture_used_first_ = nullptr;
+-- 
+2.55.0.windows.5
+

@@ -257,10 +257,15 @@ bool NetReady() {
   static bool tried = false;
   if (!tried) {
     tried = true;
-    if (HMODULE m = GetModuleHandleA("rexruntime.dll")) {
+    // The game's mod channel: in the exe (SDK v0.15 builds), in
+    // rexruntime.dll before.
+    for (const char* module : {static_cast<const char*>(nullptr), "rexruntime.dll"}) {
+      HMODULE m = GetModuleHandleA(module);
+      if (!m || !GetProcAddress(m, "SrModSend")) continue;
       g_net_send = reinterpret_cast<ModSendFn>(GetProcAddress(m, "SrModSend"));
       g_net_poll = reinterpret_cast<ModPollFn>(GetProcAddress(m, "SrModPoll"));
       g_net_my_ip = reinterpret_cast<ModIpFn>(GetProcAddress(m, "SrModMyIp"));
+      break;
     }
     if (!g_net_send || !g_net_poll || !g_net_my_ip) {
       g_net_send = nullptr; g_net_poll = nullptr; g_net_my_ip = nullptr;

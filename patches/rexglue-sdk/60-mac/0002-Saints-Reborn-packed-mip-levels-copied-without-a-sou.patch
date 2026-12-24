@@ -1,0 +1,72 @@
+From a395fba73c51a8852835fa260a6a34788a871c59 Mon Sep 17 00:00:00 2001
+From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 00:50:29 -0700
+Subject: [PATCH 2/3] Saints Reborn: packed mip levels copied without a source
+ box on macOS
+
+Under Wine with D3DMetal (Apple's Game Porting Toolkit), a
+CopyTextureRegion with a source box out of a block-compressed buffer
+footprint returns partly empty data. The smallest mip levels share one
+packed tile and are copied that way, so distant roads had black stripes
+and distant walls black blocks. On a Mac host (wine_get_host_version
+reports Darwin) the level's blocks are now addressed in the buffer
+directly: the footprint's offset moves to the level's first block and
+its size becomes the level's, the same data without a source box.
+3D textures keep the source box.
+
+Only taken under Wine on macOS; Windows, Proton and Wine on Linux keep
+the usual copy. A file named packed_mip_fix_off in the working folder
+(dist, where Saints Reborn starts the game) turns it off.
+---
+ src/gpu/xenos/d3d12/texture_cache.cpp | 35 +++++++++++++++++++++++++++
+ 1 file changed, 35 insertions(+)
+
+diff --git a/src/gpu/xenos/d3d12/texture_cache.cpp b/src/gpu/xenos/d3d12/texture_cache.cpp
+index e7194c9a..9eef78fc 100644
+--- a/src/gpu/xenos/d3d12/texture_cache.cpp
++++ b/src/gpu/xenos/d3d12/texture_cache.cpp
+@@ -1884,6 +1884,41 @@ bool D3D12TextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
+                                             host_block_height);
+       source_box.back = source_box.front + std::max(depth >> level, static_cast<u32>(1));
+       source_box_ptr = &source_box;
++      // macOS (Wine with D3DMetal): copying a sub-box out of a block-compressed buffer footprint
++      // returns partly empty data there, so the smallest levels (which share one packed tile) had
++      // black blocks: stripes on distant roads, blocks on distant walls. Address the level's blocks
++      // in the buffer directly instead - the same data, without a source box. A file named
++      // "packed_mip_fix_off" in the working folder (dist, where Saints Reborn starts the game) =
++      // the usual copy.
++      static const bool packed_mip_fix = [] {
++        if (GetFileAttributesW(L"packed_mip_fix_off") != INVALID_FILE_ATTRIBUTES) {
++          return false;
++        }
++        using WineGetHostVersion = void(__cdecl*)(const char** sysname, const char** release);
++        auto host_version = reinterpret_cast<WineGetHostVersion>(
++            GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_host_version"));
++        if (!host_version) {
++          return false;
++        }
++        const char* sysname = nullptr;
++        const char* release = nullptr;
++        host_version(&sysname, &release);
++        const bool on = sysname && std::strcmp(sysname, "Darwin") == 0;
++        if (on) {
++          REXGPU_INFO("Textures: packed level copy without a source box (macOS)");
++        }
++        return on;
++      }();
++      if (packed_mip_fix && !is_3d) {
++        location_source.PlacedFootprint.Offset +=
++            UINT64(source_box.top / host_block_height) *
++                location_source.PlacedFootprint.Footprint.RowPitch +
++            UINT64(source_box.left / host_block_width) * load_shader_info.bytes_per_host_block;
++        location_source.PlacedFootprint.Footprint.Width = source_box.right - source_box.left;
++        location_source.PlacedFootprint.Footprint.Height = source_box.bottom - source_box.top;
++        location_source.PlacedFootprint.Footprint.Depth = 1;
++        source_box_ptr = nullptr;
++      }
+     } else {
+       source_box_ptr = nullptr;
+     }
+-- 
+2.55.0.windows.5
+

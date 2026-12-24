@@ -1,0 +1,159 @@
+From 858d2939f911552ed1d05b30a28693ac3b4ae999 Mon Sep 17 00:00:00 2001
+From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 00:22:15 -0700
+Subject: [PATCH 19/21] Saints Reborn: scratch writeback and stream syncs
+ (second review)
+
+SCRATCH_UMSK and SCRATCH_ADDR go through WriteRegister one at a time, so
+register runs cannot bypass the scratch check. Inside a stream from
+SubmitCommandStream the title's command buffers run at depth 0, so there
+every indirect buffer's scratch config writes are dropped (depth 2 and
+deeper on the ring, as before).
+
+The size 0 sync (the title reads what the GPU wrote) waits until every
+earlier stream has finished, not only the newest one: a stream that waits
+in a WAIT_REG_MEM while later ones finish inside it is still running.
+Indirect buffers nest at most 4 levels deep (5 before).
+---
+ src/gpu/xenos/command_processor.cpp | 44 +++++++++++++++++++++++------
+ 1 file changed, 36 insertions(+), 8 deletions(-)
+
+diff --git a/src/gpu/xenos/command_processor.cpp b/src/gpu/xenos/command_processor.cpp
+index 68dd8623..439be24a 100644
+--- a/src/gpu/xenos/command_processor.cpp
++++ b/src/gpu/xenos/command_processor.cpp
+@@ -16,6 +16,7 @@
+ #include <cinttypes>
+ #include <cmath>
+ #include <condition_variable>
++#include <set>
+ #include <cstring>
+ #include <filesystem>
+ #include <fstream>
+@@ -88,6 +89,9 @@ constexpr u32 kMaxPacketResyncsPerSpan = 64;
+ 
+ // Nesting depth of INDIRECT_BUFFER execution on the command processor thread.
+ thread_local int indirect_buffer_depth = 0;
++// Saints Reborn: executing a stream from SubmitCommandStream (its indirect buffers are one level
++// lower than the same buffers called from the ring).
++thread_local bool in_command_stream = false;
+ // GPU address of the indirect buffer being executed (0 = primary ring), for the bridge's draw packet keys.
+ thread_local u32 ib_cur_ptr = 0;
+ // GPU address of the top-level stream being executed when it is not the ring (a submitted command
+@@ -217,6 +221,11 @@ inline void CpuPause() {
+ // Submission bookkeeping for SubmitCommandStream (there is one command processor).
+ std::atomic<u64> submit_seq{0};
+ std::atomic<u64> done_seq{0};
++// Every stream up to this one has finished (guarded by done_mutex), for the waits that must not
++// return while an earlier stream still runs; streams that finished after a later one wait in
++// done_out_of_order.
++u64 done_all_seq = 0;
++std::set<u64> done_out_of_order;
+ std::mutex done_mutex;
+ std::condition_variable done_cv;
+ u64 frame_mark_seq = 0;
+@@ -284,7 +293,7 @@ void MaybeLogStats() {
+ 
+ // A stream run by the WAIT_REG_MEM of an earlier one finishes first, and done_seq takes it all the
+ // same: the earlier stream may wait there for memory the title writes after submitting later
+-// streams, so it must not hold the title back at the queue depth.
++// streams, so it must not hold the title back at the queue depth. done_all_seq waits for it.
+ void MarkDone(u64 seq) {
+   bool notify = false;
+   {
+@@ -292,6 +301,16 @@ void MarkDone(u64 seq) {
+     if (seq > done_seq.load(std::memory_order_relaxed)) {
+       done_seq.store(seq, std::memory_order_release);
+     }
++    if (seq == done_all_seq + 1) {
++      ++done_all_seq;
++      while (!done_out_of_order.empty() && *done_out_of_order.begin() == done_all_seq + 1) {
++        done_out_of_order.erase(done_out_of_order.begin());
++        ++done_all_seq;
++      }
++    } else if (seq > done_all_seq) {
++      done_out_of_order.insert(seq);
++    }
++    // done_seq is at least done_all_seq: a waiter for every stream wakes, checks and registers again.
+     if (done_seq.load(std::memory_order_relaxed) >= done_lowest_waiter) {
+       // Waiters register again (under the mutex) if they keep waiting.
+       done_lowest_waiter = UINT64_MAX;
+@@ -305,10 +324,12 @@ void MarkDone(u64 seq) {
+ 
+ // Waits until every submission up to `seq` has executed (bounded, so a lost device or shutdown
+ // can't hang the caller forever).
+-bool WaitDone(u64 seq, const std::atomic<bool>& running) {
++//
++// @param all Also every earlier stream (done_all_seq), not only the highest finished one.
++bool WaitDone(u64 seq, const std::atomic<bool>& running, bool all = false) {
+   std::unique_lock lock(done_mutex);
+   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+-  while (done_seq.load(std::memory_order_acquire) < seq) {
++  while ((all ? done_all_seq : done_seq.load(std::memory_order_acquire)) < seq) {
+     if (!running.load() || std::chrono::steady_clock::now() > deadline) {
+       return false;
+     }
+@@ -376,6 +397,8 @@ const RegisterRunMasks& GetRegisterRunMasks() {
+     }
+     constexpr std::pair<xenos::Register, xenos::Register> kPerRegister[] = {
+         {xenos::Register::SCRATCH_REG0, xenos::Register::SCRATCH_REG7},
++        // Saints Reborn: WriteRegister drops these inside nested indirect buffers.
++        {xenos::Register::SCRATCH_UMSK, xenos::Register::SCRATCH_ADDR},
+         {xenos::Register::COHER_STATUS_HOST, xenos::Register::COHER_STATUS_HOST},
+         {xenos::Register::DC_LUT_RW_INDEX, xenos::Register::DC_LUT_30_COLOR},
+         {xenos::Register::SHADER_CONSTANT_000_X, xenos::Register::SHADER_CONSTANT_511_W},
+@@ -591,7 +614,8 @@ bool CommandProcessor::SubmitCommandStream(const u8* data, u32 size_bytes, u32 g
+     const u64 sync_start = NowUs();
+     bool sync_ok;
+     if (size_bytes == 0) {
+-      sync_ok = WaitDone(submit_seq.load(), worker_running_);
++      // The caller reads what the streams wrote: every one of them, not only the newest.
++      sync_ok = WaitDone(submit_seq.load(), worker_running_, true);
+     } else {
+       const u64 previous = frame_mark_seq;
+       frame_mark_seq = submit_seq.load();
+@@ -726,13 +750,16 @@ bool CommandProcessor::SubmitCommandStream(const u8* data, u32 size_bytes, u32 g
+     const u32 outer_stream_base = ib_stream_base;
+     const u32 outer_ib_ptr = ib_cur_ptr;
+     const int outer_ib_depth = indirect_buffer_depth;
++    const bool outer_in_stream = in_command_stream;
+     ib_stream_base = stream_phys;
+     ib_cur_ptr = 0;
+     indirect_buffer_depth = 0;
++    in_command_stream = true;
+     const NativeMetaBatch* outer_meta = g_native_meta_active;
+     g_native_meta_active = meta.get();
+     ExecutePacketsResync(&reader);
+     g_native_meta_active = outer_meta;
++    in_command_stream = outer_in_stream;
+     indirect_buffer_depth = outer_ib_depth;
+     ib_cur_ptr = outer_ib_ptr;
+     ib_stream_base = outer_stream_base;
+@@ -957,10 +984,11 @@ u32 CommandProcessor::ReadRegisterValue(u32 index) const {
+ void CommandProcessor::WriteRegister(u32 index, u32 value) {
+   // Saints Reborn: nested indirect buffers never legitimately reprogram the scratch writeback;
+   // drop such writes (stale or recycled command memory would aim scratch writes at any address).
+-  // Direct3D itself sets it up once from an indirect buffer the ring calls (depth 1).
++  // Direct3D itself sets it up once from one of its command buffers: an indirect buffer the ring
++  // calls (depth 1), or a stream from SubmitCommandStream (depth 0).
+   if ((index == std::to_underlying(xenos::Register::SCRATCH_ADDR) ||
+        index == std::to_underlying(xenos::Register::SCRATCH_UMSK)) &&
+-      indirect_buffer_depth > 1) {
++      indirect_buffer_depth > (in_command_stream ? 0 : 1)) {
+     return;
+   }
+   xenos::RegisterFile& regs = *register_file_;
+@@ -1298,8 +1326,8 @@ void CommandProcessor::ExecuteIndirectBuffer(u32 ptr, u32 count) {
+     return;
+   }
+   // Saints Reborn: a recycled indirect buffer that points at itself would recurse until the stack
+-  // overflows; the title nests at most a few levels.
+-  if (indirect_buffer_depth > 4) {
++  // overflows; the title nests at most a few levels (4 here).
++  if (indirect_buffer_depth >= 4) {
+     return;
+   }
+   struct SourceGuard {
+-- 
+2.55.0.windows.5
+
