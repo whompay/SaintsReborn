@@ -109,6 +109,19 @@ pub const MINGIT: Download = Download {
     trim: false,
 };
 
+/// The SDK's configure and build run a Python script (glslang's build_info.py).
+/// The embeddable package: a folder with python.exe, not an installed Python.
+#[cfg(windows)]
+pub const PYTHON: Download = Download {
+    name: "Python 3.13.13",
+    url: "https://www.python.org/ftp/python/3.13.13/python-3.13.13-embed-amd64.zip",
+    sha256: "8766a8775746235e23cf5aee5027ab1060bb981d93110577adcf3508aa0cbd55",
+    size: 10_950_201,
+    archive: Archive::Zip { strip: false },
+    dir: "python-3.13.13",
+    trim: false,
+};
+
 #[cfg(windows)]
 pub const VC_REDIST_URL: &str = "https://aka.ms/vs/17/release/vc_redist.x64.exe";
 
