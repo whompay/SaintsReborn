@@ -765,6 +765,12 @@ protected:
                 texture_soft_mb_ = std::clamp<uint64_t>(budget * 35 / 100, 384, 4096);
                 texture_hard_mb_ = std::clamp<uint64_t>(budget * 60 / 100, 768, 8192);
             }
+            // Windows backs video memory with the PC's own: on an 8 GB PC with
+            // a big card these limits would use up what the PC has.
+            if (hw.total_ram_mb > 0 && hw.total_ram_mb <= 9000) {
+                texture_soft_mb_ = std::min<uint64_t>(texture_soft_mb_, 768);
+                texture_hard_mb_ = std::min<uint64_t>(texture_hard_mb_, 1536);
+            }
             sr::SetSetting("gpu.xenos.texture_cache_memory_limit_soft", std::to_string(texture_soft_mb_));
             sr::SetSetting("gpu.xenos.texture_cache_memory_limit_hard", std::to_string(texture_hard_mb_));
         }
