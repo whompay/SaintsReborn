@@ -13,6 +13,7 @@
 #include "world_studio_bridge.h"
 #include "photo_mode.h"
 #include "sr_runtime.h"
+#include "sr_settings.h"
 
 #include <rex/logging/log_category.h>
 #if SR_GPU_DIRECT_SUBMIT
@@ -28,6 +29,7 @@
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <unordered_map>
 
@@ -85,12 +87,38 @@ static void ForceFrameFlags(uint8_t* base, uint32_t dev) {
     }
     PPC_STORE_U8(dev + 10809, PPC_LOAD_U8(dev + 10809) | 0x2);
 }
+
+// Customization can reuse garment data while the command processor still has
+// draws queued against it, briefly stretching shirts and trousers. Process
+// streams synchronously here, then restore the configured queue on exit.
+static void UpdateCustomizationQueue(uint8_t* base) {
+    // Mode 1 covers creator, clothing stores and wardrobes; UI nodes are reused.
+    const bool customizing = PPC_LOAD_U32(0x827B04D4u) == 1;
+    constexpr auto depth = "gpu.xenos.sr_async_depth";
+    static std::string saved_depth;
+    if (customizing && saved_depth.empty()) {
+        auto* graphics = REX_GRAPHICS();
+        if (!graphics || !g_direct_submit.load(std::memory_order_relaxed)) return;
+        const auto current = sr::GetSetting(depth);
+        if (current.empty() || !sr::SetSetting(depth, "0")) return;
+        saved_depth = current;
+        // Finish any streams submitted before the screen transition.
+        graphics->SubmitCommandStream(nullptr, 0);
+        if (sr::GetSetting(depth) == "0") {
+            REXLOG_INFO("Customization: synchronous command streams (saved queue depth {})", saved_depth);
+        }
+    } else if (!customizing && !saved_depth.empty() && sr::SetSetting(depth, saved_depth)) {
+        REXLOG_INFO("Customization: restored command queue depth {}", saved_depth);
+        saved_depth.clear();
+    }
+}
 #endif  // SR_GPU_DIRECT_SUBMIT
 
 // Present: force the frame flags on the device (r3) before the real call.
 extern "C" void __imp__sub_825E54A8(PPCContext& ctx, uint8_t* base);
 PPC_FUNC(sub_825E54A8) {
 #if SR_GPU_DIRECT_SUBMIT
+    UpdateCustomizationQueue(base);
     const uint32_t dev = ctx.r3.u32;
     if (dev && g_direct_submit.load(std::memory_order_relaxed)) {
         ForceFrameFlags(base, dev);
