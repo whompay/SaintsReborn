@@ -158,6 +158,7 @@ Options, set by creating a file next to `saintsrow.exe`:
 | `fps_cap.txt` | Frame rate cap. F10 writes it for you. |
 | `physical_ext.txt` | A second 512 MB block of console memory, used by the co-op mod for other players' clothing and bodies: `1` (the default) or `0` for the console's 512 MB only. The block needs Direct3D 12 on an AMD GPU; with other GPUs or Vulkan the game runs without it. |
 | `draw_distance.txt` | From how far away buildings, trees, people and cars are drawn in detail: `0` as in the original, `1` a third further, `2` twice as far. The options menu writes it for you. |
+| `scene_post` | The lighting effects (ambient occlusion, bloom, exposure, haze). The Lighting rows in the options menu write it for you: Lighting Style is `Off` (the original picture) until you choose one. Direct3D 12 only. |
 | `gpu_queue.txt` | How many GPU command buffers may be queued, `16` by default (`4` on PCs with fewer than 4 CPU cores). `0` waits for every buffer (slower, for troubleshooting). |
 | `gpu_max_lag.txt` | How far the GPU thread may fall behind the game, in microseconds, `4000` by default. `0` means no limit. |
 | `gpu_timing` | An empty file with this name measures the GPU time of the picture effects (Modern Look), stage by stage, and logs it. |

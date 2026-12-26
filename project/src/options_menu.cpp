@@ -20,6 +20,14 @@
 //   fps_cap.txt, show_fps (file = shown), aspect.txt (4:3 ... 21:9, read at
 //   start-up; the old widescreen_off file counts as 4:3), draw_distance.txt
 //   (0-2), mouse_sensitivity.txt, aim_assist_off (file = aim assist off).
+//
+// Lighting rows: Lighting Style / Ambient Occlusion / Bloom / Exposure / Haze
+// rewrite the scene_post switch file (and scene_post.off for Style = Off).
+// The Direct3D 12 driver's scene post pass (scene_post.cpp in the SDK patches)
+// reads that file again every 120 frames, so a change shows within a second
+// or two, also from the pause menu. Without the file the pass is off: the
+// original lighting. Tokens the menu does not own (ao_radius=40, debug
+// switches) are kept.
 
 #include "options_menu.h"
 #include "sr_call_frame.h"
@@ -35,6 +43,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -209,6 +218,142 @@ void SetGuestAimAssist(uint8_t* base, bool on) {
   base[kAimAssistSteer] = on ? 1 : 0;
 }
 
+// ---------------------------------------------------------------------------
+// Lighting (scene_post) rows. The file holds space separated tokens
+// (key=value or a bare switch); see scene_post.cpp ParseOptions.
+// ---------------------------------------------------------------------------
+std::vector<std::string> SplitTokens(const std::string& text) {
+  std::vector<std::string> out;
+  std::string cur;
+  for (char c : text) {
+    if (c == ' ' || c == ',' || c == '\n' || c == '\r' || c == '\t') {
+      if (!cur.empty()) out.push_back(cur);
+      cur.clear();
+    } else {
+      cur.push_back(c);
+    }
+  }
+  if (!cur.empty()) out.push_back(cur);
+  return out;
+}
+std::string TokenKey(const std::string& t) {
+  const size_t eq = t.find('=');
+  return eq == std::string::npos ? t : t.substr(0, eq);
+}
+std::string TokenValue(const std::string& t) {
+  const size_t eq = t.find('=');
+  return eq == std::string::npos ? std::string() : t.substr(eq + 1);
+}
+std::string ReadSmallFile(const char* name, bool* exists = nullptr) {
+  std::string out;
+  FILE* f = std::fopen(name, "rb");
+  if (exists) *exists = f != nullptr;
+  if (!f) return out;
+  char buf[512];
+  size_t n;
+  while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0 && out.size() < 4096) out.append(buf, n);
+  std::fclose(f);
+  return out;
+}
+// Written to a temporary file and moved over the old one, so the GPU thread
+// never reads a half-written file.
+void WriteFileAtomic(const char* name, const std::string& text) {
+  const std::string tmp = std::string(name) + ".tmp";
+  if (FILE* f = std::fopen(tmp.c_str(), "wb")) {
+    std::fwrite(text.data(), 1, text.size(), f);
+    std::fclose(f);
+#ifdef _WIN32
+    if (!MoveFileExA(tmp.c_str(), name, MOVEFILE_REPLACE_EXISTING)) std::remove(tmp.c_str());
+#else
+    std::rename(tmp.c_str(), name);
+#endif
+  }
+}
+
+constexpr const char* kLightStyles[] = {"off", "classic", "subtle", "modern", "cinematic"};
+constexpr int kLightStyleCount = 5;
+constexpr int kLightStyleDefault = 3;  // modern = scene_post.cpp's default preset
+constexpr float kExposures[] = {0.8f, 0.9f, 1.0f, 1.1f, 1.2f};
+
+// One menu choice per row; 0 = "Default" (whatever the style sets) except
+// for Style itself and Exposure (index 2 = 1.0 = default).
+struct Lighting {
+  int style = kLightStyleDefault;
+  int ao = 0;        // Default / Off / Low / High
+  int bloom = 0;     // Default / Off / Low / High
+  int exposure = 2;  // -2 .. +2
+  int haze = 0;      // Default / Off / Heavy
+};
+// Keys the menu owns (removed from the file before it adds its own).
+bool LightingKey(const std::string& k) {
+  return k == "preset" || k == "noao" || k == "ao" || k == "ao_strength" || k == "nobloom" || k == "bloom" ||
+         k == "bloom_strength" || k == "exposure" || k == "nohaze" || k == "haze";
+}
+bool Near(float a, float b) { return std::fabs(a - b) < 0.01f; }
+
+Lighting ReadLighting() {
+  Lighting l;
+  bool exists = false;
+  const std::string text = ReadSmallFile("scene_post", &exists);
+  if (!exists || FileExists("scene_post.off")) l.style = 0;
+  for (const std::string& t : SplitTokens(text)) {
+    const std::string k = TokenKey(t), v = TokenValue(t);
+    const float f = v.empty() ? 0.0f : float(std::atof(v.c_str()));
+    if (k == "preset" && l.style != 0) {
+      for (int i = 1; i < kLightStyleCount; ++i)
+        if (v == kLightStyles[i]) l.style = i;
+    } else if (k == "noao") {
+      l.ao = 1;
+    } else if (k == "ao_strength") {
+      l.ao = Near(f, 0.8f) ? 2 : Near(f, 2.0f) ? 3 : l.ao;
+    } else if (k == "nobloom") {
+      l.bloom = 1;
+    } else if (k == "bloom_strength") {
+      l.bloom = Near(f, 0.12f) ? 2 : Near(f, 0.55f) ? 3 : l.bloom;
+    } else if (k == "exposure") {
+      for (int i = 0; i < 5; ++i)
+        if (Near(f, kExposures[i])) l.exposure = i;
+    } else if (k == "nohaze") {
+      l.haze = 1;
+    } else if (k == "haze") {
+      if (Near(f, 0.6f)) l.haze = 2;
+    }
+  }
+  return l;
+}
+
+void WriteLighting(const Lighting& l) {
+  // Keep the tokens the menu doesn't own (tuning such as ao_radius=40).
+  // Style Off keeps the preset that was set, so switching back on restores it.
+  std::string text, preset = kLightStyles[l.style == 0 ? kLightStyleDefault : l.style];
+  for (const std::string& t : SplitTokens(ReadSmallFile("scene_post"))) {
+    if (!LightingKey(TokenKey(t))) text += t + " ";
+    else if (l.style == 0 && TokenKey(t) == "preset" && !TokenValue(t).empty()) preset = TokenValue(t);
+  }
+  text += "preset=" + preset;
+  static const char* const kAo[] = {"", " noao", " ao_strength=0.8", " ao_strength=2.0"};
+  static const char* const kBloom[] = {"", " nobloom", " bloom_strength=0.12", " bloom_strength=0.55"};
+  static const char* const kHaze[] = {"", " nohaze", " haze=0.6"};
+  text += kAo[l.ao < 0 || l.ao > 3 ? 0 : l.ao];
+  text += kBloom[l.bloom < 0 || l.bloom > 3 ? 0 : l.bloom];
+  if (l.exposure != 2 && l.exposure >= 0 && l.exposure < 5) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), " exposure=%.2f", kExposures[l.exposure]);
+    text += buf;
+  }
+  text += kHaze[l.haze < 0 || l.haze > 2 ? 0 : l.haze];
+  text += "\n";
+  WriteFileAtomic("scene_post", text);
+  // Style Off: scene_post.off wins in the SDK (the file keeps the settings).
+  SetFileExists("scene_post.off", l.style == 0);
+}
+template <typename F>
+void ChangeLighting(F change) {
+  Lighting l = ReadLighting();
+  change(l);
+  WriteLighting(l);
+}
+
 struct Row {
   const char* label;
   std::vector<std::string> choices;
@@ -368,6 +513,22 @@ std::vector<Row>& Rows() {
          }
        },
        false},
+      // Lighting (scene_post, see the top of the file).
+      {"Lighting Style", {"Off", "Classic", "Subtle", "Modern", "Cinematic"},
+       [] { return ReadLighting().style; },
+       [](int c) { ChangeLighting([c](Lighting& l) { l.style = c; }); }, false},
+      {"Ambient Occlusion", {"Default", "Off", "Low", "High"},
+       [] { return ReadLighting().ao; },
+       [](int c) { ChangeLighting([c](Lighting& l) { l.ao = c; }); }, false},
+      {"Bloom", {"Default", "Off", "Low", "High"},
+       [] { return ReadLighting().bloom; },
+       [](int c) { ChangeLighting([c](Lighting& l) { l.bloom = c; }); }, false},
+      {"Exposure", {"-2", "-1", "0", "+1", "+2"},
+       [] { return ReadLighting().exposure; },
+       [](int c) { ChangeLighting([c](Lighting& l) { l.exposure = c; }); }, false},
+      {"Haze", {"Default", "Off", "Heavy"},
+       [] { return ReadLighting().haze; },
+       [](int c) { ChangeLighting([c](Lighting& l) { l.haze = c; }); }, false},
   };
   return rows;
 }
