@@ -12,8 +12,8 @@ opens the mod loader.
 
 ## Install
 
-1. Download **SaintsReborn-Mac-Setup.zip** from the
-   [latest release](https://github.com/whompay/SaintsReborn/releases/latest) and unpack it.
+1. Download [this repository as a ZIP](https://github.com/whompay/SaintsReborn/archive/refs/heads/main.zip) and unpack
+   it. It is only used to start: setup fetches its own copy to `~/SaintsReborn`.
 2. Right-click **Install Saints Reborn** and choose **Open**. If macOS says it cannot be opened, go to
    **System Settings > Privacy & Security**, scroll down and click **Open Anyway**.
 3. Choose your disc image when asked, then let it work. It installs Rosetta 2 and Homebrew if they are missing,
@@ -38,7 +38,7 @@ kept.
 ## Playing
 
 Controls, mods and co-op are as on Windows. Keys that need no fn: **Option+Enter** fullscreen / window, **`** (under
-Esc) frame rate counter, **P** frame rate cap (30 / 60 / 90 / 120 / off), **V** first person view. F11, F1 and F10 do
+Esc) frame rate counter, **P** frame rate cap (30 / 60 / 90 / 120 / 144 / off), **V** first person view. F11, F1 and F10 do
 the same as on Windows.
 
 Saves and profiles are in `~/SaintsReborn/dist/user`. An install from before the update to ReXGlue SDK v0.15 had

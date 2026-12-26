@@ -529,6 +529,7 @@ fn build_sdk(
         "-DCMAKE_DEFAULT_BUILD_TYPE=Release",
     ]);
     c.arg(format!("-DCMAKE_INSTALL_PREFIX={}", cm(sdk_install)));
+    c.arg(python_arg(tc));
     if let Some(g) = &gpu_pgo {
         c.arg("-DREX_GPU_PGO=use")
             .arg(format!("-DREX_GPU_PGO_PROFILE={}", cm(g)));
@@ -615,6 +616,13 @@ fn common_cmake_args(tc: &Toolchain) -> Vec<String> {
     // first configure failed with "could not open 'msvcrtd.lib'".
     v.push("-DCMAKE_TRY_COMPILE_CONFIGURATION=Release".into());
     v
+}
+
+/// The Python glslang's CMake files use. SDK v0.15 always builds glslang (v0.10
+/// did only for Vulkan), so its configure stops on a PC without Python. Passed
+/// every time: it also replaces one an earlier configure found that is gone.
+fn python_arg(tc: &Toolchain) -> String {
+    format!("-DPYTHON_EXECUTABLE={}", cm(&tc.python))
 }
 
 fn ninja_path(tc: &Toolchain) -> PathBuf {
@@ -877,6 +885,7 @@ fn host_rexglue(
     ]);
     c.arg("-DCMAKE_LINKER_TYPE=LLD");
     c.arg(format!("-DCMAKE_MAKE_PROGRAM={}", cm(&ninja_path(tc))));
+    c.arg(python_arg(tc));
     // Only the recompiler is built here: SDL needs no window or sound
     // system, so no X11 / Wayland / ALSA development packages are needed.
     c.args([

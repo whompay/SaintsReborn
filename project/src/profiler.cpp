@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -179,12 +180,28 @@ std::string ThreadName(HANDLE thread) {
 struct Target {
   std::string label;
   HANDLE handle = nullptr;
+  const NT_TIB* tib = nullptr;  // the thread's stack bounds
   uint64_t samples = 0;
   std::unordered_map<uintptr_t, uint64_t> leaf;             // raw leaf address
   std::unordered_map<std::string, uint64_t> exclusive;      // resolved leaf
   std::unordered_map<std::string, uint64_t> inclusive;      // resolved, per sample once
   std::unordered_map<std::string, uint64_t> via;            // host leaf: nearest game function
 };
+
+const NT_TIB* ThreadTib(HANDLE thread) {
+  struct BasicInformation {
+    LONG exit_status;
+    PVOID teb;
+    HANDLE process, id;
+    ULONG_PTR affinity;
+    LONG priority, base_priority;
+  } info{};
+  using Fn = LONG(NTAPI*)(HANDLE, int, PVOID, ULONG, PULONG);
+  static auto fn = reinterpret_cast<Fn>(
+      GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread"));
+  if (!fn || fn(thread, 0 /* ThreadBasicInformation */, &info, sizeof(info), nullptr) < 0) return nullptr;
+  return static_cast<const NT_TIB*>(info.teb);
+}
 
 bool FindTargets(std::vector<Target>& targets) {
   // The render thread, the game's main thread, and every other guest thread
@@ -210,6 +227,7 @@ bool FindTargets(std::vector<Target>& targets) {
           Target t;
           t.label = name;
           t.handle = h;
+          t.tib = ThreadTib(h);
           targets.push_back(std::move(t));
           keep = true;
         }
@@ -224,30 +242,55 @@ bool FindTargets(std::vector<Target>& targets) {
 
 constexpr int kMaxDepth = 24;
 
-// Captures the call stack of a suspended thread without allocating.
-int Capture(HANDLE thread, uintptr_t (&frames)[kMaxDepth]) {
+// Captures a thread's call stack. The thread is only stopped while its registers
+// and the top of its stack are copied: looking up unwind data takes a lock (the
+// loader's in Wine), and if the stopped thread held it both would wait forever.
+int Capture(const Target& target, uintptr_t (&frames)[kMaxDepth]) {
+  constexpr size_t kMaxStack = 128 * 1024;
+  // Only the profiler's thread gets here. The zeroed rest is for a frame cut off by the limit.
+  alignas(16) static uint8_t copy[kMaxStack + 256 * 1024];
+  if (!target.tib) return 0;
   CONTEXT ctx{};
   ctx.ContextFlags = CONTEXT_FULL;
-  if (SuspendThread(thread) == DWORD(-1)) return 0;
-  int n = 0;
-  if (GetThreadContext(thread, &ctx)) {
-    for (; n < kMaxDepth && ctx.Rip; ++n) {
-      frames[n] = uintptr_t(ctx.Rip);
-      DWORD64 image_base = 0;
-      PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(ctx.Rip, &image_base, nullptr);
-      if (!fn) {
-        if (!ctx.Rsp) break;
-        ctx.Rip = *reinterpret_cast<DWORD64*>(ctx.Rsp);
-        ctx.Rsp += 8;
-      } else {
-        PVOID handler_data = nullptr;
-        DWORD64 establisher = 0;
-        RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, ctx.Rip, fn, &ctx, &handler_data,
-                         &establisher, nullptr);
-      }
+  if (SuspendThread(target.handle) == DWORD(-1)) return 0;
+  uintptr_t low = 0;
+  size_t size = 0;
+  if (GetThreadContext(target.handle, &ctx)) {
+    low = uintptr_t(ctx.Rsp) & ~uintptr_t(15);
+    const uintptr_t base = uintptr_t(target.tib->StackBase);
+    if (low >= uintptr_t(target.tib->StackLimit) && low < base) {
+      size = std::min<size_t>(base - low, kMaxStack);
+      std::memcpy(copy, reinterpret_cast<const void*>(low), size);
     }
   }
-  ResumeThread(thread);
+  ResumeThread(target.handle);
+  if (!size) return 0;
+
+  // Unwind in the copy: whatever pointed into the stack now points into it.
+  const uintptr_t to = uintptr_t(copy);
+  auto move = [&](DWORD64& v) {
+    if (v >= low && v < low + size) v = v - low + to;
+  };
+  for (size_t i = 0; i + sizeof(DWORD64) <= size; i += sizeof(DWORD64)) move(*reinterpret_cast<DWORD64*>(copy + i));
+  for (DWORD64* v : {&ctx.Rsp, &ctx.Rbp, &ctx.Rbx, &ctx.Rsi, &ctx.Rdi, &ctx.R12, &ctx.R13, &ctx.R14, &ctx.R15}) move(*v);
+
+  int n = 0;
+  while (n < kMaxDepth && ctx.Rip) {
+    frames[n++] = uintptr_t(ctx.Rip);
+    if (ctx.Rsp < to || ctx.Rsp + sizeof(DWORD64) > to + size) break;
+    const DWORD64 rsp = ctx.Rsp;
+    DWORD64 image_base = 0;
+    PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(ctx.Rip, &image_base, nullptr);
+    if (!fn) {
+      ctx.Rip = *reinterpret_cast<DWORD64*>(ctx.Rsp);
+      ctx.Rsp += 8;
+    } else {
+      PVOID handler_data = nullptr;
+      DWORD64 establisher = 0;
+      RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, ctx.Rip, fn, &ctx, &handler_data, &establisher, nullptr);
+    }
+    if (ctx.Rsp <= rsp) break;
+  }
   return n;
 }
 
@@ -302,7 +345,7 @@ void Loop() {
     }
     for (Target& t : targets) {
       uintptr_t frames[kMaxDepth];
-      int n = Capture(t.handle, frames);
+      int n = Capture(t, frames);
       if (!n) continue;
       ++t.samples;
       const std::string& leaf = name_of(frames[0]);

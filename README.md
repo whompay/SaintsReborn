@@ -73,8 +73,7 @@ list. They are always on.
 
 ### Mac (Apple silicon)
 
-Download **SaintsReborn-Mac-Setup.zip** from the
-[latest release](https://github.com/whompay/SaintsReborn/releases/latest), unpack it,
+Download [this repository as a ZIP](https://github.com/whompay/SaintsReborn/archive/refs/heads/main.zip), unpack it,
 right-click **Install Saints Reborn** and choose **Open**, then choose your `.iso`. It
 installs the free tools it needs (Homebrew, Apple's Game Porting Toolkit, the same
 build tools as on Windows), builds the game in `~/SaintsReborn` and adds a
@@ -137,12 +136,12 @@ arrows show.
 | Key | Effect |
 |---|---|
 | F11 | Fullscreen / window |
-| F10 | Frame rate cap: 30, 60, 90, 120 or off (above 30 needs the 60 FPS mod) |
+| F10 | Frame rate cap: 30, 60, 90, 120, 144 or off (above 30 needs the 60 FPS mod) |
 | F1 | Frame rate counter |
 | V | First person view on foot, swimming and in vehicles (switches back by itself in shops, cutscenes and scripted scenes). Settings: `dist\core\FirstPerson\mod.ini` |
 
 Input is ignored while the game window is not focused. Saves and profile data
-are stored in `dist\game`. Setup makes the keyboard button pictures from your
+are stored in `dist\user`. Setup makes the keyboard button pictures from your
 own game files (see [tools/glyphgen](tools/glyphgen/README.md)); if that step
 fails, the game shows controller buttons.
 
@@ -158,9 +157,10 @@ Options, set by creating a file next to `saintsrow.exe`:
 | `audio_gain.txt` | Sound volume as a factor from `0.05` to `2.0`; `1.0` is the game's own mix. |
 | `fps_cap.txt` | Frame rate cap. F10 writes it for you. |
 | `physical_ext.txt` | A second 512 MB block of console memory, used by the co-op mod for other players' clothing and bodies: `1` (the default) or `0` for the console's 512 MB only. The block needs Direct3D 12 on an AMD GPU; with other GPUs or Vulkan the game runs without it. |
-| `gpu_queue.txt` | How many GPU command buffers may be queued, `4` by default. `0` waits for every buffer (slower, for troubleshooting). |
+| `draw_distance.txt` | From how far away buildings, trees, people and cars are drawn in detail: `0` as in the original, `1` a third further, `2` twice as far. The options menu writes it for you. |
+| `gpu_queue.txt` | How many GPU command buffers may be queued, `16` by default (`4` on PCs with fewer than 4 CPU cores). `0` waits for every buffer (slower, for troubleshooting). |
 | `gpu_max_lag.txt` | How far the GPU thread may fall behind the game, in microseconds, `4000` by default. `0` means no limit. |
-| `gpu_timing` | An empty file with this name logs the GPU time per frame by kind of work (draws, render target copies, texture loads, resolves, uploads) every 2 seconds. |
+| `gpu_timing` | An empty file with this name measures the GPU time of the picture effects (Modern Look), stage by stage, and logs it. |
 | `replay_thread.off`, `upload_batching.off`, `upload_check.off`, `bg_verify.off`, `direct_resolve_off`, `direct_resolve_skip_memory.off`, `rt_fast.off`, `texture_lookup_cache.off`, `keep_cross_transfers`, `msaa_tiling` | Troubleshooting: each empty file turns one performance optimization off. Only useful when looking for the cause of a graphics problem. |
 
 ## Mods

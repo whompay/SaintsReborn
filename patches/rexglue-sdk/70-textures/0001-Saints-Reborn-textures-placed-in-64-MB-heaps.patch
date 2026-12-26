@@ -1,0 +1,352 @@
+From 35ca2a4727b71acae5e25ec93ec26a30d6f7f124 Mon Sep 17 00:00:00 2001
+From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 20:50:00 -0700
+Subject: [PATCH] Saints Reborn: textures placed in 64 MB heaps, no freeze on a
+ first look at a street
+
+CreateCommittedResource gives each texture a heap of its own, and every new
+heap made the GPU command thread wait for the system's paging queue, about
+3 ms. A first look at a street creates dozens of textures in one frame:
+freezes of 60 to 300 ms, found by sampling every thread's stack during long
+frames. Ordinary textures now take their memory from 64 MB heaps
+(texture_heap_pool.h); the next heap is made on a background thread before
+it is needed. Scaled resolve textures and any over 16 MB stay committed.
+
+Measured on v0.15 (RX 6900 XT, 2x, no cap), ten districts, a camera turn at
+each, two runs per version: frames over 40 ms 0.90 -> 0.05 per district,
+longest 101 -> 71 ms, 98.2 -> 100.9 FPS.
+
+The file "texture_pool.off" next to the executable turns it off. On a Mac
+(Wine) it is off unless "texture_pool.on" exists: textures don't stall
+there (M2 Pro, a drive through the city, two runs per version: 18 and 19
+freezes with, 14 and 17 without), and it took 0.5 GB more memory.
+---
+ src/gpu/xenos/d3d12/texture_cache.cpp   |  38 ++++-
+ src/gpu/xenos/d3d12/texture_cache.h     |   8 +-
+ src/gpu/xenos/d3d12/texture_heap_pool.h | 202 ++++++++++++++++++++++++
+ 3 files changed, 245 insertions(+), 3 deletions(-)
+ create mode 100644 src/gpu/xenos/d3d12/texture_heap_pool.h
+
+diff --git a/src/gpu/xenos/d3d12/texture_cache.cpp b/src/gpu/xenos/d3d12/texture_cache.cpp
+index 9eef78f..e730024 100644
+--- a/src/gpu/xenos/d3d12/texture_cache.cpp
++++ b/src/gpu/xenos/d3d12/texture_cache.cpp
+@@ -615,6 +615,14 @@ bool D3D12TextureCache::Initialize() {
+   }
+   cube_partial_load_ = !RexFlagExistsW(L"cube_partial_load.off");
+   REXGPU_INFO("Partial cube texture reload {}", cube_partial_load_ ? "ON" : "OFF");
++  // On a Mac (Wine) the pool freed no time and took 0.5 GB more of the memory the GPU shares with
++  // the game, so it is off there unless the file "texture_pool.on" exists.
++  if (!RexFlagExistsW(L"texture_pool.off") &&
++      (!RunsOnMacOS() || RexFlagExistsW(L"texture_pool.on"))) {
++    texture_heap_pool_ =
++        std::make_unique<TextureHeapPool>(device, provider.GetHeapFlagCreateNotZeroed());
++  }
++  REXGPU_INFO("Texture heap pool {}", texture_heap_pool_ ? "ON" : "OFF");
+ 
+   return true;
+ }
+@@ -1395,10 +1403,11 @@ ID3D12Resource* D3D12TextureCache::RequestSwapTexture(D3D12_SHADER_RESOURCE_VIEW
+ D3D12TextureCache::D3D12Texture::D3D12Texture(D3D12TextureCache& texture_cache,
+                                               const TextureKey& key, ID3D12Resource* resource,
+                                               D3D12_RESOURCE_STATES resource_state,
+-                                              bool track_usage)
++                                              bool track_usage, const TextureHeapPool::Range& range)
+     : Texture(texture_cache, key, track_usage),
+       resource_(resource),
+-      resource_state_(resource_state) {
++      resource_state_(resource_state),
++      range_(range) {
+   ID3D12Device* device = texture_cache.command_processor_.GetD3D12Provider().GetDevice();
+   D3D12_RESOURCE_DESC resource_desc = resource_->GetDesc();
+   SetHostMemoryUsage(device->GetResourceAllocationInfo(0, 1, &resource_desc).SizeInBytes);
+@@ -1410,6 +1419,10 @@ D3D12TextureCache::D3D12Texture::~D3D12Texture() {
+   for (const auto& descriptor_pair : srv_descriptors_) {
+     d3d12_texture_cache.ReleaseTextureDescriptor(descriptor_pair.second);
+   }
++  if (range_.heap) {
++    resource_.Reset();
++    d3d12_texture_cache.texture_heap_pool_->Free(range_);
++  }
+ }
+ 
+ bool D3D12TextureCache::IsDecompressionNeeded(xenos::TextureFormat format, u32 width,
+@@ -1537,6 +1550,27 @@ std::unique_ptr<TextureCache::Texture> D3D12TextureCache::CreateTexture(TextureK
+   ID3D12Device* device = provider.GetDevice();
+   D3D12_RESOURCE_STATES resource_state = D3D12_RESOURCE_STATE_COPY_DEST;
+   Microsoft::WRL::ComPtr<ID3D12Resource> resource;
++  // Saints Reborn: ordinary textures are placed in the heap pool (texture_heap_pool.h). The scaled
++  // resolve ones are large, few and long-lived, and stay committed.
++  if (texture_heap_pool_ && !key.scaled_resolve) {
++    TextureHeapPool::Range range;
++    const size_t heaps_before = texture_heap_pool_->heap_count();
++    if (texture_heap_pool_->Allocate(device->GetResourceAllocationInfo(0, 1, &desc), range)) {
++      if (texture_heap_pool_->heap_count() != heaps_before) {
++        REXGPU_INFO("Texture heaps: {} of 64 MB, {} MB free, waited for {}",
++                    texture_heap_pool_->heap_count(), texture_heap_pool_->free_bytes() >> 20,
++                    texture_heap_pool_->heap_waits());
++      }
++      if (SUCCEEDED(device->CreatePlacedResource(range.heap, range.offset, &desc, resource_state,
++                                                 nullptr, IID_PPV_ARGS(&resource)))) {
++        // The range may have held another texture.
++        command_processor_.PushAliasingBarrier(nullptr, resource.Get());
++        return std::make_unique<D3D12Texture>(*this, key, resource.Get(), resource_state, true,
++                                              range);
++      }
++      texture_heap_pool_->Free(range);
++    }
++  }
+   if (FAILED(device->CreateCommittedResource(&gpu::d3d12::objects::kHeapPropertiesDefault,
+                                              provider.GetHeapFlagCreateNotZeroed(), &desc,
+                                              resource_state, nullptr, IID_PPV_ARGS(&resource)))) {
+diff --git a/src/gpu/xenos/d3d12/texture_cache.h b/src/gpu/xenos/d3d12/texture_cache.h
+index 7f40666..b287912 100644
+--- a/src/gpu/xenos/d3d12/texture_cache.h
++++ b/src/gpu/xenos/d3d12/texture_cache.h
+@@ -25,6 +25,7 @@
+ #include <rex/types.h>
+ #include "gpu/xenos/d3d12/shader.h"
+ #include "gpu/xenos/d3d12/shared_memory.h"
++#include "gpu/xenos/d3d12/texture_heap_pool.h"
+ #include "gpu/xenos/pipeline/texture/cache.h"
+ #include <rex/utility.h>
+ #include <rex/xenos/texture.h>
+@@ -338,7 +339,7 @@ class D3D12TextureCache final : public TextureCache {
+ 
+     explicit D3D12Texture(D3D12TextureCache& texture_cache, const TextureKey& key,
+                           ID3D12Resource* resource, D3D12_RESOURCE_STATES resource_state,
+-                          bool track_usage = true);
++                          bool track_usage = true, const TextureHeapPool::Range& range = {});
+     ~D3D12Texture();
+ 
+     ID3D12Resource* GetResource() const { return resource_.Get(); }
+@@ -361,6 +362,8 @@ class D3D12TextureCache final : public TextureCache {
+    private:
+     Microsoft::WRL::ComPtr<ID3D12Resource> resource_;
+     D3D12_RESOURCE_STATES resource_state_;
++    /** Saints Reborn: the resource's place in the texture heap pool, no heap if committed. */
++    TextureHeapPool::Range range_;
+     std::unique_ptr<D3D12Texture> texture_3d_as_2d_;
+ 
+     /** Bindful uses the non shader visible cache, bindless the global shader visible heap. */
+@@ -665,6 +668,9 @@ class D3D12TextureCache final : public TextureCache {
+   // cube_partial_load.off exists.
+   bool cube_partial_load_ = true;
+ 
++  /** Saints Reborn: null with the file "texture_pool.off" (every texture a committed resource). */
++  std::unique_ptr<TextureHeapPool> texture_heap_pool_;
++
+   // Saints Reborn: direct resolve. The snapshots are guarded by the mutex, as CPU writes
+   // invalidate them on other threads; the rest is used on the command processor thread.
+   std::mutex direct_resolve_mutex_;
+diff --git a/src/gpu/xenos/d3d12/texture_heap_pool.h b/src/gpu/xenos/d3d12/texture_heap_pool.h
+new file mode 100644
+index 0000000..011bdf6
+--- /dev/null
++++ b/src/gpu/xenos/d3d12/texture_heap_pool.h
+@@ -0,0 +1,202 @@
++/**
++ * Saints Reborn: video memory for ordinary textures, taken from the system in 64 MB heaps.
++ *
++ * CreateCommittedResource gives every texture its own heap, and each new heap makes the calling
++ * (GPU command) thread wait for the system's paging queue, about 3 ms per texture. A first look at
++ * a street creates dozens of textures in one frame, which froze the game for 60 to 300 ms. Placed
++ * in a heap that is already resident, a texture costs no system call. The next heap is made on a
++ * background thread before it is needed.
++ *
++ * Used from the GPU command thread only. Ranges come back when their texture is destroyed, which
++ * the texture cache only does after the GPU has finished with it.
++ */
++
++#pragma once
++
++#include <chrono>
++#include <cstring>
++#include <future>
++#include <iterator>
++#include <map>
++#include <memory>
++#include <utility>
++#include <vector>
++
++#include <rex/types.h>
++#include "gpu/xenos/host/d3d12/d3d12_api.h"
++
++namespace rex::gpu::d3d12 {
++
++/** Under Wine on a Mac, where Direct3D runs on Metal. */
++inline bool RunsOnMacOS() {
++  using WineGetHostVersion = void(__cdecl*)(const char** sysname, const char** release);
++  auto host_version = reinterpret_cast<WineGetHostVersion>(
++      GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_host_version"));
++  const char* sysname = nullptr;
++  const char* release = nullptr;
++  if (host_version) {
++    host_version(&sysname, &release);
++  }
++  return sysname && std::strcmp(sysname, "Darwin") == 0;
++}
++
++class TextureHeapPool {
++ public:
++  static constexpr u64 kHeapSize = u64{64} << 20;
++  /** Larger textures are rare and stay committed resources. */
++  static constexpr u64 kMaxTextureSize = u64{16} << 20;
++  /** The next heap is requested when less than this is free. */
++  static constexpr u64 kSpareThreshold = u64{32} << 20;
++
++  struct Range {
++    ID3D12Heap* heap = nullptr;
++    u64 offset = 0;
++    u64 size = 0;
++  };
++
++  TextureHeapPool(ID3D12Device* device, D3D12_HEAP_FLAGS create_not_zeroed)
++      : device_(device), flags_(D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | create_not_zeroed) {
++    RequestSpare();
++  }
++  TextureHeapPool(const TextureHeapPool&) = delete;
++  TextureHeapPool& operator=(const TextureHeapPool&) = delete;
++
++  /** Sizes and offsets are multiples of the 64 KB placement alignment. False: use a committed
++   * resource (too large, unusual alignment or no video memory for another heap). */
++  bool Allocate(const D3D12_RESOURCE_ALLOCATION_INFO& info, Range& range_out) {
++    if (!info.SizeInBytes || info.SizeInBytes > kMaxTextureSize ||
++        info.Alignment > D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT) {
++      return false;
++    }
++    constexpr u64 kAlign = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
++    const u64 size = (info.SizeInBytes + (kAlign - 1)) & ~(kAlign - 1);
++    if (!AllocateFromHeaps(size, range_out) &&
++        !(AddHeap() && AllocateFromHeaps(size, range_out))) {
++      return false;
++    }
++    if (free_bytes_ < kSpareThreshold) {
++      RequestSpare();
++    }
++    return true;
++  }
++
++  void Free(const Range& range) {
++    for (auto it = heaps_.begin(); it != heaps_.end(); ++it) {
++      Heap& heap = **it;
++      if (heap.heap.Get() != range.heap) {
++        continue;
++      }
++      heap.free_bytes += range.size;
++      free_bytes_ += range.size;
++      auto next = heap.free.emplace(range.offset, range.size).first;
++      if (next != heap.free.begin()) {
++        auto previous = std::prev(next);
++        if (previous->first + previous->second == next->first) {
++          previous->second += next->second;
++          heap.free.erase(next);
++          next = previous;
++        }
++      }
++      auto following = std::next(next);
++      if (following != heap.free.end() && next->first + next->second == following->first) {
++        next->second += following->second;
++        heap.free.erase(following);
++      }
++      // Give an empty heap back when the others still have a heap's worth free.
++      if (heap.free_bytes == kHeapSize && free_bytes_ >= 2 * kHeapSize) {
++        free_bytes_ -= kHeapSize;
++        heaps_.erase(it);
++      }
++      return;
++    }
++  }
++
++  size_t heap_count() const { return heaps_.size(); }
++  u64 free_bytes() const { return free_bytes_; }
++  u32 heap_waits() const { return heap_waits_; }
++
++ private:
++  using HeapPtr = Microsoft::WRL::ComPtr<ID3D12Heap>;
++  struct Heap {
++    HeapPtr heap;
++    /** Offset to size, neighbours merged. */
++    std::map<u64, u64> free;
++    u64 free_bytes = kHeapSize;
++  };
++
++  void RequestSpare() {
++    if (spare_.valid()) {
++      return;
++    }
++    spare_ = std::async(std::launch::async, [device = device_, flags = flags_]() {
++      D3D12_HEAP_DESC desc = {};
++      desc.SizeInBytes = kHeapSize;
++      desc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
++      desc.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
++      desc.Flags = flags;
++      HeapPtr heap;
++      if (FAILED(device->CreateHeap(&desc, IID_PPV_ARGS(&heap)))) {
++        heap.Reset();
++      }
++      return heap;
++    });
++  }
++
++  bool AddHeap() {
++    RequestSpare();
++    if (spare_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
++      ++heap_waits_;
++    }
++    HeapPtr heap = spare_.get();
++    if (!heap) {
++      return false;
++    }
++    auto entry = std::make_unique<Heap>();
++    entry->heap = std::move(heap);
++    entry->free.emplace(0, kHeapSize);
++    heaps_.push_back(std::move(entry));
++    free_bytes_ += kHeapSize;
++    return true;
++  }
++
++  /** Best fit, in the oldest heap that has room, so later heaps can empty. */
++  bool AllocateFromHeaps(u64 size, Range& range_out) {
++    for (std::unique_ptr<Heap>& heap : heaps_) {
++      if (heap->free_bytes < size) {
++        continue;
++      }
++      auto best = heap->free.end();
++      for (auto it = heap->free.begin(); it != heap->free.end(); ++it) {
++        if (it->second >= size && (best == heap->free.end() || it->second < best->second)) {
++          best = it;
++        }
++      }
++      if (best == heap->free.end()) {
++        continue;
++      }
++      const u64 offset = best->first;
++      const u64 rest = best->second - size;
++      heap->free.erase(best);
++      if (rest) {
++        heap->free.emplace(offset + size, rest);
++      }
++      heap->free_bytes -= size;
++      free_bytes_ -= size;
++      range_out.heap = heap->heap.Get();
++      range_out.offset = offset;
++      range_out.size = size;
++      return true;
++    }
++    return false;
++  }
++
++  ID3D12Device* device_;
++  D3D12_HEAP_FLAGS flags_;
++  std::vector<std::unique_ptr<Heap>> heaps_;
++  u64 free_bytes_ = 0;
++  u32 heap_waits_ = 0;
++  /** Last member: its destructor waits for the background thread. */
++  std::future<HeapPtr> spare_;
++};
++
++}  // namespace rex::gpu::d3d12
+-- 
+2.55.0.windows.5
+

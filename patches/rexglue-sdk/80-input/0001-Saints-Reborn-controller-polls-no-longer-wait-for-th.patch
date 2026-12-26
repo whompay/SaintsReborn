@@ -1,0 +1,83 @@
+From df66cb95e5b09acdd507a89504f74315ff7f9b5c Mon Sep 17 00:00:00 2001
+From: 00xJ0 <56056764+00xJ0@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 08:14:24 -0700
+Subject: [PATCH] Saints Reborn: controller polls no longer wait for the
+ window's thread
+
+Every poll had SDL read its events on the UI thread and waited for the
+answer. The game polls several times a frame from its main thread, which
+spent 6.5 % of its time in that wait (Ryzen 5 2600X, sampled over five
+districts). A poll now only asks for the events, one request at a time, and
+uses what has arrived: an event reaches the game at the next poll at the
+latest. Listing and connecting controllers still wait.
+---
+ src/hid/sdl3/sdl3_input_driver.cpp | 24 ++++++++++++++++++++++--
+ 1 file changed, 22 insertions(+), 2 deletions(-)
+
+diff --git a/src/hid/sdl3/sdl3_input_driver.cpp b/src/hid/sdl3/sdl3_input_driver.cpp
+index 56d7a2e..afc36dd 100644
+--- a/src/hid/sdl3/sdl3_input_driver.cpp
++++ b/src/hid/sdl3/sdl3_input_driver.cpp
+@@ -15,6 +15,7 @@
+ #include <array>
+ #include <atomic>
+ #include <cctype>
++#include <memory>
+ #include <mutex>
+ #include <string>
+ #include <system_error>
+@@ -195,7 +196,16 @@ struct SDL3InputDriver::State {
+   void OnButtonLocked(const SDL_Event& event);
+   Controller* FindByInstance(SDL_JoystickID instance);
+   Controller* FindByID(PadDeviceID id);
++  /** Has SDL read its events on the UI thread and waits for it. */
+   void Pump() const;
++  /**
++   * Saints Reborn: the same without waiting, for the calls the game makes every frame. The game's
++   * main thread stood still for about 0.4 ms a frame until the UI thread had answered. The events
++   * then reach the state of the next poll at the latest.
++   */
++  void RequestPump() const;
++  /** One request at a time. Shared, as a posted function may outlive the driver. */
++  std::shared_ptr<std::atomic<bool>> pump_requested = std::make_shared<std::atomic<bool>>(false);
+ };
+ 
+ bool SDL3InputDriver::State::EventWatch(void* userdata, SDL_Event* event) {
+@@ -405,6 +415,16 @@ void SDL3InputDriver::State::Pump() const {
+   std::ignore = context->RunOnUIThread([] { SDL_PumpEvents(); });
+ }
+ 
++void SDL3InputDriver::State::RequestPump() const {
++  if (!running || !events_up || pump_requested->exchange(true)) {
++    return;
++  }
++  context->PostToUIThread([requested = pump_requested] {
++    requested->store(false);
++    SDL_PumpEvents();
++  });
++}
++
+ SDL3InputDriver::SDL3InputDriver() : SettingOwner("hid.sdl") {}
+ 
+ std::string_view SDL3InputDriver::GetName() const {
+@@ -505,7 +525,7 @@ u64 SDL3InputDriver::GetDeviceRevision() const {
+   if (!state_) {
+     return 0;
+   }
+-  state_->Pump();
++  state_->RequestPump();
+   return state_->revision.load();
+ }
+ 
+@@ -538,7 +558,7 @@ Result<PadState> SDL3InputDriver::GetDeviceState(PadDeviceID id) {
+   if (!state_ || !state_->gamepad_up) {
+     return std::unexpected(NotConnected());
+   }
+-  state_->Pump();
++  state_->RequestPump();
+   auto guard = state_->DrainAndLock();
+   const State::Controller* controller = state_->FindByID(id);
+   if (!controller) {
+-- 
+2.55.0.windows.5
+

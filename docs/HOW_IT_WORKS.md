@@ -136,6 +136,13 @@ The game runs on ReXGlue SDK v0.15.0 with a patch series in
   source box, and Modern Look as pixel shaders when no compute shader builds
   (Wine's shader compiler). Every platform applies them; the two run time
   changes are taken only under Wine on a Mac.
+- **`70-textures`: textures placed in 64 MB heaps** instead of a heap each.
+  Making a heap waits for the system, which froze the game for a moment at the
+  first look at each street. The file `texture_pool.off` next to the exe turns
+  it off. On a Mac, where it gains nothing and takes 0.5 GB more, it is off
+  unless a file `texture_pool.on` exists.
+- **`80-input`: controller polls without waiting** for the window's thread at
+  each one, which cost the game's main thread 6.5 % of its time.
 
 The game's own overrides of SDK functions (kernel exports, XAM, the online
 layer) are project code: `REX_EXPORT` in `project/src/exports.cpp` and

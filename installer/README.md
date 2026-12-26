@@ -8,8 +8,8 @@ What it does:
 
 1. Downloads a portable build toolchain into the install folder
    (`build/toolchain`, on the same drive as the game): LLVM/clang 22.1.8 (only
-   the parts the build uses, about 1 GB), CMake, Ninja, and Microsoft's C++
-   headers and libraries through [xwin](https://github.com/Jake-Shadle/xwin).
+   the parts the build uses, about 1 GB), CMake, Ninja, Python (Windows; the
+   SDK's build runs a script with it), and Microsoft's C++ headers and libraries through [xwin](https://github.com/Jake-Shadle/xwin).
    The player accepts Microsoft's license for those in the window. Every
    download is checked against a SHA-256 hash in `src/config.rs` and unpacked
    by Setup itself. Nothing is installed system-wide, and Visual Studio is not
@@ -34,7 +34,7 @@ What it does:
 On Linux (work in progress) it builds the same Windows game with the same compiler (a cross
 build) and the player runs it with Proton. The recompiler runs during the game
 build, so Setup builds a Linux copy of it and hands it to the game build
-(`SR_REXGLUE_TOOL`). Linux players need `git` and the C++ standard library
+(`SR_REXGLUE_TOOL`). Linux players need `git`, `python3` and the C++ standard library
 headers of GCC 13 or newer (`build-essential` on Ubuntu 24.04 or newer, or
 `g++-13` on 22.04; `gcc-c++`; `base-devel`).
 

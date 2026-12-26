@@ -18,8 +18,8 @@
 // Settings are saved next to the exe and read at start-up:
 //   res_scale.txt (1-3), start_windowed (file = windowed), vsync (file = on),
 //   fps_cap.txt, show_fps (file = shown), aspect.txt (4:3 ... 21:9, read at
-//   start-up; the old widescreen_off file counts as 4:3), mouse_sensitivity.txt,
-//   aim_assist_off (file = aim assist off).
+//   start-up; the old widescreen_off file counts as 4:3), draw_distance.txt
+//   (0-2), mouse_sensitivity.txt, aim_assist_off (file = aim assist off).
 
 #include "options_menu.h"
 #include "sr_call_frame.h"
@@ -141,7 +141,7 @@ int ReadScaleFile() {
 int g_running_scale = ReadScaleFile();
 sr::OptionsHost g_host;
 
-constexpr int kFpsCaps[] = {30, 60, 90, 120, 0};
+constexpr int kFpsCaps[] = {30, 60, 90, 120, 144, 0};
 constexpr double kSensitivities[] = {0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0};
 
 constexpr uint32_t kShadowSetting = 0x827D6C90u;  // r_shadows (u32)
@@ -155,6 +155,43 @@ void SetGuestShadowSetting(uint32_t v) {
   uint8_t* base = sr::GuestBase();
   const uint32_t be = __builtin_bswap32(v);
   std::memcpy(base + kShadowSetting, &be, 4);
+}
+
+// Draw distance: everything the game fades out by distance (detailed buildings,
+// trees, props, people, cars) is measured with sub_821287B0, camera distance x
+// the constant at 0x82089A60 (0.76975), which nothing else reads. A smaller
+// constant draws all of it from further away.
+constexpr uint32_t kDistanceFactor = 0x82089A60u;
+constexpr float kDistanceOriginal = 0.76975f;
+constexpr float kDistanceScale[] = {1.0f, 0.75f, 0.5f};  // 1x, 1.33x and 2x as far
+int ReadDrawDistance() {
+  int v = 0;
+  if (FILE* f = std::fopen("draw_distance.txt", "rb")) {
+    if (std::fscanf(f, "%d", &v) != 1 || v < 0 || v > 2) v = 0;
+    std::fclose(f);
+  }
+  return v;
+}
+int g_draw_distance = 0;
+void SetGuestDrawDistance(uint8_t* base, int choice) {
+  static float original = 0.0f;
+  uint8_t* at = base + kDistanceFactor + SrHostOffset(kDistanceFactor);
+  uint32_t be;
+  if (original == 0.0f) {
+    std::memcpy(&be, at, 4);
+    be = __builtin_bswap32(be);
+    std::memcpy(&original, &be, 4);
+  }
+  // Another build of the game, or a mod that has set it: leave it alone.
+  if (std::fabs(original - kDistanceOriginal) > 0.0001f) return;
+  const float v = original * kDistanceScale[choice];
+  std::memcpy(&be, &v, 4);
+  be = __builtin_bswap32(be);
+  DWORD old;
+  if (!VirtualProtect(at, 4, PAGE_READWRITE, &old)) return;
+  std::memcpy(at, &be, 4);
+  VirtualProtect(at, 4, old, &old);
+  g_draw_distance = choice;
 }
 
 // Aim assist (controller): the game's console toggles aim_assist_slow (the
@@ -243,10 +280,10 @@ std::vector<Row>& Rows() {
          sr::SetSetting("gpu.xenos.sr_present_vsync", c == 1 ? "true" : "false");
        },
        false},
-      {"Frame Rate Cap", {"30", "60", "90", "120", "Unlimited"},
+      {"Frame Rate Cap", {"30", "60", "90", "120", "144", "Unlimited"},
        [] {
          const int cap = sr::g_fps_cap.load(std::memory_order_relaxed);
-         for (int i = 0; i < 5; ++i)
+         for (int i = 0; i < int(std::size(kFpsCaps)); ++i)
            if (kFpsCaps[i] == cap) return i;
          return 1;
        },
@@ -291,6 +328,16 @@ std::vector<Row>& Rows() {
            std::fclose(f);
          }
          SetGuestShadowSetting(v);
+       },
+       false},
+      {"Draw Distance", {"Original", "Far", "Farthest"},
+       [] { return g_draw_distance; },
+       [](int c) {
+         if (FILE* f = std::fopen("draw_distance.txt", "wb")) {
+           std::fprintf(f, "%d\n", c);
+           std::fclose(f);
+         }
+         SetGuestDrawDistance(sr::GuestBase(), c);
        },
        false},
       {"Aim Assist", {"Off", "On"},
@@ -411,6 +458,8 @@ void sr::ApplyStartupGraphics(bool weak_gpu) {
     std::fclose(f);
   }
   SetGuestShadowSetting(uint32_t(shadows));
+  SetGuestDrawDistance(sr::GuestBase(), ReadDrawDistance());
+  REXLOG_INFO("Draw distance: {}", g_draw_distance == 2 ? "farthest (2x)" : g_draw_distance == 1 ? "far (1.33x)" : "original");
   SetGuestAimAssist(sr::GuestBase(), AimAssistOn());
   REXLOG_INFO("Aim assist: {}", AimAssistOn() ? "on" : "off (aim_assist_off)");
   REXLOG_INFO("Shadows: {} ({})",

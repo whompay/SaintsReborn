@@ -19,7 +19,12 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <csetjmp>
+#include <memory>
+#include <optional>
+#include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -156,6 +161,12 @@ bool RemotePos(int slot,float* out) {
   std::memcpy(out,p.pos,sizeof(p.pos));
   return true;
 }
+bool RemotePoseOf(int slot,PlayerPose& out) {   // (its newest pose, whole)
+  std::lock_guard lock(pose_mutex);
+  if(slot<0 || slot>=kSlots || !remote_in[slot].pose.sequence || !Present(slot)) return false;
+  out=remote_in[slot].pose;
+  return true;
+}
 constexpr char kFallbackModel[]="PD_X_M_GenericYoung-01";
 constexpr uint32_t kStreamTable=0x83E876B0; // streaming groups, 204 bytes each
 struct Watch { uint32_t handle; uint64_t start; int stage; const char* tag; };
@@ -199,6 +210,7 @@ std::atomic<bool> host_dedicated{false};
 std::string server_password;       // mod.ini [settings] server_password: sent (hashed with the join's token, net.h kJoinPass) to a host that asks for one
 bool server_area_told=false;       // game thread: this session's "the server needs world_mode = shared" notice shown
 bool world_mode_shared=false;      // mod.ini [settings] world_mode = shared (3.0)
+bool parked_shared=true;           // mod.ini [settings] parked_shared = 1 (shared only): parked cars stream too, a parking spot belongs to one game
 bool handover=true;                // mod.ini [settings] handover = 1 (3.0 phase 3, shared only): people and traffic change owner in place
 bool host_migration=false;         // mod.ini [settings] host_migration = 1 (3.0 phase 4, shared only): the session goes on when its host leaves
 bool pose_tiers=true;              // mod.ini [settings] pose_tiers = 1 (protocol 12): the session host passes poses on by distance (30 / 10 / 5 / 3 a second)
@@ -277,6 +289,8 @@ bool share_activity_scores=true;          // mod.ini activity_scores = 1
 bool share_crew_mission_cars=false;       // mod.ini mission_crew_cars = 0
 struct MissionCreditCounts { unsigned opened=0, kills=0, local_only=0, points_sent=0, adds_sent=0, points_added=0, adds=0, adds_refused=0, totals_sent=0, totals_taken=0, writes=0, crew_cars=0, crew_hidden=0, crew_shown=0; } credit_n;   // 10 s
 void TakeActivityScore(struct GuestScratch& scratch,const struct Event& e,uint64_t now);
+void TakeLevelDeath(struct GuestScratch& scratch,const struct Event& e);
+void TakePedAim(const struct Event& e,uint64_t now);
 bool ModelName(uint32_t human,char* out,size_t size);
 std::array<uint64_t,kSlots> mission_cars_ack{};   // host, game thread: each member's last kEventMissionCarsOn
 void ShareMissionCars(uint64_t now);              // (with the world stream's member side)
@@ -287,6 +301,7 @@ bool WorldStreamsToEveryMember(uint32_t id);         // (the world stream, below
 void TakeMissionCarsEvent(const struct Event& e,bool from_host,uint8_t origin,uint64_t now);
 void TakeModelRoom(const struct Event& e,uint8_t origin,uint64_t now);   // (2.4, the shared model budget: a member's people-model room, kEventModelRoom)
 extern std::unordered_set<uint32_t> own_mission_cars;
+bool OwnTwinInReach(uint32_t player,uint32_t asked,uint64_t now);   // (mission_cars = 1: the car in reach is this game's own copy of one of the mission host's, about to be hidden for it)
 // Mission mirroring: the joiner's game runs the host's mission too (so its
 // world data, characters and cutscenes are there), but the host's game is in
 // charge: the joiner's own mission HUD, mission end and mission characters
@@ -307,6 +322,7 @@ std::vector<HudEvent> hud_out, hud_in;
 uint32_t hud_out_sequence=0;
 std::atomic<uint32_t> host_mission_hash{0};
 bool mirror_mission=false;           // game thread (joiner): this game runs the host's mission
+uint32_t mirrored_hash=0;            // ... and which: kept when its state stops coming (mirror_mission drops 3 s after the last packet, the session 6 s after), until no mission runs here
 uint64_t mirror_since=0;             // game thread (joiner): when it started (its data takes a while to load)
 thread_local int applying_remote=0;  // replaying the host's HUD / starting its mission
 std::atomic<uint32_t> hud_sent{0}, hud_applied{0}, hud_blocked{0};
@@ -541,6 +557,111 @@ bool NpcReady(uint32_t object, uint32_t index, uint32_t player, unsigned* stages
   return true;
 }
 
+// ---- Animation instances (three players and more) ----
+// Every person and player character has one (+568), from a pool of 77 (free
+// list *0x82C079E8, next +3712; 8222A0A0 takes one, 8222A278 gives it back).
+// The game makes at most 75 people beside its one player: 76. Two players'
+// characters more: 78. The one that got none had +568 = 0: the lookup of an
+// animation in its set (82226DA8: the set at *(+568)+4, that is what lies at
+// address 4) followed whatever was there round and round, for good. The first
+// real three-player mission (tss01, 2026-12-23) stopped both joiners at the
+// same moment while its scene's people were made; two players just fit.
+// So: the lookup answers "not in the set" for a set that is none (an entry of
+// the table 0x82C06D58, 12 bytes each, up to the pool's head); nobody is made
+// without an instance (82477B78 returns 0, as with 75 people); passers-by stop
+// while few are left, for the mission's people and the players; a member lets
+// its farthest copies go (WorldTrimPeople).
+constexpr int kAnimSlotsKept=12;
+int AnimSlotsFree() {
+  static uint64_t at=~0ull; static int free=77;
+  const uint64_t update=update_ticks.load();
+  if(update==at) return free;
+  at=update; free=0;
+  const uint32_t head=api->read_u32(0x82C079E8);
+  for(uint32_t r=head;r && free<160 && Readable(r+3712,8);) { ++free; r=api->read_u32(r+3712); if(r==head) break; }
+  return free;
+}
+unsigned anim_sets_refused=0, people_refused_no_slot=0, passers_refused=0, people_trimmed=0;
+WmlGuestFunction original_anim_lookup=nullptr, original_person_make=nullptr;
+void AnimLookupHook(WmlContext* c,uint8_t* b) {   // 82226DA8(set, group, state)
+  const uint32_t set=uint32_t(api->get_r(c,3));
+  if(set<0x82C06D58u || set>=0x82C079E8u) {
+    ++anim_sets_refused;
+    static bool told=false;
+    if(!told) { told=true; char line[150]; std::snprintf(line,sizeof(line),"Animation lookup without an animation set (%08X, from %08X): answered \"none\" (it looped for good)",set,uint32_t(api->get_lr(c))); ProbeLog(line); }
+    api->set_r(c,3,0xFFFFFFFFu); return;
+  }
+  original_anim_lookup(c,b);
+}
+void PersonMakeHook(WmlContext* c,uint8_t* b);   // (below, with the actors)
+// ---- Errors in the game's scripts ----
+// A script that fails (a nil index) ends its own thread on the console: the
+// engine is Lua 5.0, luaD_rawrunprotected 824F8838 sets a jump back, luaD_throw
+// 824F8690 takes it (82701790). The recompiled game has no such pair there
+// (8275B080 is an ordinary function in it): every script error stopped the
+// whole game with a bug check, no crash file, the host's most of all, whose
+// mission scripts run. So the pair is made here: a jump of this machine's own
+// beside the guest's (guest buffer = its frame + 96), the guest's registers put
+// back as they were, and what 824F8838 does after an error (the handler before
+// it back at L+80, the status at its frame + 416 returned). No unwinding: the
+// game's frames in between have nothing to clean up, co-op's counters are put
+// back by hand.
+extern thread_local int replicated_depth;
+struct ScriptJump { uint32_t buffer=0, L=0, frame=0; jmp_buf host; PPCContext regs; uint32_t player=0; int depth=0; };
+thread_local std::vector<std::unique_ptr<ScriptJump>> script_jumps;
+WmlGuestFunction original_script_run=nullptr, original_script_jump=nullptr;
+unsigned script_errors=0; bool script_catch=true;   // mod.ini script_errors = 1
+void ScriptErrorLog(uint32_t L) {
+  char text[200]="?";
+  const uint32_t top=Readable(L,12) ? api->read_u32(L+8) : 0;
+  if(Readable(top-8,8) && api->read_u32(top-8)==4) { const uint32_t s=api->read_u32(top-4)+16; unsigned i=0; for(;i+1<sizeof(text) && Readable(s+i,1);++i) { const char ch=char(api->read_u8(s+i)); if(!ch) break; text[i]=ch<32 ? ' ' : ch; } text[i]=0; }
+  static unsigned logged=0;
+  if(logged++<60) { char line[300]; std::snprintf(line,sizeof(line),"Script error (its thread ends here; it closed the game): %s",text); ProbeLog(line); }
+}
+void ScriptRunHook(WmlContext* c,uint8_t* b) {   // 824F8838(L, function, argument) -> 0, or the error's number
+  if(!script_catch) { original_script_run(c,b); return; }
+  auto& regs=*reinterpret_cast<PPCContext*>(c);
+  script_jumps.push_back(std::make_unique<ScriptJump>());
+  ScriptJump* const j=script_jumps.back().get();
+  j->L=regs.r3.u32; j->frame=regs.r1.u32-448; j->buffer=j->frame+96; j->regs=regs; j->player=api->read_u32(0x8309ABEC); j->depth=replicated_depth;
+  if(setjmp(j->host)==0) { original_script_run(c,b); script_jumps.pop_back(); return; }
+  // (from ScriptJumpHook: this jump is the last one again)
+  ScriptJump& f=*script_jumps.back();
+  auto& now=*reinterpret_cast<PPCContext*>(c);
+  now=f.regs; replicated_depth=f.depth;
+  if(api->read_u32(0x8309ABEC)!=f.player) api->write_u32(0x8309ABEC,f.player);   // (a PlayerSwap skipped)
+  const uint32_t before=api->read_u32(f.frame+80), status=api->read_u32(f.frame+416);
+  api->write_u32(f.L+80,before);
+  now.r3.u64=status ? status : 1;
+  ++script_errors; ScriptErrorLog(f.L);
+  script_jumps.pop_back();
+}
+// 824C0998(script thread, arguments) runs a thread on. After an error it sets
+// 0x8370FE67, and the script update (824BFD78) resets the whole world for it:
+// everybody back at the start, the mission gone, and in a session the game hung
+// a few seconds later. The thread that failed is over, that is enough: its
+// stack emptied (the error's text left on it would be called as a function the
+// next time, an error every frame), the flag put back.
+WmlGuestFunction original_script_thread=nullptr;
+void ScriptThreadHook(WmlContext* c,uint8_t* b) {
+  const uint32_t thread=uint32_t(api->get_r(c,3)), flag=0x8370FE67u;
+  const bool before=!script_catch || api->read_u8(flag)!=0;
+  original_script_thread(c,b);
+  if(before || !api->read_u8(flag)) return;
+  if(const uint32_t L=Readable(thread,8) ? api->read_u32(thread+4) : 0; Readable(L,24)) api->write_u32(L+8,api->read_u32(L+12));
+  api->write_u8(flag,0);
+}
+void ScriptJumpHook(WmlContext* c,uint8_t* b) {   // 82701790(guest buffer, value): never returns
+  const uint32_t buffer=uint32_t(api->get_r(c,3));
+  for(size_t i=script_jumps.size();i-->0;) if(script_jumps[i]->buffer==buffer) {
+    script_jumps.resize(i+1);
+#if defined(_WIN64)
+    reinterpret_cast<_JUMP_BUFFER*>(&script_jumps[i]->host)->Frame=0;   // (no unwinding)
+#endif
+    longjmp(script_jumps[i]->host,1);
+  }
+  original_script_jump(c,b);
+}
 uint32_t ResolveHuman(uint32_t handle) {
   if(!handle || (handle&0xffff)>=4096) return 0;
   const auto obj=api->read_u32(kObjectTable+12+(handle&0xffff)*16);
@@ -1263,6 +1384,17 @@ uint32_t LocalBodyStreamSize(GuestScratch& scratch) {
   }
   return size;
 }
+// Every loaded person's body - passers-by, this player's own, the other players' own shapes - needs one of 24 places in a
+// table of the game (0x82C06F68, 24 x 112 bytes, +65 bit 0x80 in use; 82229928 takes one as the last step of a load, eleven
+// functions look bodies up in it). None free: the load fails, the model is skipped from then on, and who waits for it waits
+// for good: two games stood so on 2026-12-23 and 24, with people_looks = 24. So the looks and the bodies share the 24: one
+// for this player, one spare, and what the looks leave for the other players' own shapes (the rest get this game's).
+extern unsigned people_looks;
+unsigned BodyRoom() {
+  const uint32_t slots=api->read_u32(0x83E876B0), looks=slots>=12 && slots<=32 ? slots : people_looks;   // (without the 1 GB memory the 12 stay, whatever is asked for)
+  return looks<=12 ? 11u : 22u-std::min<uint32_t>(looks,20u);
+}
+unsigned BodyPlacesUsed() { unsigned n=0; for(uint32_t i=0;i<24;++i) n+=(api->read_u8(0x82C06F68+i*112+65)>>7)&1; return n; }
 unsigned own_body_made_players=0;   // the players in the session when the body block was made
 bool own_body_block_failed=false;   // the block couldn't be made (no size, 82716618 refused): the shared body from then on (OwnBodyHeldOff)
 // memory_plan_12 section 2: group 3 with K load slots (mod.ini own_body_slots,
@@ -1315,7 +1447,7 @@ bool EnsurePlayerBodyStreamMemory(GuestScratch& scratch) {
   const unsigned k_low=own_body_slots<coopclothing::kBodyGroupSlots && !*busy ? own_body_slots : coopclothing::kBodyGroupSlots;
   // High memory: every other player's own body (11 slots), at no cost to the game's memory.
   const uint32_t high=HighBlock(scratch,slot*coopclothing::kBodyGroupSlots,0x10000);
-  const unsigned k=high ? coopclothing::kBodyGroupSlots : k_low;
+  const unsigned k=*busy ? coopclothing::kBodyGroupSlots : std::min(high ? unsigned(coopclothing::kBodyGroupSlots) : k_low,BodyRoom());
   const uint32_t total=slot*k;
   uint32_t block=high;
   if(!block) {
@@ -1370,6 +1502,198 @@ bool avatar_own_body=false;         // the other player's character has its own 
 // co-op's references on them are never released and nothing in the game
 // frees group 3's memory, so freeing it would need every such character made
 // again with the shared body and every slot unloaded first (not done).
+// ---- More animation instances (three players and more) ----
+// The two pools behind a person's animation, 77 each: the instances (3744
+// bytes, list links +3712 / +3716, free head 0x82C079E8, strung together by
+// 8222A750) and the animation players (8028 bytes, links +8016 / +8020, free
+// head 0x8283E7C8, by 826F1560). Nothing counts the instances or works out an
+// index. A player's number (+7168) grows by 77 each time it is taken, and
+// 826F0BC0 alone turns it into an address (number % 77 in the array at
+// 0x8283E7D0). So 32 more of each are strung onto the free lists, copies of a
+// free one (words that point into it moved along); the numbers of the new
+// players start at kExtraPlayerIds, which 826F0BC0's hook maps. The blocks
+// these two point at (0x82C079FC: 1650 of 720 bytes) have room for all.
+// (extra_people: as many more again. A number's remainder by 77 tells 77 players apart, so each further 77 has a range
+// of its own, 4,900,000 takings wide: three ranges below 2^31.)
+unsigned people_looks=12, car_looks=8;   // mod.ini people_looks / car_looks: see StreamGroupHook
+unsigned extra_people=0;   // mod.ini extra_people (0 to 175): people past the game's 75, see PeopleExtend
+uint32_t ExtraAnim() { return 32+extra_people; }
+constexpr uint32_t kAnimSize=3744, kAnimPlayerSize=8028, kExtraPlayerIds=77u*13000000u, kExtraPlayerRange=77u*4900000u;
+constexpr uint32_t kAnimFree=0x82C079E8u, kAnimPlayerFree=0x8283E7C8u;
+uint32_t extra_anims=0, extra_players=0;             // game thread: the blocks (0: none)
+bool extra_anims_in=false, extra_players_in=false;   // strung onto the lists (their set-up empties them)
+bool ExtraString(uint32_t block,uint32_t size,uint32_t link,uint32_t head_at) {
+  const uint32_t src=api->read_u32(head_at);
+  if(!src || !Readable(src,size)) return false;
+  for(uint32_t n=0;n<ExtraAnim();++n) {
+    const uint32_t at=block+n*size;
+    for(uint32_t i=0;i<size;i+=4) { const uint32_t w=api->read_u32(src+i); api->write_u32(at+i,w>=src && w<src+size ? w-src+at : w); }
+    if(size==kAnimPlayerSize) api->write_u32(at+7168,kExtraPlayerIds+n/77*kExtraPlayerRange+n%77);
+    const uint32_t head=api->read_u32(head_at), last=api->read_u32(head+link+4);   // (at the end: the game's own go first)
+    api->write_u32(at+link,head); api->write_u32(at+link+4,last);
+    api->write_u32(last+link,at); api->write_u32(head+link+4,at);
+  }
+  return true;
+}
+void AnimSlotsExtend(GuestScratch& scratch) {   // (in a session, every update: nothing to do once they are in)
+  static bool failed=false;
+  if(failed || (extra_anims_in && extra_players_in)) return;
+  if(!extra_anims) {
+    const uint32_t total=ExtraAnim()*(kAnimSize+kAnimPlayerSize)+32;
+    uint32_t block=HighBlock(scratch,total,0x1000);
+    const bool high=block!=0;
+    if(!block) { scratch.ctx.r3.u64=total; scratch.ctx.r4.u64=0xFFFFFFFFull; scratch.ctx.r5.u64=0x1000; scratch.ctx.r6.u64=0x20000004; block=scratch.Call(0x82716618) ? scratch.ctx.r3.u32 : 0; }
+    char line[200]; std::snprintf(line,sizeof(line),block ? "Animation instances: %u more of each kind at %08X (%u KB, %s memory): 77 were one too few for 75 people and three players" : "Animation instances: no memory for %u more",ExtraAnim(),block,total/1024,high ? "high" : "the game's"); ProbeLog(line);
+    if(!block) { failed=true; return; }
+    extra_anims=block; extra_players=(block+ExtraAnim()*kAnimSize+15)&~15u;
+  }
+  if(!extra_anims_in) extra_anims_in=ExtraString(extra_anims,kAnimSize,3712,kAnimFree);
+  if(!extra_players_in) extra_players_in=ExtraString(extra_players,kAnimPlayerSize,8016,kAnimPlayerFree);
+}
+WmlGuestFunction original_anim_player=nullptr, original_anims_setup=nullptr, original_players_setup=nullptr;
+void AnimPlayerHook(WmlContext* c,uint8_t* b) {   // 826F0BC0(number) -> the animation player
+  const uint32_t id=uint32_t(api->get_r(c,3));
+  if(id>=kExtraPlayerIds && id<0x80000000u && extra_players) { const uint32_t n=(id-kExtraPlayerIds)/kExtraPlayerRange*77+(id-kExtraPlayerIds)%77; api->set_r(c,3,n<ExtraAnim() ? extra_players+n*kAnimPlayerSize : 0); return; }
+  original_anim_player(c,b);
+}
+void AnimsSetupHook(WmlContext* c,uint8_t* b) { original_anims_setup(c,b); extra_anims_in=false; }       // 8222A750
+void PlayersSetupHook(WmlContext* c,uint8_t* b) { original_players_setup(c,b); extra_players_in=false; }   // 826F1560
+// ---- More looks at once (mod.ini people_looks, car_looks) ----
+// 8250C3D0(group, memory, bytes a slot, slots, requests, levels) makes the six stream groups as the game starts, every list
+// for the count it is given: people's models 12 slots of 3.4 MB, cars' 8 of 2.5 MB. Whoever's model has no slot is there but
+// unseen, and another game's person whose model has none here is not made at all: nearly everybody missing on a member's
+// screen (682 of 751, test of 2026-12-23: a member has 10 of its 12 for the host's people). With the 1 GB runtime the two
+// get more slots, their memory from the second block; without it, or without room there, the game's own numbers stay.
+constexpr uint32_t kGameLooks=12, kGameCarLooks=8;
+WmlGuestFunction original_stream_group=nullptr;
+void StreamGroupHook(WmlContext* c,uint8_t* b) {
+  const uint32_t group=uint32_t(api->get_r(c,3)), index=(group-0x83E876B0u)/204;
+  const uint32_t want=index==0 ? people_looks : index==1 ? car_looks : 0, size=uint32_t(api->get_r(c,5)), have=uint32_t(api->get_r(c,6));
+  if(want>have && size && size<0x1000000u && have==(index ? kGameCarLooks : kGameLooks)) {
+    uint32_t block=0;
+    { GuestScratch scratch(c); block=HighBlock(scratch,size*want,0x10000); }
+    char line[180]; std::snprintf(line,sizeof(line),block ? "Looks: %s get %u slots instead of %u, %.0f MB at %08X (high memory)" : "Looks: %s: no room for %u slots, the game's %u stay (%.0f MB asked, %08X)",index ? "cars" : "people",want,have,double(size)*want/1048576.0,block);
+    ProbeLog(line);
+    if(block) { api->set_r(c,4,block); api->set_r(c,6,want); api->set_r(c,7,std::max(uint32_t(api->get_r(c,7)),want*4)); }
+  }
+  original_stream_group(c,b);
+}
+// The people's slots are shared out over 14 levels by the table 0x827ACFFC, written anew by 8241BE28 for a sum of 12: the
+// rest goes to level 0, where the population and the other games' people ask. (A second time the sum is right already.)
+void SpreadLooks() {
+  const uint32_t slots=api->read_u32(0x83E876B0u);
+  if(slots<=kGameLooks || slots>64) return;
+  uint32_t sum=0; for(uint32_t i=0;i<14;++i) sum+=api->read_u32(0x827ACFFCu+i*4);
+  if(sum<slots) api->write_u32(0x827ACFFCu,api->read_u32(0x827ACFFCu)+slots-sum);
+}
+// Put on by 8250F780(group, table, 14). With a smaller sum the balancer takes the slots no level is owed off every list, for
+// good (12 of 24 lay idle while ten looks waited): made whole in front of every use, not only after the rebuild.
+WmlGuestFunction original_level_slots=nullptr;
+// 8241CA80 copies the same table, and the cars' number (0x827AD034), straight into the groups on every world update.
+WmlGuestFunction original_table_copy=nullptr;
+void TableCopyHook(WmlContext* c,uint8_t* b) {
+  SpreadLooks();
+  if(const uint32_t cars=api->read_u32(0x83E876B0u+204); cars>kGameCarLooks && cars<=64 && api->read_u32(0x827AD034u)<cars) api->write_u32(0x827AD034u,cars);
+  original_table_copy(c,b);
+}
+void LevelSlotsHook(WmlContext* c,uint8_t* b) { if(uint32_t(api->get_r(c,3))==0 && uint32_t(api->get_r(c,4))==0x827ACFFCu) SpreadLooks(); original_level_slots(c,b); }
+// ---- More than 75 people (mod.ini extra_people, experimental) ----
+// The people are 75 blocks of 4256 bytes on a free list (head 0x8309ABA8, links +3592 / +3596, strung by 82478E68), and
+// each takes a numbered slot of a budget per kind (0x83AA2D10: +0 uses, +4 free list, +8 free, +12 + kind * 8 list and
+// count; 28 bytes a slot at 0x83096A48: +0 / +4 links, +8 number, +12 handle, +16 kind). A slot's number is its place in
+// that array in 8 bits, so 250 is as far as it goes. More of both are strung onto the lists; the three functions that
+// work with the number (82400968 gives one, 82400B48 notes the handle, 82400C20 gives it back) learn the new places.
+constexpr uint32_t kPeopleFree=0x8309ABA8u, kPersonSize=4256, kBudget=0x83AA2D10u, kBudgetSlots=0x83096A48u;
+uint32_t extra_people_at=0, extra_slots_at=0; bool extra_people_in=false, extra_slots_in=false;
+void PeopleString(uint32_t at,uint32_t next,uint32_t prev,uint32_t head_at) {
+  const uint32_t head=api->read_u32(head_at);
+  if(!head) { api->write_u32(at+next,at); api->write_u32(at+prev,at); api->write_u32(head_at,at); return; }
+  const uint32_t last=api->read_u32(head+prev);
+  api->write_u32(at+next,head); api->write_u32(at+prev,last); api->write_u32(last+next,at); api->write_u32(head+prev,at);
+}
+void PeopleExtend(GuestScratch& scratch) {
+  static bool failed=false;
+  if(!extra_people || failed || (extra_people_in && extra_slots_in)) return;
+  if(!extra_people_at) {
+    const uint32_t total=extra_people*(kPersonSize+28)+32, block=HighBlock(scratch,total,0x1000);
+    char line[160]; std::snprintf(line,sizeof(line),block ? "People: %u more than the game's 75 at %08X (%u KB, high memory)" : "People: no memory for %u more (%08X, %u KB): 75 stay",extra_people,block,total/1024); ProbeLog(line);
+    if(!block) { failed=true; return; }
+    extra_people_at=block; extra_slots_at=(block+extra_people*kPersonSize+15)&~15u;
+  }
+  if(!extra_people_in) {
+    for(uint32_t n=0;n<extra_people;++n) {
+      const uint32_t at=extra_people_at+n*kPersonSize;
+      for(uint32_t i=0;i<kPersonSize;i+=4) api->write_u32(at+i,0);
+      scratch.ctx.r3.u64=at; scratch.Call(0x82476D30);   // (its constructor, as 82778D38 runs it for the 75)
+      PeopleString(at,3592,3596,kPeopleFree);
+    }
+    extra_people_in=true;
+  }
+  if(!extra_slots_in) {
+    for(uint32_t n=0;n<extra_people;++n) {
+      const uint32_t at=extra_slots_at+n*28;
+      for(uint32_t i=0;i<28;i+=4) api->write_u32(at+i,0);
+      PeopleString(at,0,4,kBudget+4);
+    }
+    api->write_u32(kBudget+8,api->read_u32(kBudget+8)+extra_people);
+    extra_slots_in=true;
+  }
+}
+WmlGuestFunction original_slot_take=nullptr, original_slot_note=nullptr, original_slot_free=nullptr, original_slot_room=nullptr, original_people_setup=nullptr, original_slots_setup=nullptr;
+// The caps are 75 for the kinds that may take all (0, 3 and 7): while one of those is asked for, its count is written down by
+// the extra people.
+uint32_t ExtraPeople() { return extra_people_in && extra_slots_in ? extra_people : 0; }   // (0 before the memory for them is there)
+struct KindCount { uint32_t at=0; KindCount(uint32_t type,uint32_t kind) { if(extra_slots_in && type==0 && (kind==0 || kind==3 || kind==7)) { at=kBudget+(kind+2)*8; api->write_u32(at,api->read_u32(at)-extra_people); } } ~KindCount() { if(at) api->write_u32(at,api->read_u32(at)+extra_people); } };
+void SlotTakeHook(WmlContext* c,uint8_t* b) {   // 82400968(type, kind, urgent) -> the slot's number, -1 none
+  const uint32_t type=uint32_t(api->get_r(c,3)), kind=uint32_t(api->get_r(c,4)), uses=api->read_u32(kBudget);
+  { KindCount k(type,kind); original_slot_take(c,b); }
+  const uint32_t got=uint32_t(api->get_r(c,3));
+  if(type || !extra_slots_in || got==0xFFFFFFFFu) return;
+  for(uint32_t n=0;n<extra_people;++n) if(const uint32_t at=extra_slots_at+n*28; api->read_u32(at+8)==got && !api->read_u32(at+12)) {   // (its place in the game's array worked out for one outside it)
+    const uint32_t id=(uses<<9)|(75+n);
+    api->write_u32(at+8,id); api->set_r(c,3,id); return;
+  }
+}
+uint32_t ExtraSlot(uint32_t id) {
+  if(!extra_slots_in || (id&0x100) || (id&0xFF)<75 || (id&0xFF)>=75+extra_people || id==0xFFFFFFFFu) return 0;
+  const uint32_t at=extra_slots_at+((id&0xFF)-75)*28;
+  return (api->read_u32(at+8)>>9)==(id>>9) ? at : 1;   // (1: given back meanwhile)
+}
+void SlotNoteHook(WmlContext* c,uint8_t* b) {   // 82400B48(number, handle)
+  const uint32_t at=ExtraSlot(uint32_t(api->get_r(c,3))), handle=uint32_t(api->get_r(c,4));
+  if(!at) { original_slot_note(c,b); return; }
+  if(at==1) return;
+  api->write_u32(at+12,handle);
+  if(const uint32_t h=ResolveHuman(handle); h && api->read_u32(h+224)==2) api->write_u32(h+4216,api->read_u32(at+16));
+}
+void SlotFreeHook(WmlContext* c,uint8_t* b) {   // 82400C20(number)
+  const uint32_t at=ExtraSlot(uint32_t(api->get_r(c,3)));
+  if(!at) { original_slot_free(c,b); return; }
+  if(at==1) return;
+  GuestScratch scratch(c);
+  scratch.ctx.r3.u64=at; scratch.ctx.r4.u64=0; scratch.ctx.r5.u64=api->read_u32(at+16); scratch.Call(0x823FF968);
+}
+void SlotRoomHook(WmlContext* c,uint8_t* b) { KindCount k(uint32_t(api->get_r(c,3)),uint32_t(api->get_r(c,4))); original_slot_room(c,b); }   // 82400CE8
+// The population 8240FBB0 works out how many passers-by to put on the street from "75 less the people there"; past 75 that
+// came out as millions, and 8240E538(count, ...) tried them one by one (freeze, 2026-12-23: 3.5 million done after 8 s).
+// The game itself never keeps more than 26.
+WmlGuestFunction original_place_people=nullptr;
+void PlacePeopleHook(WmlContext* c,uint8_t* b) {
+  if(const int32_t n=int32_t(api->get_r(c,3)); n>26) {
+    static unsigned logged=0;
+    if(logged++<5) { char line[120]; std::snprintf(line,sizeof(line),"Population: %d passers-by asked for at once with %u people there: 26 at most",n,api->read_u32(0x8309ABACu)); ProbeLog(line); }
+    api->set_r(c,3,26);
+  }
+  original_place_people(c,b);
+}
+// The two that work with "75 less the people there" (8240FBB0 the population, 8240F810 who goes when it is full) read a
+// count that leaves the room there really is.
+struct RoomCount { uint32_t off=0; RoomCount() { const uint32_t n=api->read_u32(0x8309ABACu); off=std::min(n,ExtraPeople()); if(off) api->write_u32(0x8309ABACu,n-off); } ~RoomCount() { if(off) api->write_u32(0x8309ABACu,api->read_u32(0x8309ABACu)+off); } };
+WmlGuestFunction original_population=nullptr, original_make_way=nullptr;
+void PopulationHook(WmlContext* c,uint8_t* b) { RoomCount room; original_population(c,b); }
+void MakeWayHook(WmlContext* c,uint8_t* b) { if(ExtraPeople() && !api->read_u32(0x8309ABACu)) { original_make_way(c,b); return; } RoomCount room; original_make_way(c,b); }
+void PeopleSetupHook(WmlContext* c,uint8_t* b) { original_people_setup(c,b); extra_people_in=false; }   // 82478E68
+void SlotsSetupHook(WmlContext* c,uint8_t* b) { original_slots_setup(c,b); extra_slots_in=false; }       // 82400870
 unsigned own_body_max=0;            // mod.ini own_body_max (0 = no limit; the default since own_body_slots keeps the block small)
 bool own_body_off=false;            // this session: past own_body_max players before the block was made
 uint64_t own_body_asked=0;          // this session: the first character that asked for its own body
@@ -1547,6 +1871,17 @@ uint32_t SpawnPlayerObject(GuestScratch& scratch,uint32_t player,uint32_t pos,ui
   api->write_u32(obj+3548,0);  // no equipped item from an earlier character (1.70)
   scratch.ctx.r3.u64=obj; scratch.ctx.r4.u64=0;
   { PerfPart perf("avatar: object reset (82435228)"); scratch.Call(0x82435228); }
+  // The respawn below (8247E248 -> 8247BA28, 8247C0EC) waits for this model without any limit. A character made over and
+  // over (13 times in 35 s, LC04) had lost it again here once, and the game stood for good (the Mac, 2026-12-23): the
+  // shared one then, its own at the next making.
+  if(own_def) {
+    scratch.ctx.r3.u64=api->read_u32(own_def+608);
+    if(!(scratch.Call(0x8250F3C8) && (scratch.ctx.r3.u32&0xFF)!=0)) {
+      api->write_u32(table+index*8,api->read_u32(table+local_index*8)); api->write_u32(table+index*8+4,api->read_u32(table+local_index*8+4));
+      last_spawn_own_body=false;
+      std::snprintf(line,sizeof(line),"%s: its own body model is gone again after the reset: made with the shared one",tag); ProbeLog(line);
+    }
+  }
   api->write_u32(obj+2320,0);
   api->write_u8(obj+3593,api->read_u8(obj+3593)&0x7F);
   api->write_u32(obj+3704,0); api->write_u32(obj+3700,0xFFFFFFFF);
@@ -2785,6 +3120,14 @@ enum : uint32_t { kEventAction=1, kEventDamage=2, kEventCall=3,
                   kEventWorldDoor=33,     // 2.2.11, a player -> every game: it kicked or pushed a world door open (823F57E0 from the person update 82441B00): a[0] the door's name hash (FNV-1a), a[1]-a[3] its position, a[4] the direction, a[5] its index in its chunk
                   kEventActivityScore=53, // (issue #92, mod.ini activity_scores) a[0] 1: a player -> the mission host, points it made in its own copy of the mission host's activity: a[1] the activity's type (2 Insurance Fraud, 7 Mayhem), a[2] the points, a[3] its mission's hash; a[0] 2: the mission host -> each other game, twice a second while one runs: a[1] the type, a[2] its score, a[3] the receiver's points in it so far, a[4] the hash (older builds ignore the kind)
                   kEventSpawner=54,       // (shared) a player -> every game, on a change and every 5 s: a[0] 1 its game asks for spawn spots (people points or traffic spots in the last 45 s), 0 it asks for none (its player inside an interior): the spawn veto leaves no spot to a game that fills none (older builds ignore it)
+                  kEventMissionItem=55,   // (mod.ini mission_anyone) a player whose game mirrors a mission -> the mission host: it picked up an object the mission placed: a[0] its script name's hash, a[1] the mission's hash; a[2] 1: the mission host -> every game: that object is taken (older builds ignore the kind)
+                  kEventMissionSync=56,   // a player whose game just started the mission host's mission -> the mission host: a[0] the mission's hash: its groups and last objective again, for this player alone
+                  kEventMissionAsleep=57, // (mission_anyone) the mission host -> every game, once a second while there are any: people of its mission that aren't in its world (an indoor part loads round its own player alone): a[0] how many follow, a[1..7] their script names' hashes
+                  kEventPedAim=62,        // owner: whom a person of its world aims at (820D8168): a[0] its NetId handle, a[1] kind (0 nobody, 2 the sender's player, 3 a player: slot a[2], 4 a person: handle a[2], its origin in bits 4-7) and the tag's short bits
+                  kEventLevelDeath=61,    // a level's own person (a shop's clerk: LevelPlacedPerson) died in the sender's game: a[0] its name's hash, a[1..3] where
+                  kEventMissionTrigger=60,  // (mission_anyone) a player whose game mirrors a mission -> the mission host: it walked into (a[2] 1) or out of (0) a place the mission waits at (on_trigger / on_trigger_exit): a[0] its script name's hash, a[1] the mission's
+                  kEventMissionMover=59,  // (mission_anyone) a player whose game mirrors a mission -> the mission host: it broke a level object the mission waits for (on_mover_destroyed): a[0] its script name's hash, a[1] the mission's, a[2] the kind of damage
+                  kEventMissionDeath=58,  // (mission_anyone) a[2] 0: a player -> the mission host: such a person (a[0] its script name's hash, a[1] the mission's) died in this player's game; a[2] 1: the mission host -> every game: it is dead
                   kEventAnim=32           // 2.2.10, a player -> every game, on change and every 5 s: a[0] its animation state +952 (a pose: set_animation_state 824DA2A0, the SR Tweak Menu's), a[1] its custom animation's name hash (+756 297: 826F5C20, play_custom_action_do 824D8FB8; 0 none), a[2] that call's r5, a[3..6] its f1-f4, a[7] the action of ours still playing (-1 none)
 };
 // In-game effects on people: the arrow over the characters a mission wants
@@ -2895,6 +3238,11 @@ float mirror_from[3]{}, mirror_from_rows[9]{}; bool mirror_from_set=false, mirro
 uint32_t mirror_from_hash=0;         // game thread: the mission that spot was noted for (MirrorNoteSpot)
 uint64_t mirror_return_at=0;         // game thread: the move back is due then (once the end here went through)
 bool mirror_returned=false;          // game thread: moved back; the same mission started again (a retry) brings this player over again
+void MissionSyncFor(uint8_t slot);
+void TakeMissionSleeper(struct GuestScratch& scratch,const struct Event& e,uint64_t now);
+void TakeMissionMover(struct GuestScratch& scratch,const struct Event& e,uint32_t avatar,const char* who);
+void TakeMissionTrigger(const struct Event& e,uint64_t now);
+void MissionTriggersTick(struct GuestScratch& scratch,uint64_t now);
 void TakeMissionLock(const struct Event& e,uint64_t now);   // (3.0 phase 2c: the mission lock, with the missions)
 void ApplyPedAction(GuestScratch& scratch,const struct Event& e,uint64_t now);
 void ApplyPedCall(GuestScratch& scratch,const struct Event& e,uint64_t now);
@@ -4216,8 +4564,108 @@ uint32_t passenger_watch_car=0; uint64_t passenger_watch_since=0;  // our passen
 uint32_t SeatedIn(uint32_t car_handle,uint32_t seat);
 bool SeatClaimed(uint32_t car_handle,uint32_t seat,uint64_t now);   // (2.2.8, with the other players' characters)
 uint32_t RemoteEnteringWheel(int slot,uint64_t now);
+// A mission's script puts "the player" at the wheel (character_add_vehicle,
+// 824C9550, its request from 824C969C) after a scene that took everybody out
+// of the car: in the mission host's game that was the mission host, and every
+// mirror's script did it with its own player too (lc04: player 2 got in the
+// truck, stood beside it after the scene, the host drove). Now whoever drove
+// that car in the last minute drives on, the others get the seat they had, the
+// mission host otherwise a free one. Nobody had driven it - a car the mission
+// just made, its friend in it follows the mission host (lc10, wr08): the
+// mission host drives, and the others' scripts leave their players where they
+// are. A gunner's seat (lc09, vk06b: seat 1) stays the mission host's.
+struct SeatMemory { uint32_t owner=0, id=0; int seat=-1; uint64_t at=0; };
+std::array<SeatMemory,kSlots> seat_memory{};   // game thread: the car each player was in last, and where
+struct MissionCarPair;
+uint32_t MissionCarHostId(uint32_t own);        // (a mirror's own mission car: the mission host's it stands for, or 0)
+bool IsMissionHost(); bool MissionActive(); uint8_t MissionHost();
+extern bool mission_anyone;
+void SeatMemoryTick(uint32_t player,uint64_t now) {   // (every update)
+  for(int s=0;s<kSlots;++s) {
+    if(s==my_slot.load()) {
+      if(!Readable(player,4252)) continue;
+      const uint32_t h=api->read_u32(player+2496);
+      if(!ResolveVehicle(h) || api->read_u32(player+2500)>7) continue;
+      uint32_t owner=0; const uint32_t id=CarId(h,owner);
+      seat_memory[s]={owner,id,int(api->read_u32(player+2500)),now};
+    } else if(PlayerPose q; RemotePoseOf(s,q)) { if(q.vehicle>=0) seat_memory[s]={q.vowner,q.vid,int(q.seat),now}; }
+    else seat_memory[s]=SeatMemory{};
+  }
+}
+// The seat for this game's player, -1: none. car: where to, its copy here for a mirror.
+int ScriptSeat(uint32_t& car,uint64_t now) {
+  uint32_t owner=0, id=CarId(api->read_u32(car+68),owner);
+  const bool host=IsMissionHost();
+  if(!host) if(const uint32_t theirs=MissionCarHostId(api->read_u32(car+68))) {
+    owner=MissionHost(); id=theirs;
+    const uint32_t copy=ResolveVehicle(WorldCarLocal(uint8_t(owner),id));
+    if(!copy) return -1;
+    car=copy;
+  }
+  int wheel=-1; uint64_t newest=0;
+  auto here=[&](int s){ const SeatMemory& m=seat_memory[s]; return m.at && now<m.at+60000 && m.owner==owner && m.id==id ? m.seat : -1; };
+  for(int s=0;s<kSlots;++s) if(here(s)==0 && seat_memory[s].at>=newest+(wheel>=0 ? 1 : 0)) { wheel=s; newest=seat_memory[s].at; }
+  const int me=my_slot.load();
+  if(wheel<0) return host ? 0 : -1;
+  if(wheel==me) return 0;
+  if(const int k=here(me); k>0) return k;
+  if(!host) return -1;
+  for(int k=1;k<=3;++k) { bool taken=SeatedIn(api->read_u32(car+68),uint32_t(k))!=0; for(int s=0;s<kSlots && !taken;++s) taken=s!=me && here(s)==k; if(!taken) return k; }
+  return -1;
+}
+// Drug Trafficking (821EF998, from 821EFB14) puts its player beside the dealer, in a van with two seats. Every game ran
+// that for its own player in its own van: each van drove its own way, and one failed while another went on (test of
+// 2026-12-23). A mirror's player gets into the mission host's van instead, in the seat the mission host has there:
+// every game shows its own player in it and lets the others ride along unseen (CrowdedOut), however many they are.
+uint64_t own_exit_asked=0;                           // game thread: this player last asked to get out
+bool ride_catch_up=false;                            // game thread: bring this player beside the mission host once (SharedSeatTick)
+uint32_t shared_ride_car=0;                          // the mission host's car this player sits in that way (its handle here)
+uint64_t shared_ride_at=0;                         // asked for at (a moment passes until this player sits)
+void SeatUnbook(uint32_t car,uint32_t seat);
+bool SeatOwnPlayer(GuestScratch& scratch,uint32_t player,uint32_t car,uint32_t seat);
+uint32_t FindCar(uint32_t owner,uint32_t id);
+uint32_t OccupantHandle(uint32_t vehicle,uint32_t seat);
+uint32_t WorldCarId(uint32_t handle);
+int WorldCarDriver(uint32_t handle);
+uint64_t shared_seat_since=0, shared_seat_next=0;   // game thread: 0 = nothing asked
+void SharedSeatTick(GuestScratch& scratch,uint32_t player,uint64_t now);
+bool MissionNamed(const char* part);
+// Escort ("lc_escort01", ...): the girl and her client ride in the back of the mission host's car, so nobody else may take
+// those seats: every other player gets in beside the driver, all in that one seat (CrowdedOut).
+bool EscortRuns() { return MissionNamed("escort"); }
+bool MissionNamed(const char* part) {   // (part of the running mission's name: "lc_escort01", "tss_demo_derby")
+  const uint32_t m=api->read_u32(0x82B3106C);
+  if(!mission_anyone || !m || !Readable(m,36) || !MissionActive()) return false;
+  char n[33]{}; for(unsigned i=0;i<32;++i) if(!(n[i]=char(api->read_u8(m+4+i)))) break;
+  return std::strstr(n,part)!=nullptr;
+}
+void ExplanationTick(GuestScratch& scratch,uint64_t now);
+void OwnPlayerBackTick(GuestScratch& scratch,uint32_t player,uint64_t now);
+void CarsBackTick(GuestScratch& scratch,uint32_t player,uint64_t now);
+void OwnPlayerSunkTick(GuestScratch& scratch,uint32_t player,uint64_t now);
+void ShareAims(GuestScratch& scratch,uint64_t now);
+void AiTargetHook(WmlContext* c,uint8_t* b);
+extern WmlGuestFunction original_ai_target;
+void StopFalling(uint32_t obj);
+void DerbyTick(GuestScratch& scratch,uint32_t player,uint64_t now);
 void SeatRequestHook(WmlContext* c,uint8_t* b) {
+  if(mission_anyone && connected.load() && uint32_t(api->get_lr(c))==0x821EFB14u && !replicated_depth) {
+    const uint32_t q=uint32_t(api->get_r(c,3));
+    if(Readable(q,28) && api->read_u32(q)==api->read_u32(0x8309ABEC) && api->read_u32(q+12)>=1 && mirror_mission && !IsMissionHost()) {
+      shared_seat_since=MonoMs(); shared_seat_next=0;
+      ProbeLog("Mission: its script puts the player beside the driver: into the mission host's car, in the same seat");
+      api->set_r(c,3,0); return;
+    }
+  }
   const uint32_t r=uint32_t(api->get_r(c,3));
+  if(mission_anyone && connected.load() && uint32_t(api->get_lr(c))==0x824C969Cu && !replicated_depth && Readable(r,28) && api->read_u32(r)==api->read_u32(0x8309ABEC) && api->read_u32(r+12)==0 && MissionActive() &&
+     Readable(api->read_u32(r+4),kVehicleSize) && api->read_u32(api->read_u32(r+4)+72)==5) {
+    uint32_t car=api->read_u32(r+4);
+    const int seat=ScriptSeat(car,MonoMs());
+    char line[160]; std::snprintf(line,sizeof(line),"Mission: its script puts the player at the wheel of %08X: %s",api->read_u32(car+68),seat==0 ? "this player drives" : seat>0 ? "another player drove it: this one sits beside or behind" : "another player drives: this one stays where it is"); ProbeLog(line);
+    if(seat<0) { api->set_r(c,3,0); return; }
+    api->write_u32(r+4,car); api->write_u32(r+12,uint32_t(seat));
+  }
   if(Tracing() && Readable(r,28)) if(const char* who=TraceWho(api->read_u32(r)))
     TraceLine(who,"seat-request",api->read_u32(r+8),api->read_u32(r+12),api->read_u32(r+16),api->read_u32(r+20),api->get_lr(c),true);
   const uint32_t player=api->read_u32(0x8309ABEC);
@@ -4243,12 +4691,33 @@ void SeatRequestHook(WmlContext* c,uint8_t* b) {
       if(dx*dx+dz*dz<best) { best=dx*dx+dz*dz; acar=car; }
     }
   }
+  if(mine && !acar && mission_anyone && api->read_u32(r+12)==0xFFFFFFFFu && api->read_u32(r+8)==0 && mirror_mission && !IsMissionHost()) {
+    PlayerPose q; const int h=MissionHost();   // (the mission host rides beside a driver of the game's own: back in with it, that driver isn't pulled out)
+    if(h>=0 && h<kSlots && RemotePoseOf(h,q) && q.vehicle>=0 && (q.flags&0x10) && q.seat>=1) if(const uint32_t v=FindCar(q.vowner,q.vid); v && !IsAvatarHandle(OccupantHandle(v,0))) {
+      const float dx=api->read_f32(v+20)-api->read_f32(player+20), dz=api->read_f32(v+28)-api->read_f32(player+28);
+      if(dx*dx+dz*dz<36.0f) { shared_seat_since=MonoMs(); shared_seat_next=0; api->set_r(c,3,0); return; }
+    }
+  }
+  if(mine && !acar && OwnTwinInReach(player,api->read_u32(r+4),MonoMs())) {
+    static unsigned logged=0;
+    if(logged++<20) ProbeLog("Getting in held: the car in reach is this game's own copy of a mission car, the mission host's takes its place in a moment");
+    api->set_r(c,3,0); return;
+  }
   if(acar) {
     {
       // A free passenger seat (other players may sit in the others).
       uint32_t seat=0;
       const uint64_t now=MonoMs();
+      const bool shared=EscortRuns();
+      if(shared) seat=1;
       for(uint32_t s2=1;s2<=3 && !seat;++s2) if(!SeatedIn(api->read_u32(acar+68),s2) && !SeatClaimed(api->read_u32(acar+68),s2,now)) seat=s2;
+      if(shared) {   // (another player's character in it here: out, it rides along unseen from now on)
+        const uint32_t h=api->read_u32(acar+68);
+        GuestScratch scratch(c);
+        if(const uint32_t occ=SeatedIn(h,1)) if(IsAvatarHandle(occ)) { ++replicated_depth; LeaveCarNow(scratch,ResolveHuman(occ)); --replicated_depth; }
+        SeatUnbook(acar,1);
+        shared_ride_car=h; shared_ride_at=now;
+      }
       if(!seat) {   // (2.2.8: every seat taken or being taken by players: no request, not one taking theirs)
         static unsigned logged=0;
         if(logged++<20) ProbeLog("Getting in where other players drive or get in: no free seat, request not made");
@@ -4318,11 +4787,16 @@ void ExitRequestHook(WmlContext* c,uint8_t* b) {
   const uint32_t r=uint32_t(api->get_r(c,3));
   if(Tracing() && Readable(r,36)) if(const char* who=TraceWho(api->read_u32(r)))
     TraceLine(who,"exit-request",api->read_u32(r+4),api->read_u32(r+12),api->read_u32(r+28),api->read_u32(r+32),api->get_lr(c),true);
+  if(connected.load() && !replicated_depth && Readable(r,36) && api->read_u32(r)==api->read_u32(0x8309ABEC) && shared_ride_car && MonoMs()<shared_ride_at+4000 && api->read_u32(api->read_u32(r)+2496)==shared_ride_car) {
+    static unsigned logged=0;   // (E skips a scene as well: pressed as it ended, it took the player out of the seat just given, and the van drove off without it)
+    if(logged++<20) { char line[120]; std::snprintf(line,sizeof(line),"Getting out right after the shared seat was given: not done (asked from %08X)",api->get_lr(c)); ProbeLog(line); }
+    api->set_r(c,3,0); return;
+  }
   if(connected.load() && !replicated_depth && Readable(r,36) && api->read_u32(r)==api->read_u32(0x8309ABEC)) {
     Event e{kEventExitCar,{},0};
     for(unsigned i=0;i<8;++i) e.a[i]=api->read_u32(r+4+i*4);
     QueueEvent(e);
-    own_car_move_until=MonoMs()+2500;
+    own_car_move_until=MonoMs()+2500; own_exit_asked=MonoMs();
     static unsigned logged=0;
     if(logged++<20) ProbeLog("Local exit request sent");
   }
@@ -4481,6 +4955,9 @@ bool keep_copies=true;
 extern bool debug_cars;
 std::string RiderText(uint32_t h);
 bool ListedBy(uint32_t vehicle,uint32_t human);
+unsigned DropGoneRiders(uint32_t vehicle,uint32_t gone);   // (below, with the car's own removal)
+void SeatListHook(WmlContext* c,uint8_t* b);
+extern WmlGuestFunction original_seat_list;
 void CarCheckLog(const std::string& what,uint32_t lr);
 void HumanDestroyHook(WmlContext* c,uint8_t* b) {
   const uint32_t obj=uint32_t(api->get_r(c,3));
@@ -4527,6 +5004,7 @@ void HumanDestroyHook(WmlContext* c,uint8_t* b) {
   // mod.ini debug_cars: someone removed while getting in or out of a car
   // must come off that car's list (VehicleRemoveHook's entries).
   std::string before; uint32_t listed_own=0;
+  const uint32_t riding=Readable(obj,4252) && api->read_u32(obj+2496) ? ResolveVehicle(api->read_u32(obj+2496)) : 0;
   if(debug_cars && Readable(obj,4252) && (api->read_u8(obj+2569)&0x10)) {
     before=RiderText(obj);
     const uint32_t own=ResolveVehicle(api->read_u32(obj+2496));
@@ -4536,6 +5014,7 @@ void HumanDestroyHook(WmlContext* c,uint8_t* b) {
   WorldObjectGone(obj,false,lr);   // (out of the world registry, 2.2)
   original_human_destroy(c,b);
   if(listed_own && ListedBy(listed_own,obj)) CarCheckLog("removed "+before+", but its car still lists it",lr);
+  if(riding && Readable(riding,kVehicleSize) && api->read_u32(riding+72)==5 && ListedBy(riding,obj) && (api->read_u32(obj+68)==0 || (api->read_u32(obj+120)&0xC0000000u))) DropGoneRiders(riding,obj);
 }
 // 82575438(car, entering human, occupant): gets the occupant out of the
 // seat the human is getting into. Players never pull each other out: the one
@@ -4640,6 +5119,7 @@ extern WmlGuestFunction original_anim_file;
 void InstallEventHooks() {
   InstallBodyGuard();
   api->hook(0x8245CB28,ItemUseHook,&original_item_use);
+  api->hook(0x825570C8,SeatListHook,&original_seat_list);
   api->hook(0x824090E8,ItemTouchHook,&original_item_touch);   // (2.2.19: dropped items)
   api->hook(0x82499988,MoverLooseHook,&original_mover_loose);   // (2.2.20: level props knocked over)
   api->hook(0x824982E8,MoverDamageHook,&original_mover_damage);
@@ -5371,6 +5851,7 @@ struct Remote {
   char made_model[64]{}; uint64_t remade_at=0;              // (review_bandwidth M1) their model when the character was made; made again (at most every 5 s) when a WAP1 brings another
   bool their_model=false;                                   // (3.0) made with the model they use (not kFallbackModel): their look block fits it
   uint64_t cutscene_seen=0; bool cut_hidden=false;
+  uint32_t crowd_car=0; uint64_t crowd_next=0, crowd_keep=0;              // rides along unseen in this car (no seat of it free here), asked again at
   std::vector<uint8_t> applied_look; uint32_t look_handle=0;
   // Clothes: dressing again happens over several updates.
   std::vector<uint8_t> applied_worn, pending_worn;
@@ -5948,6 +6429,7 @@ bool PlayerGettingIn(uint32_t car_handle,uint64_t now) {
 // crashed a moment later - both crashes in the 0.99 test were at a removal).
 void FreeHeldTrack(Remote& r,uint32_t obj);   // (3.0, emote_sets: with the poses)
 void EndEmoteSet(GuestScratch* scratch,Remote& r,uint32_t obj,const char* why);
+void HandFollowersOn(GuestScratch& scratch,uint32_t leader);   // (mission_anyone, with the missions)
 void DestroyAvatar(GuestScratch& scratch,Remote& r) {
   if(const uint32_t obj=ResolveHuman(r.avatar)) {
     if(ResolveVehicle(api->read_u32(obj+2496))) {
@@ -5963,6 +6445,7 @@ void DestroyAvatar(GuestScratch& scratch,Remote& r) {
   r.exit_ordered=0;
   r.force_remake=false;  // removed now; the next update makes a fresh one
   if(const uint32_t obj=ResolveHuman(r.avatar)) {   // (3.0: a pool character goes back with its own set and persona)
+    if(api->read_u32(obj+2096)) HandFollowersOn(scratch,obj);
     FreeHeldTrack(r,obj); EndEmoteSet(nullptr,r,obj,"the character goes");
     if(r.persona_on && api->read_u32(obj+3552)==r.persona_on) api->write_u32(obj+3552,r.persona_was);
   }
@@ -6388,6 +6871,25 @@ void WatchPassengerSeat(GuestScratch& scratch,uint64_t now) {
 
 // Returns true while a vehicle owns the character (the on-foot follower must
 // not move it then).
+// Their own game has them in a seat that somebody else holds here, and no other seat of the car is free: they ride
+// along unseen, at the car's own place (their name and their shots still show).
+unsigned CarSeats(uint32_t v) { const int32_t n=int32_t(api->read_u32(v+46448)); return n<1 ? 8u : std::min(uint32_t(n),8u); }
+// kept: they ride so already. tries: another seat was tried and refused that often (the count says nothing about a van's
+// back, where nobody can sit). With a driver of the game's own nobody is moved to another seat: all in the one it gave them.
+bool CrowdedOut(uint32_t target,uint32_t handle,uint32_t seat,uint32_t avatar_handle,uint32_t me,bool kept,unsigned tries) {
+  if(!seat) return false;   // (the wheel has its own rules)
+  const uint32_t occ=SeatedIn(handle,seat);
+  if(!occ || occ==avatar_handle) return false;
+  if(kept || tries>=3 || shared_ride_car==handle || EscortRuns()) return true;
+  if(const uint32_t d=SeatedIn(handle,0); d && d!=me && !IsAvatarHandle(d)) return true;
+  for(uint32_t s=1;s<CarSeats(target);++s) { const uint32_t o=SeatedIn(handle,s); if(!o || o==avatar_handle) return false; }
+  return true;
+}
+void CrowdShow(GuestScratch& scratch,Remote& r,uint32_t avatar) {
+  if(!r.crowd_car) return;
+  r.crowd_car=0; r.crowd_next=0;
+  if(!r.cut_hidden) SetCharacterHidden(scratch,avatar,false);
+}
 bool UpdateRemoteCar(GuestScratch& scratch,Remote& r,uint32_t avatar,const PlayerPose& p,uint64_t now) {
   RemoteCar& car=r.car;
   // Getting in here stops at the door: the enter task (+2556 = 3) waits in
@@ -6412,6 +6914,7 @@ bool UpdateRemoteCar(GuestScratch& scratch,Remote& r,uint32_t avatar,const Playe
   const uint32_t avatar_car=api->read_u32(avatar+2496);
   const bool avatar_in=ResolveVehicle(avatar_car)!=0;
   const bool sitting=p.vehicle>=0 && (p.flags&0x10);
+  if(!sitting || p.seat==0) CrowdShow(scratch,r,avatar);
   if(!sitting) {
     // Still getting in there: the character follows them on foot (their
     // car actions play on it) and is put in the seat once they sit.
@@ -6553,6 +7056,36 @@ bool UpdateRemoteCar(GuestScratch& scratch,Remote& r,uint32_t avatar,const Playe
     }
   }
   SetRideAlong(avatar,want_seat==0 && avatar_car==target_handle);
+  // They ride in a car of their own game that the game's own driver drives. With this player in the copy, or a copy the
+  // world stream doesn't carry, nothing else steers it here (it stood where it was made, up to 327 m behind). Its place is
+  // in their pose, as for a car they drive.
+  if(mission_anyone && want_seat>0 && int(p.vowner)==their_slot && (shared_seat_since || shared_ride_car==target_handle || !WorldCarId(target_handle) || WorldCarDriver(target_handle)==their_slot)) {
+    const uint32_t d=OccupantHandle(target,0);
+    if((!d || !IsAvatarHandle(d)) && !local_driving && !WatchImpact(target,car.impact,id,now)) { FollowVehicle(scratch,car,target,p,now); AfterSteer(target,car.impact); }
+  }
+  if(mission_anyone && want_seat>0) {
+    if(r.crowd_car!=target_handle || now>=r.crowd_next) {
+      const bool full=(shared_seat_since && their_slot==MissionHost()) || (avatar_car!=target_handle && CrowdedOut(target,target_handle,want_seat,api->read_u32(avatar+68),api->read_u32(player+68),r.crowd_car==target_handle && now<r.crowd_keep,car.enter_tries));
+      if(full && car.enter_tries>=3) r.crowd_keep=now+15000;   // (no other seat could be had: asked again after a while)
+      r.crowd_next=now+500;
+      if(!full) CrowdShow(scratch,r,avatar);
+      else if(r.crowd_car!=target_handle) {
+        if(avatar_in) { ++replicated_depth; LeaveCarNow(scratch,avatar); --replicated_depth; }
+        r.crowd_car=target_handle;
+        static unsigned logged=0;
+        if(logged++<20) { char line[160]; std::snprintf(line,sizeof(line),"%s: seat %u of %08X (%u seats) is taken here: rides along unseen",r.tag,want_seat,target_handle,CarSeats(target)); ProbeLog(line); }
+      }
+    }
+    if(r.crowd_car==target_handle) {
+      SetCharacterHidden(scratch,avatar,true);   // (a character made again meanwhile too)
+      const uint32_t data=scratch.data(), pos=data+1300, matrix=data+1316;
+      for(unsigned i=0;i<3;++i) api->write_f32(pos+i*4,api->read_f32(target+20+i*4));
+      for(unsigned i=0;i<9;++i) api->write_f32(matrix+i*4,api->read_f32(target+32+i*4));
+      MoveHuman(scratch,avatar,pos,matrix,0,false);
+      car.enter_tries=0;
+      return true;
+    }
+  }
   // Their own enter is replayed here (kEventEnterCar), and a replayed exit
   // must not be undone while their game still shows them seated: the pose
   // only moves the character when neither did it.
@@ -6566,8 +7099,10 @@ bool UpdateRemoteCar(GuestScratch& scratch,Remote& r,uint32_t avatar,const Playe
       // undone and retried every second, each time remaking the copies.
       // Seated once they're close again; the car itself keeps following.
       const float fx=api->read_f32(target+20)-api->read_f32(player+20), fz=api->read_f32(target+28)-api->read_f32(player+28);
-      if(fx*fx+fz*fz<150.0f*150.0f) return true;
-      car.next_enter=now+1000;
+      // (Nor one that isn't in the world here: every seat of it is refused, and after 5 refusals the character was made
+      // again, over and over: 40 to 100 times in LC04. CarsBackTick brings it in.)
+      if(fx*fx+fz*fz<150.0f*150.0f && (api->read_u32(target+120)&0x04000000u)) return true;
+      car.next_enter=now+500;
       return false; }()) {
       // Someone else sits in that seat here. Only a pulled-out traffic
       // driver (a copy, the driver's seat) is removed; anyone else - a
@@ -6577,6 +7112,21 @@ bool UpdateRemoteCar(GuestScratch& scratch,Remote& r,uint32_t avatar,const Playe
       // finished).
       uint32_t seat=want_seat;
       const uint32_t me_h=api->read_u32(player+68), av_h=api->read_u32(avatar+68);
+      // (Three players and more) Another player's character in it whose own game has that player in another seat:
+      // two got in at once, this game heard the one who gave way first and seated the two the wrong way round, and
+      // each kept the other's seat for good (the car then followed nobody). Out of it, for the one whose seat it is.
+      if(const uint32_t occ=SeatedIn(target_handle,seat)) if(occ!=av_h && occ!=me_h && IsAvatarHandle(occ)) {
+        const uint32_t oo=ResolveHuman(occ); const int os=AvatarSlotOf(oo);
+        PlayerPose q;
+        if(os>=0 && RemotePoseOf(os,q) && q.vehicle>=0 && ((q.seat==0 && local_driving) ? 1u : q.seat)!=seat && FindCar(q.vowner,q.vid)==target) {
+          ++replicated_depth;
+          LeaveCarNow(scratch,oo);
+          if(api->read_u32(avatar+2496)==target_handle) LeaveCarNow(scratch,avatar);
+          --replicated_depth;
+          static unsigned logged=0;
+          if(logged++<20) { char line[180]; std::snprintf(line,sizeof(line),"Seat %u in %08X: held here by slot %d, whose own game has it in seat %u: given to slot %d",seat,target_handle,os,q.seat,their_slot); ProbeLog(line); }
+        }
+      }
       if(const uint32_t occ=SeatedIn(target_handle,seat)) if(occ!=av_h && (occ==me_h || ResolveHuman(occ))) {
         if(occ==me_h && seat!=0 && mine>their_slot) {
           // Both games seated their own player in this passenger seat: the
@@ -6584,8 +7134,15 @@ bool UpdateRemoteCar(GuestScratch& scratch,Remote& r,uint32_t avatar,const Playe
           if(now>=car.next_swap) {
             car.next_swap=now+1000;
             uint32_t s3=0;
-            for(uint32_t s2=1;s2<=3 && !s3;++s2) if(s2!=seat && !SeatedIn(target_handle,s2)) s3=s2;
-            if(!(s3 && SeatInVehicle(scratch,player,target,s3,false))) car.next_swap=now+5000;
+            for(uint32_t s2=1;s2<=3 && s2<CarSeats(target) && !s3;++s2) if(s2!=seat && !SeatedIn(target_handle,s2)) s3=s2;
+            // (Asked with this player still in the other seat, and with the flag that refuses it while the wheel is held, it
+            // never worked: the other one stood through the car's front instead, test with three players, 2026-12-23.)
+            const uint32_t from=api->read_u32(player+2500);
+            bool moved=s3 && SeatOwnPlayer(scratch,player,target,s3);
+            if(s3 && !moved) SeatOwnPlayer(scratch,player,target,from);   // (back where it sat)
+            if(!moved) { car.next_swap=now+5000; car.enter_tries=3; }   // (no other seat to be had: both in this one, see CrowdedOut)
+            static unsigned logged=0;
+            if(logged++<20) { char line[140]; std::snprintf(line,sizeof(line),"Two players in seat %u of %08X: this one %s",seat,target_handle,moved ? "moves to another seat" : "stays, the other rides along unseen"); ProbeLog(line); }
           }
           car.next_enter=now+200;
           return true;
@@ -6595,7 +7152,7 @@ bool UpdateRemoteCar(GuestScratch& scratch,Remote& r,uint32_t avatar,const Playe
           ProbeLog("Driver still in the seat the other player took: removed");
         } else {
           seat=~0u;
-          for(uint32_t s2=1;s2<6 && seat==~0u;++s2) {
+          for(uint32_t s2=1;s2<6 && s2<CarSeats(target) && seat==~0u;++s2) {
             const uint32_t o2=SeatedIn(target_handle,s2);
             if(!o2 || o2==av_h) seat=s2;
           }
@@ -6605,6 +7162,7 @@ bool UpdateRemoteCar(GuestScratch& scratch,Remote& r,uint32_t avatar,const Playe
       }
       if(seat==~0u) { car.next_enter=now+2000; return true; }
       if(seat!=want_seat && api->read_u32(avatar+2496)==target_handle) { car.next_enter=now+2000; return true; }  // already sits in the car
+      SeatUnbook(target,seat);   // (booked still for another player's character that isn't in it: 11 rounds of refusals, the hour of 2026-12-23)
       const bool ok=SeatInVehicle(scratch,avatar,target,seat,false);
       ++car.enter_tries; car.next_enter=now+(ok?1000:500);   // 2.1.1: every 500 ms (was 1-6 s)
       char line[160]; std::snprintf(line,sizeof(line),"%s: seat %u in %08X %s (try %u)",r.tag,want_seat,target_handle,ok?"ok":"refused",car.enter_tries); ProbeLog(line);
@@ -7334,11 +7892,12 @@ void DrawNameTags(GuestScratch& scratch,float hud) {
   for(int s=0;s<kSlots;++s) {
     if(s==int(my_slot.load()) || !Present(s) || !tag_names[s][0]) continue;
     const uint32_t obj=AvatarObjOf(s);
-    if(!obj || !Readable(obj,4252) || (api->read_u32(obj+120)&0x08000000u)) continue;   // (none here, or hidden)
+    const uint32_t unseen=remotes[s].crowd_car;   // (rides along unseen: the name stays, over the car)
+    if(!obj || !Readable(obj,4252) || (!unseen && (api->read_u32(obj+120)&0x08000000u))) continue;   // (none here, or hidden)
     Tag t{}; t.s=s;
     for(int i=0;i<3;++i) t.p[i]=api->read_f32(obj+20+4*i);
     t.lift=name_tag_stack ? 1.98f : 2.15f;   // (over the head: MP's 1.8 m sat on it; 2.15 with the text's blank band under it read as far above the head from 5-10 m: seen with ten players)
-    if(const uint32_t car=ResolveVehicle(api->read_u32(obj+2496))) { for(int i=0;i<3;++i) t.p[i]=api->read_f32(car+20+4*i); t.lift=1.4f+0.35f*float(api->read_u32(obj+2500)&3); }   // (one line per seat)
+    if(const uint32_t car=ResolveVehicle(unseen ? unseen : api->read_u32(obj+2496))) { for(int i=0;i<3;++i) t.p[i]=api->read_f32(car+20+4*i); t.lift=unseen ? 1.75f : 1.4f+0.35f*float(api->read_u32(obj+2500)&3); }   // (one line per seat)
     const float dx=t.p[0]-ex, dy=t.p[1]-ey, dz=t.p[2]-ez;
     t.dist=std::sqrt(dx*dx+dy*dy+dz*dz);
     if(!std::isfinite(t.dist) || t.dist>name_tag_m) { ++tags_culled; continue; }
@@ -8883,7 +9442,7 @@ void UpdateAvatar(GuestScratch& scratch,Remote& r,int slot,uint64_t now,bool clo
   }
   if(UpdateRemoteCar(scratch,r,obj,p,now)) {
     // 2.2.14: seated, in no state where they are (-1) but in one here: out of
-    // it (the user, 2.2.13 test: "when the player got into my car, it showed
+    // it (reported, 2.2.13 test: "when the player got into my car, it showed
     // them standing up").
     if(r.anim_state>=227 && api->read_u32(obj+952)<227 && now>=r.next_anim && api->read_u32(obj+2496) && !api->read_u32(obj+780)) {
       static unsigned logged=0;
@@ -9994,14 +10553,15 @@ void TakeWorldStateEvent(GuestScratch& scratch,const Event& e,bool from_host) {
 uint32_t ResolveObject(uint32_t handle,uint32_t size);
 constexpr uint32_t kItemRing=0x830972B4, kItemInfos=0x83AB7978;
 constexpr float kItemCopyM=80.0f, kItemDropM=120.0f;
-struct OwnedItem { Event drop; uint64_t lonely_since=0; };
+struct OwnedItem { Event drop; uint64_t lonely_since=0; float told[3]{}, last[3]{}; };   // (told: where the others have it; last: where it was a tick ago)
 std::unordered_map<uint32_t,OwnedItem> own_items;          // host (3.0 shared: every game): its loose items told to members
 std::unordered_map<uint32_t,uint64_t> items_seen;           // host: loose items seen, not told yet
 std::unordered_map<uint64_t,uint32_t> item_copies;          // member: (the owner, its handle) -> the copy's handle here
+std::unordered_map<uint64_t,std::array<float,3>> item_told;  // member: where the owner last said a copied item lies
 std::unordered_map<uint64_t,uint64_t> item_asked;           // member: copies asked for (when)
 inline uint64_t ItemKey(uint32_t owner,uint32_t handle) { return (uint64_t(owner)<<32)|handle; }
 unsigned item_copies_far=0, item_copies_owner_left=0;       // (2c, shared: 10 s with the Items line)
-int making_item_copy=0;
+int making_item_copy=0; unsigned items_told_again=0, items_put_right=0;
 unsigned items_told=0, item_copies_made=0, item_takes_sent=0, item_takes_granted=0, items_gone=0, item_drops_suppressed=0, item_takes_by_others_refused=0;
 uint32_t ItemObj(uint32_t h) { const uint32_t o=ResolveObject(h,312); return o && api->read_u32(o+72)==2 ? o : 0; }
 void DeleteItem(GuestScratch& scratch,uint32_t o) {
@@ -10026,9 +10586,22 @@ Event ItemDropEvent(uint32_t o) {
 // 82406A40, drugs 82406330. Never a collectible (824064A8: a CD is one of
 // each player's 60; the Mac crashed in the 2.2.21 test on "a CD collectable
 // registered") or a carried object (82405F00).
+// (mod.ini mission_anyone) A mission item - the key vk01's keyman drops - is
+// told apart by its touch handler too (82406B38): any player's touch runs the
+// script's set_mission_item_callback (824DB690, handle *0x827AD090). It lay on
+// the mission host's game alone, unseen by the others, and was refused to
+// their characters. Shared while the mission waits for one.
+extern bool mission_anyone;
+std::vector<uint32_t> mission_items_done;   // game thread: loose mission items a player's character took here
+struct AnyoneCounts { unsigned items_told=0, items_given=0, items_refused=0, items_missing=0, distances=0, distances_nearer=0; } anyone_n;
+bool MissionItem(uint32_t o) {
+  const uint32_t info=api->read_u32(o+212);
+  return Readable(info,72) && api->read_u32(info+68)==0x82406B38u;
+}
 bool SharedItemKind(uint32_t o) {
   const uint32_t info=api->read_u32(o+212);
   if(!Readable(info,72)) return false;
+  if(MissionItem(o)) return mission_anyone && share_missions && MissionActive();
   switch(api->read_u32(info+68)) {
     case 0x82405F98u: case 0x824067E8u: case 0x82406670u: case 0x82406948u: case 0x82406A40u: case 0x82406330u: return true;
     default: return false;
@@ -10042,6 +10615,8 @@ bool AnyPlayerNear(const float* pos,float r) {
 }
 // Host, every 250 ms: its loose items told, kept and removed.
 void ItemOwnerTick(GuestScratch& scratch,uint64_t now) {
+  for(uint32_t h:mission_items_done) if(const uint32_t o=ItemObj(h)) DeleteItem(scratch,o);
+  mission_items_done.clear();
   static uint64_t next=0, next_all=0;
   if(now<next) return;
   next=now+250;
@@ -10051,16 +10626,17 @@ void ItemOwnerTick(GuestScratch& scratch,uint64_t now) {
   uint32_t o=head;
   std::unordered_set<uint32_t> live, copies;
   for(auto& [key,local]:item_copies) copies.insert(local);   // (3.0 phase 2c, shared: another game's items here are its)
-  for(unsigned n=0, walked=0;o && n<64 && walked<1024 && Readable(o,312);++walked) {   // (review_phase2c L7: 64 of this game's own; copies don't count)
+  for(unsigned n=0, walked=0;o && n<256 && walked<1024 && Readable(o,312);++walked) {   // (this game's own; copies don't count. 64 until 2026-12-23: past that many on the street the rest lay on the owner's screen only)
     const uint32_t h=api->read_u32(o+68);
     if(!copies.count(h)) ++n;
-    if(api->read_u32(o+72)==2 && !api->read_u32(o+224) && !(api->read_u32(o+120)&0xF0000000u) && SharedItemKind(o) && !copies.count(h)) {
+    if(api->read_u32(o+72)==2 && !api->read_u32(o+224) && !(api->read_u32(o+120)&0xF0000000u) && SharedItemKind(o) && !copies.count(h) && (!MissionItem(o) || IsMissionHost())) {   // (a mirror's own mission item is its script's alone)
       live.insert(h);
       if(!own_items.count(h)) {
         auto [it,fresh]=items_seen.try_emplace(h,now);
-        if(!fresh && now-it->second>=1000) {   // (landed, and the game's 1 s pickup delay over)
+        if(!fresh && now-it->second>=300) {   // (1 s until 2026-12-23, for it to land: told again now once it rests elsewhere)
           OwnedItem oi; oi.drop=ItemDropEvent(o);
           api->write_u8(o+208,api->read_u8(o+208)|0x20);
+          for(int i=0;i<3;++i) oi.told[i]=oi.last[i]=api->read_f32(o+20+i*4);
           QueueEvent(oi.drop); ++items_told;
           own_items.emplace(h,oi); items_seen.erase(h);
         }
@@ -10076,16 +10652,36 @@ void ItemOwnerTick(GuestScratch& scratch,uint64_t now) {
     float pos[3]; for(int i=0;i<3;++i) pos[i]=api->read_f32(ob+20+i*4);
     if(AnyPlayerNear(pos,50.0f)) it->second.lonely_since=0;
     else if(!it->second.lonely_since) it->second.lonely_since=now;
-    else if(now-it->second.lonely_since>1000 || own_items.size()>48) {   // (the game's own 50 m rule, from every player)
+    else if(now-it->second.lonely_since>1000 || own_items.size()>192) {   // (the game's own 50 m rule, from every player)
       DeleteItem(scratch,ob); QueueEvent(Event{kEventItemGone,{it->first,255},0}); ++items_gone; it=own_items.erase(it); continue;
     }
-    if(all) QueueEvent(ItemDropEvent(ob));   // (for a member that joined meanwhile; copies made once)
+    // Rolled on or blown away since it was told (4 to 15 m, a fifth of the items lying about in a fight): told again once it rests.
+    auto apart=[&](const float* q){ float d=0; for(int i=0;i<3;++i) d+=(pos[i]-q[i])*(pos[i]-q[i]); return d; };
+    const bool rests=apart(it->second.last)<0.03f*0.03f, moved=apart(it->second.told)>0.4f*0.4f;
+    std::memcpy(it->second.last,pos,sizeof(pos));
+    if(moved && rests) { std::memcpy(it->second.told,pos,sizeof(pos)); ++items_told_again; }
+    if(all || (moved && rests)) QueueEvent(ItemDropEvent(ob));   // (all: for a member that joined meanwhile; copies made once)
     ++it;
   }
 }
 void MakeItemCopy(GuestScratch& scratch,const Event& e) {
   const uint64_t key=ItemKey(e.origin,e.a[0]);
-  if(item_copies.count(key)) { if(ItemObj(item_copies[key])) return; item_copies.erase(key); }
+  // (Told every 5 s; a copy that rolled to a rest of its own is put right once for each spot its owner tells, not each time.)
+  std::array<float,3> told_now; std::memcpy(told_now.data(),&e.a[2],12);
+  bool same_spot=false;
+  if(const auto t=item_told.find(key); t!=item_told.end()) { float d=0; for(int i=0;i<3;++i) d+=(t->second[i]-told_now[i])*(t->second[i]-told_now[i]); same_spot=d<=0.4f*0.4f; }
+  if(!same_spot && (item_told.size()<1024 || item_told.count(key))) item_told[key]=told_now;
+  if(const auto have=item_copies.find(key); have!=item_copies.end()) {
+    if(const uint32_t o=ItemObj(have->second)) {
+      if(same_spot) return;   // (here already: made again where its owner has it now, when that is another spot)
+      float p[3], d=0; std::memcpy(p,&e.a[2],12);
+      for(int i=0;i<3;++i) { const float m=p[i]-api->read_f32(o+20+i*4); d+=m*m; }
+      if(!(d>0.4f*0.4f) || !std::isfinite(d)) return;
+      if(const auto asked=item_asked.find(key); asked!=item_asked.end() && MonoMs()-asked->second<1000) return;   // (just asked for by this player)
+      DeleteItem(scratch,o); ++items_put_right;
+    }
+    item_copies.erase(key);
+  }
   const uint32_t index=e.a[1]&0xFFFF;
   if(index>=4096 || !(world_mode_shared || WorldStreamSeen())) return;
   float pos[3]; std::memcpy(pos,&e.a[2],12);
@@ -10170,6 +10766,19 @@ void TakeItemEvent(GuestScratch& scratch,const Event& e,bool from_host) {
     const auto it=own_items.find(e.a[0]);
     const uint32_t o=it!=own_items.end() ? ItemObj(e.a[0]) : 0;
     if(!o) return;
+    if(MissionItem(o) && mission_anyone && IsMissionHost()) {   // (the script hears of it as of this player's own pickup)
+      const uint32_t taker=AvatarObjOf(e.origin);
+      ++replicated_depth; scratch.ctx.r3.u64=taker; scratch.ctx.r4.u64=o;
+      bool given=taker && scratch.Call(0x824090E8) && scratch.ctx.r3.u32!=0;
+      if(const uint32_t player=api->read_u32(0x8309ABEC); !given && Readable(player,4252)) { scratch.ctx.r3.u64=player; scratch.ctx.r4.u64=o; given=scratch.Call(0x824090E8) && scratch.ctx.r3.u32!=0; }   // (it isn't here or can't take it: for it, this game's player)
+      --replicated_depth;
+      char line[140]; std::snprintf(line,sizeof(line),"Mission item %08X asked for by slot %u: %s",e.a[0],unsigned(e.origin),given ? "taken here, the mission's callback runs" : "the game refused it"); ProbeLog(line);
+      if(given) ++anyone_n.items_given; else { ++anyone_n.items_refused; return; }
+      if(ItemObj(e.a[0])) DeleteItem(scratch,ItemObj(e.a[0]));
+      own_items.erase(it);
+      QueueEvent(Event{kEventItemGone,{e.a[0],uint32_t(e.origin)},0}); ++item_takes_granted; ++items_gone;
+      return;
+    }
     DeleteItem(scratch,o); own_items.erase(it);
     QueueEvent(Event{kEventItemGone,{e.a[0],uint32_t(e.origin)},0}); ++item_takes_granted; ++items_gone;
     return;
@@ -10187,10 +10796,76 @@ void TakeItemEvent(GuestScratch& scratch,const Event& e,bool from_host) {
 }
 // 824090E8(human, item): the one give path (walking over it, the button).
 WmlGuestFunction original_item_touch=nullptr;
+// (mod.ini mission_anyone) An object a mission placed (its script record at
+// +224) lies in every game that runs the mission, each its own: a joiner took
+// its own copy, and the mission host's script, whose on_pickup decides, never
+// heard of it (its game also refuses the object to another player's character,
+// ItemTouchHook). The mission host is told by the object's script name (its
+// record +80, the hash 824C1980 looks up) and gives its own copy to that
+// player's character: 824090E8 then runs the script's on_pickup (record +116).
+bool mission_anyone=true;               // mod.ini mission_anyone = 1
+bool MirrorsMission();                  // (with the missions)
+uint32_t MissionHashNow();
+bool TellMissionItem(WmlContext* c,uint8_t* b,uint32_t item) {
+  const uint32_t record=api->read_u32(item+224);
+  if(!mission_anyone || !MirrorsMission() || !record || !Readable(record,120)) return false;
+  const uint32_t name=api->read_u32(record+80), human=uint32_t(api->get_r(c,3));
+  original_item_touch(c,b);
+  if(human!=api->read_u32(0x8309ABEC) || !uint32_t(api->get_r(c,3))) return true;
+  if(MissionHost()<kSlots) { QueueEventTo(Event{kEventMissionItem,{name,MissionHashNow()},0},MissionHost()); ++anyone_n.items_told; }
+  char line[160]; std::snprintf(line,sizeof(line),"Mission object %08X picked up here: the mission host (slot %u) is told",name,unsigned(MissionHost())); ProbeLog(line);
+  return true;
+}
+void TellObjectGone(uint32_t name) { if(connected.load() && IsMissionHost()) QueueEvent(Event{kEventMissionItem,{name,MissionHashNow(),1},0}); }
+void TakeMissionItem(GuestScratch& scratch,const Event& e,uint32_t avatar,const char* who) {
+  const bool gone=e.a[2]==1;   // (the mission host says it is taken: this game's own copy goes, without its callback)
+  if(!mission_anyone || !MissionActive() || e.a[1]!=MissionHashNow() || (gone ? e.origin!=MissionHost() || !MirrorsMission() : !IsMissionHost())) return;
+  const uint32_t head=api->read_u32(0x8370F8CC);
+  uint32_t record=0;
+  for(uint32_t r=head, guard=0;r && guard<1024 && Readable(r,120);++guard) { if(api->read_u32(r+80)==e.a[0]) { record=r; break; } r=api->read_u32(r+76); if(r==head) break; }
+  const uint32_t kept=record ? api->read_u32(record+84) : 0;
+  uint32_t o=kept && Readable(kept,312) && api->read_u32(kept+72)==2 && api->read_u32(kept+224)==record ? kept : 0;
+  if(!o) for(uint32_t i=api->read_u32(kItemRing), first=i, guard=0;i && guard<256 && Readable(i,312);++guard) { if(record && api->read_u32(i+224)==record) { o=i; break; } i=api->read_u32(i+204); if(i==first) break; }
+  if(gone) { if(o && !(api->read_u32(o+120)&0xF0000000u) && api->read_u32(api->read_u32(0x8309ABEC)+2408)!=o) {   /* (not the one this player carries) */ DeleteItem(scratch,o); char l[120]; std::snprintf(l,sizeof(l),"Mission object %08X taken by a player: this game's own copy removed",e.a[0]); ProbeLog(l); } return; }
+  if(record && api->read_u32(record+116)==0xFFFFFFFFu) return;   // (nothing waits for it - a weapon laid out: every game has its own, the mission host's stays for its player)
+  char line[260];
+  if(!o || (api->read_u32(o+120)&0xF0000000u)) {
+    ++anyone_n.items_missing;
+    std::snprintf(line,sizeof(line),"Mission object %08X taken by %s: not here (record %08X, object %08X%s)",e.a[0],who,record,o,o ? ", hidden" : ""); ProbeLog(line);
+    return;
+  }
+  const uint32_t handler=api->read_u32(api->read_u32(o+212)+68), callback=api->read_u32(record+116);
+  ++replicated_depth;
+  scratch.ctx.r3.u64=avatar; scratch.ctx.r4.u64=o;
+  bool given=avatar && scratch.Call(0x824090E8) && scratch.ctx.r3.u32!=0, own=false;
+  // Its character isn't here (it is far from this player) or can't take it (full, dead, seated): this game's player
+  // takes it, or the mission would wait for an object its player already has.
+  if(const uint32_t player=api->read_u32(0x8309ABEC); !given && Readable(player,4252)) { scratch.ctx.r3.u64=player; scratch.ctx.r4.u64=o; given=own=scratch.Call(0x824090E8) && scratch.ctx.r3.u32!=0; }
+  --replicated_depth;
+  if(given) { ++anyone_n.items_given; TellObjectGone(e.a[0]); } else ++anyone_n.items_refused;
+  std::snprintf(line,sizeof(line),"Mission object %08X taken by %s: %s (touch handler %08X, its script's on_pickup %08X)",e.a[0],who,
+    own ? "given to this game's player for them, the mission's on_pickup runs" : given ? "given to its character here, the mission's on_pickup runs" : "the game refused it",handler,callback);
+  ProbeLog(line);
+}
 void ItemTouchHook(WmlContext* c,uint8_t* b) {
   const uint32_t human=uint32_t(api->get_r(c,3)), item=uint32_t(api->get_r(c,4));
   if(!share_items || !connected.load() || replicated_depth || !Readable(item,312) || !Readable(human,72)) { original_item_touch(c,b); return; }
-  if(IsAvatarHandle(api->read_u32(human+68))) { api->set_r(c,3,0); ++item_takes_by_others_refused; return; }   // (another player's character: its own game asks)
+  if(IsAvatarHandle(api->read_u32(human+68))) {   // (another player's character: its own game asks)
+    // (mission_anyone) But an object the mission waits for (its script record's on_pickup, +116) is taken here at
+    // once when their character stands on it: the script gets its answer whatever their own game's copy did.
+    const uint32_t record=api->read_u32(item+224);
+    const bool placed=record && Readable(record,120) && api->read_u32(record+116)!=0xFFFFFFFFu, loose=!record && MissionItem(item) && api->read_u32(0x827AD090)!=0xFFFFFFFFu;
+    if(mission_anyone && IsMissionHost() && share_missions && MissionActive() && (placed || loose)) {
+      const uint32_t name=placed ? api->read_u32(record+80) : api->read_u32(item+68), callback=placed ? api->read_u32(record+116) : api->read_u32(0x827AD090);
+      original_item_touch(c,b);
+      const bool given=uint32_t(api->get_r(c,3))!=0;
+      if(given) { ++anyone_n.items_given; if(placed) TellObjectGone(name); else mission_items_done.push_back(name); } else ++anyone_n.items_refused;   // (a loose one the game left lying goes at the next item update: its callback once)
+      static uint64_t next_line=0;
+      if(const uint64_t now=MonoMs(); given || now>=next_line) { next_line=now+2000; char line[200]; std::snprintf(line,sizeof(line),"Mission object %08X: another player's character stands on it here: %s (on_pickup %08X)",name,given ? "taken, the mission's on_pickup runs" : "the game refused it",callback); ProbeLog(line); }
+      return;
+    }
+    api->set_r(c,3,0); ++item_takes_by_others_refused; return;
+  }
   const uint32_t h=api->read_u32(item+68);
   if(!hosting.load() || world_mode_shared) {   // (3.0 phase 2c, shared: a copy is asked of its owner; this game's own item as the host's)
     for(auto& [key,local]:item_copies) if(local==h) {
@@ -10200,10 +10875,15 @@ void ItemTouchHook(WmlContext* c,uint8_t* b) {
       api->set_r(c,3,0);
       return;
     }
+    if(TellMissionItem(c,b,item)) return;
     if(!world_mode_shared) { original_item_touch(c,b); return; }
   }
+  // (area mode's host comes here too)
   const bool owned=own_items.count(h)!=0;
+  const uint32_t own_record=api->read_u32(item+224);
+  const uint32_t own_name=mission_anyone && IsMissionHost() && MissionActive() && own_record && Readable(own_record,120) && api->read_u32(own_record+116)!=0xFFFFFFFFu ? api->read_u32(own_record+80) : 0;
   original_item_touch(c,b);
+  if(own_name && uint32_t(api->get_r(c,3))) TellObjectGone(own_name);   // (this player took the mission's object: the others' own copies go)
   if(owned && uint32_t(api->get_r(c,3))) { own_items.erase(h); QueueEvent(Event{kEventItemGone,{h,uint32_t(my_slot.load())},0}); ++items_gone; }
 }
 // Member: no drops of its own for copies of the host's people (the host's come as items).
@@ -10234,7 +10914,8 @@ void CashDropHook(WmlContext* c,uint8_t* b) {   // 8245A630(human, ...)
   if(!copy) --cash_own;
   cash_of_copy=was;
 }
-bool CashNotOurs() { return world_mode_shared ? cash_of_copy || (!cash_own && (world_boom_depth || copy_fire_replay_depth || fire_replay_depth)) : true; }
+bool WorldShown();
+bool CashNotOurs() { return world_mode_shared ? cash_of_copy || (!cash_own && (world_boom_depth || copy_fire_replay_depth || fire_replay_depth)) : cash_of_copy || WorldShown(); }   // (area mode, away from the host: this game's own people, whose money is its player's; it was held back too, no one there dropped any)
 void CoinsHook(WmlContext* c,uint8_t* b) { if(CopyDrops() && CashNotOurs()) { api->set_r(c,3,0); ++item_drops_suppressed; return; } original_coins(c,b); }
 void BigMoneyHook(WmlContext* c,uint8_t* b) { if(CopyDrops() && CashNotOurs()) { api->set_r(c,3,0); ++item_drops_suppressed; return; } original_big_money(c,b); }
 // 2.4: 824739D8(human, ...) drops a person's gun (death, knockdown,
@@ -10249,7 +10930,7 @@ unsigned copy_guns_removed=0, copy_guns_unfound=0;
 void ItemRingHandles(std::unordered_set<uint32_t>& out) {
   const uint32_t head=api->read_u32(kItemRing);
   uint32_t o=head;
-  for(unsigned n=0;o && n<128 && Readable(o,312);++n) { out.insert(api->read_u32(o+68)); o=api->read_u32(o+204); if(o==head) break; }
+  for(unsigned n=0;o && n<1024 && Readable(o,312);++n) { out.insert(api->read_u32(o+68)); o=api->read_u32(o+204); if(o==head) break; }
 }
 void GunDropHook(WmlContext* c,uint8_t* b) {
   const uint32_t h=uint32_t(api->get_r(c,3));
@@ -10258,7 +10939,7 @@ void GunDropHook(WmlContext* c,uint8_t* b) {
   original_gun_drop(c,b);
   const uint32_t head=api->read_u32(kItemRing);
   uint32_t o=head; bool found=false;
-  for(unsigned n=0;o && n<128 && Readable(o,312);++n) {
+  for(unsigned n=0;o && n<1024 && Readable(o,312);++n) {
     const uint32_t ih=api->read_u32(o+68), info=api->read_u32(o+212);
     if(!before.count(ih) && api->read_u32(o+72)==2 && Readable(info,72) && api->read_u32(info+68)==0x82405F98u && copy_gun_drops.size()<64) { copy_gun_drops.push_back(ih); found=true; }
     o=api->read_u32(o+204); if(o==head) break;
@@ -10274,7 +10955,7 @@ void CarriedDropHook(WmlContext* c,uint8_t* b) { if(CopyDrops() && CopyOfHostPer
 // Session over (or this member out of the host's area): the copies go, the host's items go back to the game's rules.
 void ItemsEnd(GuestScratch& scratch) {
   for(auto& [host_h,local]:item_copies) if(const uint32_t o=ItemObj(local)) DeleteItem(scratch,o);
-  item_copies.clear(); item_asked.clear();
+  item_copies.clear(); item_asked.clear(); item_told.clear(); mission_items_done.clear();
   for(auto& [h,oi]:own_items) if(const uint32_t o=ItemObj(h)) api->write_u8(o+208,api->read_u8(o+208)&~0x20);
   own_items.clear(); items_seen.clear();
 }
@@ -10460,7 +11141,7 @@ void ReplayClimb(GuestScratch& scratch,Remote& r,uint32_t avatar,const Event& e,
 void HoldPedEvent(const Event& e,uint64_t now);
 void PlayHeldPedEvents(GuestScratch& scratch,uint64_t now);
 void MoverEvent(GuestScratch& scratch,const Event& e,uint64_t now);
-void MoverTick(uint64_t now);
+void MoverTick(uint64_t now); void PropsDownTick(GuestScratch& scratch,uint64_t now);
 void PlayHitFx(GuestScratch& scratch,const Event& e,uint32_t player);
 // Round 2: a reload or taunt of theirs that the character has in its set but
 // can't start now (82444F88 refuses in deep water, 82469718, and an "only when
@@ -10565,6 +11246,7 @@ void ApplyEvents(GuestScratch& scratch,uint64_t now) {
     // 2.2.16: held for the copy's follow delay, so they start where the
     // owner's person started them (they played ~130 ms before the position
     // they belong to; P2).
+    if(e.kind==kEventPedAim) { if(from_owner) TakePedAim(e,now); continue; }
     if(e.kind==kEventPedAction || e.kind==kEventPedCall || e.kind==kEventPedReact) { if(from_owner) HoldPedEvent(e,now); continue; }
     // Our player's crimes and arrests seen in their game (2.1).
     if(e.kind==kEventNotoriety) { if(share_police) ApplyCrime(scratch,e,r.tag); continue; }
@@ -10576,6 +11258,7 @@ void ApplyEvents(GuestScratch& scratch,uint64_t now) {
     if(e.kind==kEventMissionLock) { if(world_mode_shared && share_missions) TakeMissionLock(e,now); continue; }   // (2c: the mission lock)
     if(e.kind==kEventSpawner) { if(e.origin<kSlots) world_spawner_off[e.origin]=e.a[0]==0; continue; }   // (shared: the spawn veto's)
     if(e.kind==kEventRoster) { if(from_host && !IsSessionHost()) TakeRoster(e,now); continue; }   // (3.0: the player list's round trips)
+    if(e.kind==kEventLevelDeath) { TakeLevelDeath(scratch,e); continue; }
     if(e.kind==kEventActivityScore) { if(share_activity_scores && share_missions) TakeActivityScore(scratch,e,now); continue; }   // (issue #92)
     if(e.kind==kEventCarDamage) {   // (2.2 A/9: a member's bullet on a car of this game's world; 2c: or a round of one of its people)
       uint32_t by=avatar;
@@ -10604,6 +11287,11 @@ void ApplyEvents(GuestScratch& scratch,uint64_t now) {
     if(e.kind==kEventMissionCarsOn || e.kind==kEventMissionCars) { TakeMissionCarsEvent(e,e.origin==MissionHost(),e.origin,now); continue; }   // (2.4, mission_cars; 2c: the mission host's)
     if(e.kind==kEventModelRoom) { TakeModelRoom(e,e.origin,now); continue; }   // (2.4, the shared model budget)
     if(e.kind==kEventItemDrop || e.kind==kEventItemTake || e.kind==kEventItemGone) { TakeItemEvent(scratch,e,from_host); continue; }   // (2.2.19)
+    if(e.kind==kEventMissionItem) { TakeMissionItem(scratch,e,avatar,r.tag); continue; }   // (mission_anyone)
+    if(e.kind==kEventMissionSync) { if(IsMissionHost() && share_missions && MissionActive() && e.a[0]==MissionHashNow()) MissionSyncFor(e.origin); continue; }
+    if(e.kind==kEventMissionTrigger) { TakeMissionTrigger(e,now); continue; }   // (mission_anyone)
+    if(e.kind==kEventMissionMover) { MissionTriggersTick(scratch,now); TakeMissionMover(scratch,e,avatar,r.tag); continue; }   // (mission_anyone)
+    if(e.kind==kEventMissionAsleep || e.kind==kEventMissionDeath) { TakeMissionSleeper(scratch,e,now); continue; }   // (mission_anyone)
     if(e.kind==kEventMover) { MoverEvent(scratch,e,now); continue; }   // (2.2.20: a level prop another game knocked over)
     if(e.kind==kEventPedStyle) { if(from_owner) TakePedStyle(e); continue; }   // (2.2.15: put on in WorldApplyPerson)   // (2.2.11: a world door they kicked or pushed open)
     if(e.kind==kEventCarWrecked) {   // (2.2.8: wrecked where it was decided: here too, tried each update for 10 s)
@@ -11468,8 +12156,34 @@ struct PlayerSwap {
 thread_local int parked_member_depth=0;
 thread_local uint32_t parked_real_player=0;
 WmlGuestFunction original_parked_spawn=nullptr;
+// (shared, parked_shared) Every game had its own parked cars: they stood on one screen and not on the other, in every
+// comparison of 2026-12-24. A spot is filled by the game whose player is nearest, as people's and traffic's; the record is
+// refused here (the game puts it in state 4) and asked again by ParkedSpotsAgain once it is this game's.
+std::set<uint32_t> parked_yielded;                                  // game thread: records refused so
+unsigned parked_vetoed=0, parked_on_copy=0, parked_again=0;         // 10 s
+bool ParkedRecordPos(uint32_t rec,float* p) {
+  if(!Readable(rec,108)) return false;
+  const uint32_t q=api->read_u32(rec+4), at=q ? q+4 : rec+8;
+  if(!Readable(at,12)) return false;
+  for(int i=0;i<3;++i) p[i]=api->read_f32(at+4*i);
+  return std::isfinite(p[0]+p[1]+p[2]);
+}
+bool WorldVetoOn(); int WorldSpawnSlot(const float* p,float reach); int WorldSlotHere(); bool ParkedCopyAt(const float* p);
+constexpr float kVetoReachParked=110.0f;   // (made within 80 m of the player, from the camera's eye)
 void ParkedSpawnHook(WmlContext* c,uint8_t* b) {
   if(block_parked.load() && connected.load()) { ++parked_refused; api->set_r(c,3,0); return; }
+  if(parked_shared && !parked_member_depth && WorldVetoOn()) {
+    const uint32_t rec=uint32_t(api->get_r(c,4)), out=uint32_t(api->get_r(c,3)); float p[3];
+    if(ParkedRecordPos(rec,p)) {
+      const int s=WorldSpawnSlot(p,kVetoReachParked);
+      const bool theirs=s!=WorldSlotHere() && s>=0, there=!theirs && ParkedCopyAt(p);
+      if(theirs || there) {
+        ++(theirs ? parked_vetoed : parked_on_copy); parked_yielded.insert(rec);
+        if(Readable(out,1)) api->write_u8(out,0);   // (as its own refusals)
+        api->set_r(c,3,0); return;
+      }
+    }
+  }
   PlayerSwap unswap(parked_member_depth ? parked_real_player : 0);
   original_parked_spawn(c,b);
 }
@@ -11483,7 +12197,7 @@ void VehicleCreateHook(WmlContext* c,uint8_t* b) {
   original_vehicle_create(c,b);
   WorldCarMade(uint32_t(api->get_r(c,3)),source);   // (into the world registry, 2.2)
   WorldMadeForCar(uint32_t(api->get_r(c,3)),source);
-  if(!connected.load() || hosting.load() || making_car || (source!=7 && source!=3)) return;
+  if(!connected.load() || (hosting.load() && !world_mode_shared) || making_car || (source!=7 && source!=3)) return;
   const uint32_t handle=uint32_t(api->get_r(c,3));
   if(!ResolveVehicle(handle)) return;
   if(share_missions && source==7 && MissionActive() && own_mission_cars.size()<64) own_mission_cars.insert(handle);   // (2.4: this game's own mission's vehicle, hidden for the host's; 3.0: any setting, a twin of a car a player sat in)
@@ -11579,6 +12293,34 @@ void AuditCarLists(uint32_t player,uint64_t now) {
       CarCheckLog(what,0);
     }
   }
+}
+// A person deleted while its car, too far off to have physics, still listed it
+// as getting in: once the car came near, 8253BF08 set it up and 825570C8 seated
+// the list's people - this one had no animation any more, and 82440200 looped
+// for good (the joiner froze 7 s after a mission, 2026-12-23, in ordinary
+// traffic). It comes off the list when it is deleted, and whoever is gone all
+// the same is taken off before the game seats the list.
+unsigned DropGoneRiders(uint32_t v,uint32_t gone) {   // (gone: that one; 0: everyone who isn't in this game any more)
+  const uint32_t list=v+52132;
+  int32_t n=int32_t(api->read_u32(list));
+  if(n<=0 || n>8) return 0;
+  unsigned dropped=0;
+  for(int32_t i=0;i<n;) {
+    const uint32_t h=api->read_u32(list+4+uint32_t(i)*20);
+    const bool person=h && Readable(h,4252) && api->read_u32(h+72)==1;
+    if(gone ? h!=gone : person && api->read_u32(h+68) && api->read_u32(h+568)) { ++i; continue; }   // (what 82440200 needs: its animation; not ResolveHuman, which leaves out this player, nor the object table, which doesn't have someone being made yet)
+    static unsigned logged=0;
+    if(logged++<30) { char line[300]; std::snprintf(line,sizeof(line),"Car %08X (%s) still listed someone who is gone as getting in (%s): taken off (seating it froze the game)",api->read_u32(v+68),CarKind(api->read_u32(v+68)),RiderText(h).c_str()); ProbeLog(line); }
+    for(int32_t k=i;k+1<n;++k) for(uint32_t w=0;w<20;w+=4) api->write_u32(list+4+uint32_t(k)*20+w,api->read_u32(list+4+uint32_t(k+1)*20+w));
+    api->write_u32(list,uint32_t(--n)); ++dropped;
+  }
+  return dropped;
+}
+WmlGuestFunction original_seat_list=nullptr;
+void SeatListHook(WmlContext* c,uint8_t* b) {   // 825570C8(car + 52132)
+  const uint32_t list=uint32_t(api->get_r(c,3)), v=list-52132;
+  if(connected.load() && Readable(list,4) && api->read_u32(list) && Readable(v,kVehicleSize) && api->read_u32(v+72)==5) DropGoneRiders(v,0);
+  original_seat_list(c,b);
 }
 void VehicleRemoveHook(WmlContext* c,uint8_t* b) {
   const uint32_t v=uint32_t(api->get_r(c,3)), list=v+52132;
@@ -11979,7 +12721,7 @@ void SendCarParts(uint64_t key,uint32_t v,bool full) {
   auto it=car_parts_sent.find(key);
   if(it==car_parts_sent.end()) {
     bool broken=!cur.dents.empty();
-    for(uint32_t i=0;i<cur.count;++i) broken=broken || (cur.part[i]&15);
+    for(uint32_t i=0;i<cur.count;++i) broken=broken || (cur.part[i]&15) || (cur.part[i]>>4)<15;   // (a knock with no dent to see too: its hit points decide when it breaks)
     if(!broken) return;   // (nothing broken: nothing to tell)
     CarPartsOut o;
     // From what the game that decided it before sent (it shows here): only what broke since goes out.
@@ -11990,7 +12732,7 @@ void SendCarParts(uint64_t key,uint32_t v,bool full) {
   std::vector<CarDent> fresh;
   for(auto& d:cur.dents) if(full || !HasDent(s.p.dents,d)) fresh.push_back(d);
   bool news=s.gen_due || full || s.p.count!=cur.count;
-  for(uint32_t i=0;i<cur.count;++i) news=news || ((cur.part[i]&15)&~(s.p.part[i]&15));
+  for(uint32_t i=0;i<cur.count;++i) news=news || ((cur.part[i]&15)&~(s.p.part[i]&15)) || (cur.part[i]>>4)<(s.p.part[i]>>4);
   if(!news && fresh.empty()) return;
   if(fresh.size()>kMaxDents) fresh.erase(fresh.begin(),fresh.end()-kMaxDents);
   uint32_t owner=uint32_t(key>>32);
@@ -12365,6 +13107,9 @@ constexpr uint32_t kPedDensity=0x827AD064;   // set_ped_density
 // People the ambient spawner owns (the same test as its counter 8240DB70):
 // none of the mission / persona flags at +120.
 // No hit points left (+1912, as get_current_hit_points reads them).
+// The most hit points a person has: a whole number at +1908, while the hit points at +1912 are a float. Read as a float it is
+// next to nothing: everyone handed over to another game was left with no health to speak of (2026-12-24).
+float PersonMostHp(uint32_t obj) { const int32_t most=int32_t(api->read_u32(obj+1908)); return most>0 && most<1000000 ? float(most) : 1.0e6f; }
 bool PersonDead(uint32_t obj) {
   return api->read_f32(obj+1912)<=0.0f;
 }
@@ -12409,6 +13154,9 @@ struct SharedPed {
   uint8_t anim_seen=0xFF, anim_applied=0xFF; uint64_t anim_since=0;
   uint64_t next_anim=0;
   uint64_t action_until=0;   // an action from the host plays; don't walk it around
+  uint8_t aim_kind=0, aim_origin=0, aim_from=0xFF; uint32_t aim_at=0; uint64_t aim_told=0;   // whom its owner's person aims at (kEventPedAim)
+  uint64_t next_sunk=0, held_up_until=0; unsigned sunk=0, sunk_times=0;   // under its path here: looked at next, looks in a row; held at its place until (no floor there yet), how often
+  uint64_t fall_since=0, fall_next=0; float fall_y=0;   // in the falling / landing state here since, looked at next, height then
   uint64_t lying_since=0;    // (2.4, F5) lying or getting up here since: left to the game's ragdoll and get-up
   bool hold_weapon=false;     // (2.4) that action is a weapon one: the body stays pinned to the path
   uint16_t host_action=0xFFFF;  // what the host's person is playing now
@@ -12453,12 +13201,16 @@ void UnstickPlayer(GuestScratch& scratch,uint32_t player) {
 bool CrewCharacter(uint32_t handle) { uint32_t car, seat; return WorldCrewSeat(handle,car,seat); }
 bool OurCharacter(uint32_t handle) { return WorldPersonId(handle,true)!=0; }
 SharedPed* WorldPerson(uint32_t handle,uint32_t tag,bool full,uint8_t owner);
+SharedPed* WorldPedOf(uint32_t handle);
 void ForWorldPeople(const std::function<void(uint64_t,SharedPed&)>& fn);
 // The person a kEventPedAction / Call / React names (its tag: the Event comment), a copy of the sender's.
 SharedPed* EventPerson(const Event& e) {
   if(e.kind==kEventPedAction) return WorldPerson(e.a[4],e.a[5],true,e.origin);
   if(e.kind==kEventPedCall) return WorldPerson(e.a[1],coopworld::TagOfShortWord(e.a[7]),false,e.origin);
   return WorldPerson(e.a[0],coopworld::TagOfShortWord(e.a[1]),false,e.origin);
+}
+void TakePedAim(const Event& e,uint64_t now) {
+  if(SharedPed* sp=EventPerson(e)) { sp->aim_kind=uint8_t(e.a[1]&15); sp->aim_origin=uint8_t(e.a[1]>>4&15); sp->aim_from=e.origin; sp->aim_at=e.a[2]; sp->aim_told=now; }
 }
 // 2.2.16: the host's people's events wait for the copy's follow delay (P2), in order.
 struct HeldPedEvent { Event e; uint64_t at; };
@@ -12505,16 +13257,18 @@ void FollowCorpse(GuestScratch& scratch,SharedPed& sp,uint32_t obj,const float* 
   const bool still=now-sp.corpse_moved>=1500;
   sp.next_corpse=now+(still ? 1000 : 250);
   const int32_t slot=int32_t(api->read_u32(obj+784));
-  if(!api->read_u32(obj+780)) return;
+  const bool limp=api->read_u32(obj+780)!=0;
   float d[3], g2=0;
   for(int i=0;i<3;++i) { d[i]=host[i]-api->read_f32(obj+20+i*4); g2+=d[i]*d[i]; }
   // (fades fix 2, TEST-3.0-6d607dde findings 3 / 7) Lying with its ragdoll
   // slot gone to a newer fall (12 slots: 139 kills left corpses 5-10 m off
   // for 20-40 s): once the owner's lies still, put there once while off this
   // screen (the teleport 8243E6F8, its pose as it lies).
-  if(slot<0 || slot>=12) {
-    if(still && !sp.corpse_put && g2>2.0f*2.0f && !OnThisScreen(scratch,obj)) {
-      sp.corpse_put=true;
+  // (2026-12-23, a fight of 170: bodies "slightly off". Off this screen from 0.5 m on, on it from 1 m, 3 times at most
+  // for one resting place; the same for one lying without a ragdoll.)
+  if(!limp || slot<0 || slot>=12) {
+    if(still && sp.corpse_snaps<3 && g2>0.5f*0.5f && (g2>1.0f || !OnThisScreen(scratch,obj))) {
+      ++sp.corpse_snaps; sp.corpse_put=true;
       const uint32_t pos=scratch.data()+1300, matrix=scratch.data()+1316;
       for(unsigned i=0;i<3;++i) api->write_f32(pos+i*4,host[i]);
       api->write_f32(pos+12,0);
@@ -12542,6 +13296,27 @@ void FollowCorpse(GuestScratch& scratch,SharedPed& sp,uint32_t obj,const float* 
     scratch.ctx.r3.u64=uint32_t(slot); scratch.ctx.r4.u64=v; scratch.ctx.r5.u64=1; scratch.Call(0x82267AF0);
     ++corpses_pushed;
   }
+}
+// A copy made on a slope, before the ground was there, went into the falling / landing state (+516 4 or 6, its landing move
+// on the legs) and never came out of it: it stood or ran in that pose for good (4 of 84 people, test of 2026-12-23).
+// Not really falling (under 3 m a second) for 1.5 s: back to normal.
+unsigned falls_unstuck=0;
+void UnstickFall(GuestScratch& scratch,SharedPed& sp,uint32_t obj,uint64_t now) {
+  const uint32_t state=api->read_u32(obj+516);
+  if((state!=4 && state!=6) || api->read_u32(obj+780) || api->read_u32(obj+2496)) { sp.fall_since=0; return; }   // (not held off by a hold: those are renewed for as long as the owner's person plays something, and 7 of 8 put in it by hand stayed)
+  const float y=api->read_f32(obj+24);
+  if(!sp.fall_since) { sp.fall_since=now; sp.fall_y=y; sp.fall_next=now+250; return; }
+  if(now<sp.fall_next) return;
+  if(std::fabs(y-sp.fall_y)>0.75f) sp.fall_since=now;
+  sp.fall_y=y; sp.fall_next=now+250;
+  if(now-sp.fall_since<1500) return;
+  sp.fall_since=0; ++falls_unstuck;
+  static unsigned logged=0;
+  if(logged++<20) { char line[160]; std::snprintf(line,sizeof(line),"Person %08X stood in the falling state %u (action %d) without falling: back to normal (%u so far)",api->read_u32(obj+68),state,int32_t(api->read_u32(obj+756)),falls_unstuck); ProbeLog(line); }
+  ++applying_ped_call; ++replicated_depth;
+  if(int32_t(api->read_u32(obj+756))!=-1) { scratch.ctx.r3.u64=obj; scratch.ctx.r4.u64=1; scratch.ctx.f1.f64=0.1; scratch.Call(0x82445778); }
+  scratch.ctx.r3.u64=obj; scratch.ctx.r4.u64=0; scratch.ctx.r5.u64=0; scratch.Call(0x82441308);
+  --replicated_depth; --applying_ped_call;
 }
 // A dead copy about to fall, standing over 1 m from the host's person (the
 // path runs behind it; a fall tried again later): put there first.
@@ -12640,12 +13415,29 @@ void ApplyPedAction(GuestScratch& scratch,const Event& e,uint64_t now) {
     ProbeLog(line);
   }
 }
+unsigned ped_get_ups=0, ped_states_refused=0, people_sunk=0;
 void ApplyPedCall(GuestScratch& scratch,const Event& e,uint64_t now) {
   if(!WorldViews() || (e.a[0]!=0x824497F0u && e.a[0]!=0x82441308u)) return;
   SharedPed* const sp=EventPerson(e);   // (the world stream's copy: 2.2)
   if(!sp || sp->dead) return;
   const uint32_t obj=ResolveHuman(sp->handle);
   if(!obj || !(api->read_u32(obj+216)&0x4000)) return;
+  // State 8 (down: 15 its ragdoll, 16 / 17 getting up) belongs to the knockdown 824497F0 and the get-up 82449FE0, which
+  // also change the character's shape, its spot and its ragdoll. The owner's 8/16 alone, on a copy still in its
+  // ragdoll, ended that within two updates at height 0 with no ground under it: about 1 of 20 people in a fight fell
+  // through the city on the members' screens (test of 2026-12-23: 3 of 3 such get-ups). Now the copy gets up itself.
+  if(e.a[0]==0x82441308u && e.a[2]==8 && (e.a[6]&63)==0) {
+    const uint32_t part=e.a[3], down=api->read_u32(obj+780);
+    if(part==15 && !down) { ++ped_states_refused; return; }
+    if(part==16 || part==17) {
+      if(!down || api->read_u32(obj+516)!=8 || api->read_u32(obj+520)!=15 || int32_t(api->read_u32(obj+784))<0) { ++ped_states_refused; return; }
+      scratch.ctx.r3.u64=obj; scratch.ctx.r4.u64=1;
+      ++applying_ped_call; ++replicated_depth; scratch.Call(0x82449FE0); --replicated_depth; --applying_ped_call;
+      api->write_u32(obj+1924,0xFFFFFFFFu);   // (its own timer to get up: done, as 82463A28 leaves it)
+      ++ped_get_ups; sp->action_until=std::max(sp->action_until,now+700); sp->hold_weapon=false;
+      return;
+    }
+  }
   // Arguments: an offset into the person itself (1), the owner's player (2:
   // its character here; 3.0: the sender's), a client's
   // player (3: slot in a[7], this game's own player when it is us), another
@@ -13654,7 +14446,7 @@ unsigned quota_hook_calls=0;   // (10 s: the rebuilds seen; one a world update c
 void QuotaHook(WmlContext* c,uint8_t* b) {   // 8241BE28()
   { PlayerSwap swap(GangQuotaTarget()); if(swap.on) ++gang_quota_steered; original_quota(c,b); }
   ++quota_hook_calls;
-  if(!api->read_u8(0x8370D991)) QuotaAfterRebuild(MonoMs());
+  if(!api->read_u8(0x8370D991)) { SpreadLooks(); QuotaAfterRebuild(MonoMs()); }
   else QuotaCutsceneKeep();
 }
 // 8242A540(&position, &facing) at 8242ABA0's call (LR 8242AC94), for the group the spawners serve next.
@@ -15224,18 +16016,30 @@ const char* MhThe() { return world_mode_shared ? "the mission host" : "the host"
 std::string SlotName(int slot);
 std::string MhName() { const uint8_t h=MissionHost(); return world_mode_shared && h<kSlots ? SlotName(h) : std::string(world_mode_shared ? "The mission host" : "Host"); }   // (on screen: the player's name)
 uint32_t passed_mission_hash=0;
+bool WorldRelayHold(uint64_t now);
 bool HostMissionActive(uint64_t now) {
   static uint64_t last_seen_active=0, gap_until=0;
   static uint32_t active_hash=0;
   const bool flag=host_mission.load() && MsSince(now,mission_state_seen.load())<3000;
   const uint32_t hash=host_mission_hash.load();
+  // (Shared) While the session host's relay is quiet or a new one links everyone again, the mission host's silence
+  // isn't its own: its mission goes on here as it was (every mirror tore its mission people down after 3 s).
+  static bool last_answer=false;
   if(passed_mission_hash && hash && hash!=passed_mission_hash) passed_mission_hash=0;
-  if(passed_mission_hash && hash==passed_mission_hash) { last_seen_active=0; return false; }
+  // The same mission again (a Map Studio one tried twice in a row; the hash doesn't change): the mission host's flag
+  // off for 5 s, its end sequence is through. It stayed barred here for the rest of the session.
+  static uint64_t idle_since=0;
+  if(!passed_mission_hash || flag || MsSince(now,mission_state_seen.load())>=3000) idle_since=0;
+  else if(!idle_since) idle_since=now;
+  else if(MsSince(now,idle_since)>=5000) { passed_mission_hash=0; idle_since=0; }
+  if(passed_mission_hash && hash==passed_mission_hash) { last_seen_active=0; last_answer=false; return false; }
+  if(world_mode_shared && last_answer && MissionHost()<kSlots && Present(MissionHost()) && MsSince(now,mission_state_seen.load())>=3000 && WorldRelayHold(now)) { last_seen_active=now; return true; }
   if(flag && hash && active_hash && hash!=active_hash) gap_until=now+500;  // a new mission
   if(flag && hash) active_hash=hash;
-  if(now<gap_until) { last_seen_active=0; return false; }
+  if(now<gap_until) { last_seen_active=0; last_answer=false; return false; }
   if(flag) last_seen_active=now;
-  return share_missions && last_seen_active && MsSince(now,last_seen_active)<5000 && MsSince(now,mission_state_seen.load())<3000;
+  last_answer=share_missions && last_seen_active && MsSince(now,last_seen_active)<5000 && MsSince(now,mission_state_seen.load())<3000;
+  return last_answer;
 }
 
 // Joiner: brought next to the host when the host starts a mission (once the
@@ -15328,6 +16132,16 @@ void UpdateMissionFollow(GuestScratch& scratch,uint32_t player,uint64_t now) {
     char line[160]; std::snprintf(line,sizeof(line),"%s's mission ended (its flag %s, its last state %llu ms old)",MhCap(),host_mission.load() ? "on" : "off",(unsigned long long)MsSince(now,mission_state_seen.load())); ProbeLog(line);
   }
   was_active=active;
+  // A player who died or was arrested in the mission wakes up far from it, and nothing brought it back (its own
+  // game's mission failure is held): brought next to the mission host once, 3 s after it stands again.
+  {
+    static bool was_down=false; static uint64_t back_at=0;
+    const bool down=Readable(player,4252) && (api->read_f32(player+1912)<=0.0f || (api->read_u8(player+3592)&0x20));
+    if(!active) back_at=0;
+    else if(was_down && !down) back_at=now+3000;
+    was_down=down;
+    if(back_at && now>=back_at && !down && !CutscenePlaying() && !host_cut) { back_at=0; pending=true; after_cutscene=false; ProbeLog("Mission: this player is up again after its death or arrest: brought back to the mission"); }
+  }
   // (mission_return) After a failure or the mission host leaving: once the mission is over here (its end takes
   // up to 4 s, then MissionFailTidy) and the mission host's isn't running again (a retry brings this player over anyway).
   if(mirror_return_at && now>=mirror_return_at) {
@@ -15376,8 +16190,8 @@ void UpdateMissionFollow(GuestScratch& scratch,uint32_t player,uint64_t now) {
   {
     static uint64_t client_overlap_since=0;
     bool client_overlap=false;
-    for(int s=1;s<kSlots && !client_overlap && !in_car;++s) {
-      if(s==me || me<=s || !Present(s)) continue;
+    for(int s=0;s<kSlots && !client_overlap && !in_car;++s) {   // (from 0: in shared mode slot 0 is a client of another player's mission too)
+      if(s==me || me<=s || s==MissionHost() || !Present(s)) continue;
       PlayerPose q;
       { std::lock_guard lock(pose_mutex); q=remote_in[s].pose; }
       const float qx=q.pos[0]-local_x.load(), qy=q.pos[1]-local_y.load(), qz=q.pos[2]-local_z.load();
@@ -15399,7 +16213,8 @@ void UpdateMissionFollow(GuestScratch& scratch,uint32_t player,uint64_t now) {
   // This player's spot by the host: 1.5 m (in a car 4 m) to the host's right
   // for the first client, left for the second, then further out for the
   // others (v1 put every client on the same spot), facing the same way.
-  const int k=(me>=1 && me<kSlots) ? me-1 : 0;
+  int k=0;   // (the players before this one, the mission host not counted: shared mode's slots 0 and 1 had the same spot)
+  for(int s=0;s<me && s<kSlots;++s) if(s!=MissionHost() && Present(s)) ++k;
   const float side=(k&1) ? -1.0f : 1.0f, rank=float(1+k/2);
   const float near_enough=std::max(6.0f,1.5f*rank+2.0f);
   float target[3]={p.pos[0]+p.rows[0]*1.5f*side*rank, p.pos[1]+0.1f, p.pos[2]+p.rows[2]*1.5f*side*rank};
@@ -15416,7 +16231,8 @@ void UpdateMissionFollow(GuestScratch& scratch,uint32_t player,uint64_t now) {
   // the host's mission markers now show where to go). After the host's
   // cutscene only past mission_cutscene_follow_m (the cutscene moves the host
   // with teleport("#PLAYER#"); a joiner standing by it was moved anyway).
-  const bool catch_up=mission_follow_m && d>float(mission_follow_m) && now>=next_catch_up;
+  const bool catch_up=(ride_catch_up && d>60.0f && now>=next_catch_up) || (mission_follow_m && d>float(mission_follow_m) && now>=next_catch_up);
+  ride_catch_up=false;
   if(!pending && !step_aside && !joining && !catch_up) return;
   const bool cutscene_only=pending && after_cutscene && !catch_up;
   pending=false; after_cutscene=false; next_catch_up=now+10000; overlap_since=0; join_move=false;
@@ -15740,9 +16556,32 @@ void CutsceneStartHook(WmlContext* c,uint8_t* b) {
 bool joiner_cutscene=false;   // game thread: the host's cutscene plays here
 uint64_t mission_end_applied_at=0; // game thread: when the host's mission end was replayed here
 WmlGuestFunction original_input=nullptr;
+// An activity's "completed" page (A goes on, B leaves) and a failed mission's "retry?" stop the mission host's world, and
+// everybody else's with it, until this player answers. With other players in the session it is left by itself after
+// 2 x explanation_seconds: B, held for a quarter of a second, nobody put into the next level unasked (hour of 2026-12-23).
+extern unsigned explanation_seconds;
+uint64_t page_press_until=0;   // game thread: a button held until then
+uint16_t page_button=0x2000;   // B, and A when B did nothing (an activity's "failed" page knows only A)
+uint32_t result_page_pause=0;  // game thread: the world was paused from here last (822A4E7C: the pages with a mission's or an activity's result)
+void BlockingPageTick(uint64_t now) {
+  static uint64_t since=0;
+  const uint32_t act=api->read_u32(0x82B23B2C);
+  const bool passed=act && Readable(act,48) && api->read_u32(act+8)==3 && api->read_u32(act+28)==2 && !api->read_u32(act+12) && api->read_u32(0x8281C958+60)==0x8219FAD8u;
+  if(int32_t(api->read_u32(0x8370DAE4))<=0) result_page_pause=0;
+  const bool failed=api->read_u32(0x82B31080)==5 || result_page_pause==0x822A4E7Cu;
+  if(!explanation_seconds || !connected.load() || !IsMissionHost() || int32_t(api->read_u32(0x8370DAE4))<=0 || !(passed || failed) || PauseMenuOpen()) { since=0; return; }
+  if(!since) { since=now; page_button=0x1000; return; }
+  if(now<since+uint64_t(explanation_seconds)*2000 || now<page_press_until+2000) return;
+  page_press_until=now+250; page_button=page_button==0x2000 && !passed && api->read_u32(0x82B31080)!=5 ? 0x1000 : 0x2000;   // (B first; A only on the page that knows nothing else: elsewhere it means "again" or "the next level")
+  static unsigned logged=0;
+  if(logged++<20) ProbeLog(passed ? "The activity's \"completed\" page stood for a while with others waiting: left by itself" : "The \"mission failed\" page stood for a while with others waiting: left by itself");
+}
 void InputHook(WmlContext* c,uint8_t* b) {
   const uint32_t user=uint32_t(api->get_r(c,3)), state=uint32_t(api->get_r(c,4));
   original_input(c,b);
+  if(user==0 && page_press_until && Readable(state,8)) {
+    if(MonoMs()<page_press_until) { api->write_u32(state,api->read_u32(state)+1); api->write_u16(state+4,uint16_t(api->read_u16(state+4)|page_button)); api->set_r(c,3,0); }
+  }
   if(joiner_cutscene && connected.load() && !IsMissionHost() && host_cutscene.load() && CutscenePlaying() && Readable(state,8)) {
     const uint16_t buttons=api->read_u16(state+4);
     if(buttons&0x9000) api->write_u16(state+4,uint16_t(buttons&~0x9000));
@@ -15829,9 +16668,28 @@ void UpdateSharedCutscene(GuestScratch& scratch,uint64_t now) {
   }
 }
 
+// The mission is over here (the host failed it, left or crashed) and its own
+// opening scene still plays: nothing ended that one (UpdateSharedCutscene ends
+// the host's), the player sat in it for good. Ended 4 s after the mission, with
+// or without a host (the mission's end and the scene's in one go froze).
+extern bool mirror_mission;
+void StuckSceneTick(GuestScratch& scratch,uint64_t now) {   // (every update, connected or not)
+  static uint64_t mirrored_at=0, since=0;
+  static bool its_scene=false;   // (a scene that ran as the mission ended here, not one of this player's own later on)
+  if(mirror_mission) { mirrored_at=now; its_scene=CutscenePlaying(); } else if(its_scene && !CutscenePlaying()) its_scene=false;
+  const bool stuck=its_scene && mirrored_at && MsSince(now,mirrored_at)<180000 && !mirror_mission && CutscenePlaying() && !api->read_u32(0x82B3106C) && !(connected.load() && host_cutscene.load());
+  if(!stuck) { since=0; return; }
+  if(!since) since=now;
+  if(MsSince(now,since)<4000 || !CutsceneEndNow(now)) return;
+  since=0;
+  PeopleQuota(scratch,false,now); quota_paused_until=now+20000;
+  scratch.Call(0x821F9700);
+  joiner_cutscene=false; own_cutscene_cut=false;
+  ProbeLog(connected.load() ? "A scene still played here 4 s after its mission was over: ended" : "A scene still played here 4 s after its mission was over (the host is gone): ended");
+}
 void QueueHud(const HudEvent& e) {
   std::lock_guard lock(hud_mutex);
-  if(hud_out.size()<64) hud_out.push_back(e);
+  if(hud_out.size()<512) hud_out.push_back(e); else { static bool told=false; if(!told) { told=true; ProbeLog("HUD messages: over 512 waiting, the newest dropped"); } }
   ++hud_sent;
 }
 bool HoldLocalHud() {
@@ -16134,11 +16992,30 @@ void ShowNotices(GuestScratch& scratch) {
     ProbeLog(("Message queued behind the game's own text: "+line+l).c_str());
   }
 }
+// A HUD message for one player: its kind with the slot + 1 in the next byte
+// (older builds don't know such a kind and do nothing with it).
+constexpr uint32_t kHudForShift=8;
+std::vector<HudEvent> mission_groups;    // mission host, game thread: its mission's groups turned on, not destroyed since
+HudEvent last_objective, last_mission_help; bool have_objective=false, have_help=false; uint64_t help_at=0;
+void MissionSyncFor(uint8_t slot) {      // (a player's game just started this mission: what it missed)
+  static uint64_t last[kSlots]{};
+  if(slot>=kSlots || MsSince(MonoMs(),last[slot])<2000) return;
+  last[slot]=MonoMs();
+  auto to=[&](HudEvent e) { e.kind|=uint32_t(slot+1)<<kHudForShift; QueueHud(e); };
+  for(const HudEvent& g:mission_groups) to(g);
+  if(have_objective) to(last_objective);
+  if(have_help && MsSince(MonoMs(),help_at)<120000) to(last_mission_help);
+  char line[140]; std::snprintf(line,sizeof(line),"Mission: slot %u started it only now: %zu groups and the current objective sent to it",unsigned(slot),mission_groups.size()); ProbeLog(line);
+}
+void MissionTriesReset();
+void MissionSyncReset() { mission_groups.clear(); have_objective=have_help=false; }
 void ObjectiveHook(WmlContext* c,uint8_t* b) {
+  if(!connected.load() && share_missions && MissionActive()) { last_objective=HudEvent{}; last_objective.kind=kHudObjective; const uint32_t text=uint32_t(api->get_r(c,3)); have_objective=text!=0; if(text) last_objective.length=ReadWide(text,last_objective.text,300); }   // (alone so far: for whoever joins)
   if(connected.load() && IsMissionHost() && share_missions) {
     HudEvent e; e.kind=kHudObjective;
     const uint32_t text=uint32_t(api->get_r(c,3));
     if(!text) e.a[0]=1; else e.length=ReadWide(text,e.text,300);
+    if(MissionActive()) { last_objective=e; have_objective=text!=0; }
     QueueHud(e);
   } else if(HoldLocalHud()) return;
   original_objective(c,b);
@@ -16165,9 +17042,213 @@ void HelpHook(WmlContext* c,uint8_t* b) {
       char line[200]; std::snprintf(line,sizeof(line),"Help here (from %08X, %.1f s): %s - %s",lr,duration,t.c_str(),timed?"sent to the joiner":"kept here");
       ProbeLog(line);
     }
-    if(timed) QueueHud(e);
+    // An activity asks for the same text again in every update while it waits (Escort: 30 a second): sent once per showing,
+    // or the next texts stand behind hundreds of it and the others still read the first one (test of 2026-12-23).
+    const bool again=have_help && e.length==last_mission_help.length && std::equal(e.text,e.text+std::min<uint32_t>(e.length,300),last_mission_help.text) && MsSince(MonoMs(),help_at)<uint64_t(duration*700.0f);
+    if(timed && !again) { last_mission_help=e; have_help=true; help_at=MonoMs(); QueueHud(e); }
   } else if(HoldLocalHud()) return;
   original_help(c,b);
+}
+// Three functions of the dressing write to a small buffer on their stack at a number taken from a clothing definition,
+// unchecked: 82312590 (16 bytes of bits, numbers 0-127 of definition +36), 8248A7A8 (54 bytes, the category +32) and
+// 8248A900 (256 bytes, the numbers of +60; and the category). Sound definitions never leave them; one already let go or
+// replaced would, and the game's stack check then stops the game (code F2: the Mac's, as Player 3 was dressed, 2026-12-23).
+// Looked at first here: with one out of range the call is left out and named in the log.
+WmlGuestFunction original_wear_bits=nullptr, original_piece_marks=nullptr, original_piece_parts=nullptr;
+unsigned wear_calls_refused=0;
+void WearRefused(const char* what,uint32_t who,uint32_t definition,uint32_t value) {
+  ++wear_calls_refused;
+  static unsigned logged=0;
+  if(logged++<30) { char line[200]; std::snprintf(line,sizeof(line),"Clothing: %s of %08X left out: definition %08X has %u there, out of its range (%u so far)",what,who,definition,value,wear_calls_refused); ProbeLog(line); }
+}
+void WearBitsHook(WmlContext* c,uint8_t* b) {
+  const uint32_t who=uint32_t(api->get_r(c,3)), slot=Readable(who,12) ? api->read_u32(who+8) : 99;
+  if(slot<12 && connected.load()) {
+    const uint32_t n=api->read_u32(0x83039440+slot*4);
+    if(n>54) { WearRefused("82312590",who,0,n); return; }
+    for(uint32_t i=0;i<n;++i) {
+      const uint32_t d=api->read_u32(0x83039440+48+slot*1080+i*20+8);
+      if(!Readable(d,52)) { WearRefused("82312590",who,d,0xFFFFFFFFu); return; }
+      const uint32_t count=api->read_u32(d+44), list=api->read_u32(d+36);
+      if(int32_t(count)<=0) continue;
+      if(count>256 || !Readable(list,count*4)) { WearRefused("82312590",who,d,count); return; }
+      for(uint32_t k=0;k<count;++k) if(const uint32_t id=api->read_u32(list+k*4); id>=128) { WearRefused("82312590",who,d,id); return; }
+    }
+  }
+  original_wear_bits(c,b);
+}
+bool PiecesInRange(const char* what,uint32_t who,bool parts) {
+  const uint32_t head=Readable(who,4) ? api->read_u32(who) : 0;
+  uint32_t at=head;
+  for(unsigned g=0;at && g<256;++g) {
+    if(!Readable(at,20)) { WearRefused(what,who,at,0xFFFFFFFFu); return false; }
+    const uint32_t d=api->read_u32(at);
+    if(!Readable(d,68)) { WearRefused(what,who,d,0xFFFFFFFEu); return false; }
+    if(const uint32_t category=api->read_u32(d+32); category>53) { WearRefused(what,who,d,category); return false; }
+    if(parts) {
+      const uint32_t count=api->read_u32(d+56), list=api->read_u32(d+60);
+      if(int32_t(count)>0) {
+        if(count>256 || !Readable(list,count*4)) { WearRefused(what,who,d,count); return false; }
+        for(uint32_t k=0;k<count;++k) if(const uint32_t id=api->read_u32(list+k*4); id>=256) { WearRefused(what,who,d,id); return false; }
+      }
+    }
+    at=api->read_u32(at+16);
+    if(at==head) break;
+  }
+  return true;
+}
+void PieceMarksHook(WmlContext* c,uint8_t* b) { if(!connected.load() || PiecesInRange("8248A7A8",uint32_t(api->get_r(c,3)),false)) original_piece_marks(c,b); }
+void PiecePartsHook(WmlContext* c,uint8_t* b) { if(!connected.load() || PiecesInRange("8248A900",uint32_t(api->get_r(c,3)),true)) original_piece_parts(c,b); }
+// 8253BA90 makes room for a car put somewhere: of two that stand in each other one is taken out of the world (823FECE8
+// (car, 0)) until there is room. At a deal of Drug Trafficking it took the van itself: its players sat in the air, and one
+// was put on the street as it drove on (2026-12-23). Never a car this player or another player's character sits in.
+WmlGuestFunction original_in_world=nullptr;
+unsigned cars_kept_in=0;
+void InWorldHook(WmlContext* c,uint8_t* b) {
+  const uint32_t o=uint32_t(api->get_r(c,3)), lr=uint32_t(api->get_lr(c));
+  // (And persons that stand where a car is put: another player's character went so in Insurance Fraud, a name with nobody
+  // under it for a minute and a half.)
+  if(connected.load() && lr>0x8253BA90u && lr<0x8253BC80u && !(uint32_t(api->get_r(c,4))&0xFF) && Readable(o,400) && api->read_u32(o+72)==1 &&
+     (o==api->read_u32(0x8309ABEC) || AvatarSlotOf(o)>=0)) {
+    ++cars_kept_in;
+    static unsigned logged=0;
+    if(logged++<20) { char line[140]; std::snprintf(line,sizeof(line),"A player's character (%08X) was to make room for a car: it stays in the world (%u so far)",api->read_u32(o+68),cars_kept_in); ProbeLog(line); }
+    return;
+  }
+  // (And 824B8340, as a part of the city is swapped or let go: everything in it is taken out, the van too. Players 2 and 3
+  // were put on the street so in the second round of Drug Trafficking, 2026-12-24.)
+  if(connected.load() && ((lr>0x8253BA90u && lr<0x8253BC80u) || (lr>0x824B8340u && lr<0x824B8720u)) && !(uint32_t(api->get_r(c,4))&0xFF) && Readable(o,400) && api->read_u32(o+72)==5) {
+    const uint32_t h=api->read_u32(o+68), player=api->read_u32(0x8309ABEC);
+    bool ours=(Readable(player,4252) && api->read_u32(player+2496)==h) || shared_ride_car==h;
+    for(uint32_t seat=0;seat<6 && !ours;++seat) { const uint32_t occ=api->read_u32(o+52316+seat*108); ours=occ && IsAvatarHandle(occ); }
+    if(ours) {
+      ++cars_kept_in;
+      static unsigned logged=0;
+      if(logged++<20) { char line[200]; std::snprintf(line,sizeof(line),"Car %08X with a player in it was to make room for another car or a swapped part of the city (from %08X): it stays in the world (%u so far)",h,lr,cars_kept_in); ProbeLog(line); }
+      return;
+    }
+  }
+  original_in_world(c,b);
+}
+// 82538B90(car, 0): a car taken out of the world. The van of Drug Trafficking went so for half a second at a deal, on the
+// mission host's own screen: its players sat in the air. Who asks is logged while somebody of ours sits in it.
+WmlGuestFunction original_car_in_world=nullptr;
+void CarInWorldHook(WmlContext* c,uint8_t* b) {
+  const uint32_t h=uint32_t(api->get_r(c,3));
+  // (824B8498, from 824B8990: a part of the city let go takes the cars standing in it out this way. A van full of players
+  // vanished so at a deal and its players stood in the street, one of them left behind for good, 2026-12-24.)
+  if(const uint32_t lr=uint32_t(api->get_lr(c)); connected.load() && !(uint32_t(api->get_r(c,4))&0xFF) && lr>0x824B8340u && lr<0x824B8990u) if(const uint32_t o=ResolveVehicle(h)) {
+    const uint32_t player=api->read_u32(0x8309ABEC);
+    bool ours=(Readable(player,4252) && api->read_u32(player+2496)==h) || shared_ride_car==h;
+    for(uint32_t seat=0;seat<6 && !ours;++seat) { const uint32_t occ=api->read_u32(o+52316+seat*108); ours=occ && IsAvatarHandle(occ); }
+    if(ours) {
+      ++cars_kept_in;
+      static unsigned logged=0;
+      if(logged++<20) { char line[180]; std::snprintf(line,sizeof(line),"Car %08X with a player in it was to go with a part of the city (from %08X): it stays in the world (%u so far)",h,lr,cars_kept_in); ProbeLog(line); }
+      return;
+    }
+  }
+  if(connected.load() && !(uint32_t(api->get_r(c,4))&0xFF) && h && log_diagnostics) if(const uint32_t player=api->read_u32(0x8309ABEC); Readable(player,4252) && api->read_u32(player+2496)==h) {
+    static unsigned logged=0;
+    if(logged++<20) { char line[160]; std::snprintf(line,sizeof(line),"The car this player sits in (%08X) is taken out of the world, asked from %08X",h,api->get_lr(c)); ProbeLog(line); }
+  }
+  original_car_in_world(c,b);
+}
+// A sound's parts are a ring (its head at the sound +36, a part's next at +4), walked by five functions of the game's
+// sound code until the head comes round again, under the sound lock. Once a part had been thrown away and its memory used
+// again: the walk led through other things to address 0, which reads as 0 here, and went round there for good, while the
+// game itself waited for the lock (the host stood as WR02's first scene began, 2026-12-23). The ring is looked at first
+// (on whichever thread asks); a broken one is closed at its head: that sound is lost, the game goes on.
+std::atomic<unsigned> sound_rings_broken{0};
+void SoundRingCheck(uint32_t sound,uint32_t who) {
+  if(!connected.load() || !Readable(sound,48)) return;
+  const uint32_t head=sound+36;
+  uint32_t at=0;
+  auto whole=[&]() {
+    at=api->read_u32(head+4);
+    for(unsigned n=0;n<512;++n) {
+      if(at==head) return true;
+      if(at<0x1000 || !Readable(at,40)) return false;
+      at=api->read_u32(at+4);
+    }
+    return false;
+  };
+  // (Not under the sound lock here: another thread may be changing this ring. Only one that stays broken is cut off.)
+  for(unsigned n=0;n<4;++n) { if(whole()) return; std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+  api->write_u32(head,head); api->write_u32(head+4,head); ++sound_rings_broken;
+  static std::atomic<unsigned> logged{0};
+  if(logged++<20) { char line[160]; std::snprintf(line,sizeof(line),"Sound: the parts of %08X led to %08X instead of round (asked from %08X): cut off (%u so far)",sound,at,who,sound_rings_broken.load()); ProbeLog(line); }
+}
+template<int N> struct SoundRing {
+  static inline WmlGuestFunction original=nullptr;
+  static void Hook(WmlContext* c,uint8_t* b) { SoundRingCheck(uint32_t(api->get_r(c,3)),api->get_lr(c)); original(c,b); }
+};
+// 8250F160(id, priority): the game waits here until a model is in, however long: it goes on as long as the model's group is
+// marked for another pass. As LC10's third scene began the mark came back in every pass with nothing loading and the actor
+// (people model A7) never given its free slot: the mission host stood for good (2026-12-23). The same steps here, but when
+// nothing has been loading for 5 s it is given up: the scene runs without that one.
+WmlGuestFunction original_wait_model=nullptr;
+unsigned model_waits_given_up=0;
+void WaitModelHook(WmlContext* c,uint8_t* b) {
+  const uint32_t id=uint32_t(api->get_r(c,3)), group=0x83E876B0+(id>>24)*204;
+  if(!connected.load() || (id>>24)>=16 || !Readable(group,204)) { original_wait_model(c,b); return; }
+  bool in=false, up=false;
+  {
+    GuestScratch scratch(c);
+    auto resident=[&]() { scratch.ctx.r3.u64=id; return scratch.Call(0x8250F3C8) && (scratch.ctx.r3.u32&0xFF)==1; };
+    scratch.Call(0x82189418); scratch.Call(0x8250F098);
+    in=resident();
+    uint64_t idle_since=MonoMs(); const uint64_t began=idle_since;
+    while(!in) {
+      const uint32_t slots=api->read_u32(group), list=api->read_u32(group+8);
+      bool loading=false, may=false;
+      for(uint32_t i=0;i<slots && i<64 && Readable(list+i*56,56);++i) {
+        const uint32_t state=api->read_u32(list+i*56+36);
+        loading=loading || state==2; may=may || state==2 || (api->read_u32(list+i*56+4)==id && state==1);
+      }
+      may=may || (api->read_u8(group+200)&0x80)!=0;
+      if(!may) break;
+      const uint64_t now=MonoMs();
+      if(loading || api->read_u32(0x83710088)) idle_since=now;
+      if(now-idle_since>5000 || now-began>60000) { up=true; break; }
+      if(!api->read_u32(0x83710088)) {
+        if(api->read_u32(0x83E87BA8)) {
+          scratch.ctx.r3.u64=0x83E87BA8; scratch.Call(0x8250BA90);
+          const uint32_t job=scratch.ctx.r3.u32;
+          api->write_u32(0x83710088,job); if(Readable(job,20)) api->write_u32(job+16,0xFFFFFFFFu);
+          scratch.Call(0x825124C0);
+        }
+      } else scratch.Call(0x825124C0);
+      scratch.Call(0x8250F098);
+      in=resident();
+    }
+  }
+  if(up) {
+    ++model_waits_given_up;
+    char line[180]; std::snprintf(line,sizeof(line),"A scene waited for model %08X with nothing loading for 5 s: goes on without it (asked from %08X, %u so far)",id,api->get_lr(c),model_waits_given_up); ProbeLog(line);
+  }
+  api->set_r(c,3,in ? 1 : 0);
+}
+// 82704600: the game's stack check failed (826FC510, at the end of 761 of its functions): it stops the game with code F2
+// and says nothing. The Mac's game went that way once, 90 s into Drug Trafficking (2026-12-23). Who it was goes in the log.
+WmlGuestFunction original_stack_stop=nullptr;
+void StackStopHook(WmlContext* c,uint8_t* b) {
+  static bool told=false;
+  if(!told) {
+    told=true;
+    std::string l; char t[160];
+    std::snprintf(t,sizeof(t),"STACK CHECK FAILED: r1 %08X, lr %08X, r3 %08X, wanted %08X; from",uint32_t(api->get_r(c,1)),uint32_t(api->get_lr(c)),uint32_t(api->get_r(c,3)),api->read_u32(0x827A84D0)); l=t;
+    uint32_t at=uint32_t(api->get_r(c,1));
+    for(unsigned i=0;i<24;++i) {
+      const uint32_t up=Readable(at,8) ? api->read_u32(at) : 0;
+      if(up<=at || up-at>0x20000 || !Readable(up-8,8)) break;
+      std::snprintf(t,sizeof(t)," %08X",api->read_u32(up-8)); l+=t; at=up;   // (mflr r12; stw r12,-8(r1): the return address of the frame above)
+    }
+    std::snprintf(t,sizeof(t),"; mod in %08X, last call %08X",mod_in_call.load(),mod_last_call.load()); l+=t;
+    ProbeLog(l.c_str());
+    for(uint32_t p=uint32_t(api->get_r(c,1)), i=0;i<4 && Readable(p,256);++i,p+=256) LogHex("Stack there",p,256);
+  }
+  original_stack_stop(c,b);
 }
 void MissionEndHook(WmlContext* c,uint8_t* b) {
   if(connected.load() && IsMissionHost() && share_missions) {
@@ -16183,7 +17264,11 @@ void MissionEndHook(WmlContext* c,uint8_t* b) {
       static unsigned logged=0;
       if(logged++<20) ProbeLog("Mission end message not forwarded: no mission (the host died)");
     }
-  } else if(HoldLocalHud()) { ProbeLog("This game's own mission end held back: the host's mission decides"); return; }
+  } else if(HoldLocalHud()) {
+    static uint64_t next_log=0;   // (an activity asks again in every update)
+    if(const uint64_t now=MonoMs(); now>=next_log) { next_log=now+5000; ProbeLog("This game's own mission end held back: the host's mission decides"); }
+    return;
+  }
   original_mission_end(c,b);
 }
 // Groups of mission characters (create_group / group_create_hidden /
@@ -16192,14 +17277,21 @@ void MissionEndHook(WmlContext* c,uint8_t* b) {
 // the characters then follow the host's (taken over) or stay hidden.
 WmlGuestFunction original_group_create=nullptr, original_group_destroy=nullptr;
 void GroupCreateHook(WmlContext* c,uint8_t* b) {
+  if(!connected.load() && share_missions && MissionActive()) {
+    HudEvent e; e.kind=kGroupCreate; e.a[0]=uint32_t(api->get_r(c,3)); e.a[1]=uint32_t(api->get_r(c,4));
+    if(mission_groups.size()<48 && std::none_of(mission_groups.begin(),mission_groups.end(),[&](const HudEvent& g){ return g.a[0]==e.a[0]; })) mission_groups.push_back(e);
+  }
   if(connected.load() && IsMissionHost() && share_missions) {
     HudEvent e; e.kind=kGroupCreate; e.a[0]=uint32_t(api->get_r(c,3)); e.a[1]=uint32_t(api->get_r(c,4)); QueueHud(e);
+    if(MissionActive() && mission_groups.size()<48 && std::none_of(mission_groups.begin(),mission_groups.end(),[&](const HudEvent& g){ return g.a[0]==e.a[0]; })) mission_groups.push_back(e);
   }
   original_group_create(c,b);
 }
 void GroupDestroyHook(WmlContext* c,uint8_t* b) {
+  if(!connected.load()) std::erase_if(mission_groups,[&](const HudEvent& g){ return g.a[0]==uint32_t(api->get_r(c,3)); });
   if(connected.load() && IsMissionHost() && share_missions) {
     HudEvent e; e.kind=kGroupDestroy; e.a[0]=uint32_t(api->get_r(c,3)); QueueHud(e);
+    std::erase_if(mission_groups,[&](const HudEvent& g){ return g.a[0]==e.a[0]; });
   }
   original_group_destroy(c,b);
 }
@@ -16272,7 +17364,7 @@ void ShareMissionIcons(GuestScratch& scratch,uint64_t now) {
     const MapIconRec& a=recs[i]; const MapIconRec& o=last[i];
     const float dx=a.pos[0]-o.pos[0], dy=a.pos[1]-o.pos[1], dz=a.pos[2]-o.pos[2];
     changed=a.id!=o.id || a.kind!=o.kind || a.icon!=o.icon || a.glow!=o.glow || a.radius!=o.radius ||
-            (dx*dx+dy*dy+dz*dz>4.0f && ((a.kind!=1 && a.kind!=9) || !WorldStreamsToEveryMember(a.handle)));
+            (dx*dx+dy*dy+dz*dz>((a.kind==1 || a.kind==9) ? 100.0f : 4.0f) && ((a.kind!=1 && a.kind!=9) || !WorldStreamsToEveryMember(a.handle)));   // (a person or car on the move, for a player too far off to have it: every 10 m, not 4 times a second)
   }
   was_active=active;
   if(!changed && now-last_sent<2000) return;
@@ -16317,7 +17409,7 @@ void TakeHostIcons(const HudEvent& e) {
 bool MissionHereIsHosts() {
   if(!world_mode_shared || mirror_mission) return true;
   const uint32_t slot=api->read_u32(0x82B3106C), hash=host_mission_hash.load();
-  return hash && Readable(slot,4) && api->read_u32(slot)==hash;
+  return Readable(slot,4) && ((hash && api->read_u32(slot)==hash) || (mirrored_hash && api->read_u32(slot)==mirrored_hash));   // (or the one it still mirrors, its holder already in the next)
 }
 // (server-1) A failure ended here without its text (below, and MissionLockTick's "mission host left") puts up no
 // "Mission failed - Retry?" screen (822A7400 returns when it has no text), so nothing ever answers it: the game's
@@ -16351,6 +17443,7 @@ void ApplyHostHud(GuestScratch& scratch) {
   const uint32_t text=scratch.data()+2048, params=scratch.data()+3200, out=scratch.data()+3300;
   static uint64_t end_waiting_since=0;
   for(size_t index=0;index<in.size();++index) {
+    if(const uint32_t to=in[index].kind>>kHudForShift) { if(to!=uint32_t(my_slot.load())+1) continue; in[index].kind&=(1u<<kHudForShift)-1; }   // (for one player)
     const HudEvent& e=in[index];
     // (review_phase2c M1) Shared: a mission this game runs on its own takes
     // none of the mission host's objectives, help, groups or end.
@@ -16596,6 +17689,149 @@ void LogNearbyOwn(const char* when,uint32_t player) {
   char t[64]; std::snprintf(t,sizeof(t),"; %u in all, %u copies of the host's",n,copies); l+=t;
   ProbeLog(l.c_str()); ++lines;
 }
+uint64_t mission_sync_due=0;             // game thread (joiner): the mission host's mission started here: what this game missed is asked for then
+// Indoors a mission's people exist in the mission host's game but aren't in
+// its world (+120 0x04000000 clear) until its own player is near: each game
+// loads such a part (lc04's sr_chunk18_plastics) round its own player alone. A
+// joiner who went ahead stood among enemies nobody could see: its own copies,
+// awake there, are hidden for the mission host's, and those weren't streamed.
+// So the mission host names the ones asleep, a joiner shows its own copies of
+// them meanwhile, and one that dies there is dead in the mission host's game:
+// its on_death (human +3336) is started and the person removed, the way the
+// game does it for someone who fell out of the world (82443808).
+std::unordered_map<uint32_t,uint64_t> asleep_there;   // joiner: script name -> when the mission host last named it
+std::unordered_map<uint32_t,uint32_t> own_shown;      // joiner: script name -> this game's own copy, shown for it
+std::unordered_set<uint32_t> asleep_told;             // joiner: deaths told
+bool AsleepThere(uint32_t name,uint64_t now) { const auto it=asleep_there.find(name); return it!=asleep_there.end() && MsSince(now,it->second)<3000; }
+void MissionSleepersReset() { asleep_there.clear(); own_shown.clear(); asleep_told.clear(); }
+uint32_t ScriptHumanByHash(uint32_t name) {
+  const uint32_t head=api->read_u32(0x8370F8DC);
+  uint32_t r=head;
+  for(unsigned g=0;r && g<2048 && Readable(r,152);++g) {
+    if(api->read_u32(r+80)==name) { const uint32_t o=api->read_u32(r+84); return o && Readable(o,4252) && api->read_u32(o+72)==1 && api->read_u32(o+3628)==r ? o : 0; }
+    r=api->read_u32(r+72);
+    if(r==head) break;
+  }
+  return 0;
+}
+// Every game places a level's own people (shop clerks) itself, at the same spots, and none is streamed: one killed by a
+// player lay dead in that player's game and went on standing in all the others' (test of 2026-12-23). A death is told by
+// name; the others' own one dies too, when it is there.
+std::unordered_map<uint32_t,uint32_t> level_people;   // name's hash -> its human's handle, seen alive here
+unsigned level_deaths_told=0, level_deaths_taken=0;
+void ShareLevelDeaths(uint64_t now) {
+  static uint64_t next=0;
+  if(now<next) return;
+  next=now+250;
+  const uint32_t head=api->read_u32(0x8370F8DC);
+  uint32_t r=head;
+  for(unsigned g=0;r && g<2048 && Readable(r,232);++g) {
+    const uint32_t o=api->read_u32(r+84);
+    if(o && Readable(o,4252) && api->read_u32(o+72)==1 && LevelPlacedPerson(o)) {
+      const uint32_t name=api->read_u32(r+80), h=api->read_u32(o+68);
+      if(!PersonDead(o)) { if(level_people.size()<512) level_people[name]=h; }
+      else if(const auto it=level_people.find(name); it!=level_people.end()) {
+        level_people.erase(it); ++level_deaths_told;
+        Event e{kEventLevelDeath,{name},0};
+        for(int i=0;i<3;++i) e.a[1+i]=api->read_u32(o+20+i*4);
+        QueueEvent(e);
+      }
+    }
+    r=api->read_u32(r+72);
+    if(r==head) break;
+  }
+}
+void KillCopy(GuestScratch& scratch,uint32_t obj);
+void TakeLevelDeath(GuestScratch& scratch,const Event& e) {
+  const uint32_t o=ScriptHumanByHash(e.a[0]);
+  if(!o || !LevelPlacedPerson(o) || PersonDead(o) || !(api->read_u32(o+216)&0x4000)) return;
+  float d2=0;
+  for(int i=0;i<3;++i) { float at; std::memcpy(&at,&e.a[1+i],4); const float d=api->read_f32(o+20+i*4)-at; d2+=d*d; }
+  if(!(d2<100.0f*100.0f)) return;
+  level_people.erase(e.a[0]); ++level_deaths_taken;   // (first: not told back)
+  KillCopy(scratch,o);
+  static unsigned logged=0;
+  if(logged++<20) { char line[140]; std::snprintf(line,sizeof(line),"A level's own person %08X died in slot %u's game: here too",e.a[0],unsigned(e.origin)); ProbeLog(line); }
+}
+std::unordered_map<uint32_t,uint64_t> asleep_sent;   // mission host: who was named as asleep to the others, when last
+void ShareMissionSleepers(uint64_t now) {   // (mission host, once a second)
+  static uint64_t next=0;
+  if(now<next || !mission_anyone || !MissionActive()) return;
+  next=now+1000;
+  std::vector<PlayerPose> others;
+  for(int s=0;s<kSlots;++s) if(PlayerPose q; s!=my_slot.load() && RemotePoseOf(s,q)) others.push_back(q);
+  if(others.empty()) return;
+  Event e{kEventMissionAsleep,{},0};
+  unsigned total=0;
+  const uint32_t head=api->read_u32(0x8370F8DC);
+  uint32_t r=head;
+  for(unsigned g=0;r && g<2048 && Readable(r,232);++g) {
+    const uint32_t o=api->read_u32(r+84);
+    if(o && api->read_u32(r+64) && Readable(o,4252) && api->read_u32(o+72)==1 && api->read_u32(o+3628)==r && api->read_f32(o+1912)>0.0f && !(api->read_u32(o+120)&0x0C000000u) && !ResolveVehicle(api->read_u32(o+2496))) {
+      bool close=false;
+      for(const PlayerPose& q:others) { const float dx=q.pos[0]-api->read_f32(o+20), dy=q.pos[1]-api->read_f32(o+24), dz=q.pos[2]-api->read_f32(o+28); close|=dx*dx+dy*dy+dz*dz<100.0f*100.0f; }
+      if(close) { if(asleep_sent.size()<512 || asleep_sent.count(api->read_u32(r+80))) asleep_sent[api->read_u32(r+80)]=now; e.a[1+e.a[0]++]=api->read_u32(r+80); ++total; if(e.a[0]==7) { QueueEvent(e); e=Event{kEventMissionAsleep,{},0}; } }
+    }
+    r=api->read_u32(r+72);
+    if(r==head) break;
+  }
+  if(e.a[0]) QueueEvent(e);
+  static unsigned last=0;
+  if(total!=last) { last=total; static unsigned logged=0; if(logged++<40) { char line[160]; std::snprintf(line,sizeof(line),"Mission people asleep here near another player (their part of the city isn't loaded here): %u, that player's game shows its own",total); ProbeLog(line); } }
+}
+void TakeMissionSleeper(GuestScratch& scratch,const Event& e,uint64_t now) {
+  if(!mission_anyone || !share_missions) return;
+  if(e.kind==kEventMissionAsleep) {
+    if(e.origin==MissionHost() && MirrorsMission()) for(unsigned i=0;i<e.a[0] && i<7;++i) if(e.a[1+i] && asleep_there.size()<256) asleep_there[e.a[1+i]]=now;
+    return;
+  }
+  if(!MissionActive() || e.a[1]!=MissionHashNow()) return;
+  const uint32_t o=ScriptHumanByHash(e.a[0]);
+  char line[180];
+  if(e.a[2]==1) {   // (dead in the mission: this game's own copy too, if it was shown)
+    if(e.origin!=MissionHost() || !MirrorsMission()) return;
+    const auto it=own_shown.find(e.a[0]);
+    if(it!=own_shown.end()) { asleep_told.insert(e.a[0]); if(o && api->read_f32(o+1912)>0.0f) { KillCopy(scratch,o); std::snprintf(line,sizeof(line),"Mission: %08X beaten by another player: this game's own copy dies too",e.a[0]); ProbeLog(line); } }
+    asleep_there.erase(e.a[0]);
+    return;
+  }
+  if(!IsMissionHost()) return;
+  // (Only somebody this game named to the others as asleep in the last two minutes, and nobody on the players' side.)
+  if(const auto it=asleep_sent.find(e.a[0]); it==asleep_sent.end() || MsSince(now,it->second)>120000 || (o && TeamOf(o)==0)) return;
+  if(!o || !(api->read_f32(o+1912)>0.0f)) { std::snprintf(line,sizeof(line),"Mission: %08X beaten in slot %u's game: already dead or gone here",e.a[0],unsigned(e.origin)); ProbeLog(line); return; }
+  if(api->read_u32(o+120)&0x04000000u) {   // (awake by now: hurt the usual way, its death runs its course)
+    KillCopy(scratch,o);
+    std::snprintf(line,sizeof(line),"Mission: %08X beaten in slot %u's game, awake here meanwhile: dies here",e.a[0],unsigned(e.origin)); ProbeLog(line);
+  } else {
+    const uint32_t handle=api->read_u32(o+3336), entry=handle==0xFFFFFFFFu ? 0 : 0x83131A70u+uint32_t(int32_t(handle)>>16)*20;
+    bool ran=false;
+    if(entry && Readable(entry,20)) {
+      scratch.ctx.r3.u64=api->read_u32(entry+12); scratch.ctx.r4.u64=0; scratch.ctx.r5.u64=0; scratch.ctx.r6.u64=0;
+      if(scratch.Call(0x824C0160) && scratch.ctx.r3.u32) {
+        const uint32_t thread=scratch.ctx.r3.u32;
+        scratch.ctx.r3.u64=o;
+        if(scratch.Call(0x824C0030)) { const uint32_t name=scratch.ctx.r3.u32; scratch.ctx.r3.u64=thread; scratch.ctx.r4.u64=name; ran=scratch.Call(0x824C5260); }
+      }
+    }
+    DestroyObject(scratch,api->read_u32(o+68));
+    std::snprintf(line,sizeof(line),"Mission: %08X beaten in slot %u's game while asleep here: removed, %s",e.a[0],unsigned(e.origin),ran ? "the mission's on_death runs" : entry ? "its on_death couldn't be started" : "no on_death set"); ProbeLog(line);
+  }
+  ++credit_n.kills;
+  QueueEvent(Event{kEventMissionDeath,{e.a[0],e.a[1],1},0});
+}
+void TellSleeperDeaths(uint64_t now) {   // (joiner, every update of the mirror)
+  for(auto it=own_shown.begin();it!=own_shown.end();) {
+    const uint32_t o=ResolveHuman(it->second);
+    if(!o) { it=own_shown.erase(it); continue; }
+    if(!(api->read_f32(o+1912)>0.0f) && TeamOf(o)==0) { ++it; continue; }   // (someone on the players' side: its copy fell to this game's own enemies, the real one is as it was)
+    if(!(api->read_f32(o+1912)>0.0f) && asleep_told.insert(it->first).second && MissionHost()<kSlots) {
+      QueueEventTo(Event{kEventMissionDeath,{it->first,MissionHashNow(),0},0},MissionHost());
+      char line[140]; std::snprintf(line,sizeof(line),"Mission: %08X, asleep in the mission host's game, died here: the mission host is told",it->first); ProbeLog(line);
+    }
+    ++it;
+  }
+  (void)now;
+}
 void UpdateMissionMirror(GuestScratch& scratch,uint32_t player,uint64_t now) {
   const uint32_t hash=host_mission_hash.load();
   const bool host_active=HostMissionActive(now) && hash;
@@ -16672,10 +17908,15 @@ void UpdateMissionMirror(GuestScratch& scratch,uint32_t player,uint64_t now) {
     static uint32_t logged_fail=0;
     if(started || logged_fail++<6) ProbeLog(line);
     if(started) logged_fail=0;
+    if(started) mission_sync_due=now+2500;
     if(!started) tried=0;
   }
+  if(mission_sync_due && (!mine || MsSince(now,mission_sync_due)>30000)) mission_sync_due=0;
+  if(mission_sync_due && now>=mission_sync_due && !CutscenePlaying() && mirror_mission && MissionHost()<kSlots) { mission_sync_due=0; QueueEventTo(Event{kEventMissionSync,{hash},0},MissionHost()); }
+  if(mirror_mission) TellSleeperDeaths(now); else if(!asleep_there.empty() || !own_shown.empty() || !asleep_told.empty()) MissionSleepersReset();
   const bool was=mirror_mission;
-  mirror_mission=mine && host_active;
+  mirror_mission=mine && host_active && (!world_mode_shared || MissionHashNow()==hash);   // (shared: an activity of this game's own isn't the mission host's mission)
+  if(mirror_mission) mirrored_hash=hash; else if(!mine) mirrored_hash=0;
   {
     static uint64_t watch_until=0, next_watch=0; static const char* watch_what="";
     if(was && !mirror_mission) { watch_until=now+24000; next_watch=now; watch_what="after the mission"; }
@@ -16783,6 +18024,18 @@ void UpdateMissionMirror(GuestScratch& scratch,uint32_t player,uint64_t now) {
     const uint32_t cur=api->read_u32(kObjectTable+12+index*16);
     if(!Readable(cur,4252) || api->read_u32(cur+72)!=1 || (api->read_u32(cur+68)&0xffff)!=index) continue;
     if(cur==player || AvatarSlotOf(cur)>=0) continue;
+    if(mission_anyone) if(const uint32_t rec=ScriptRecord(cur); rec && api->read_u32(rec+64)) {   // (asleep in the mission host's game: this game's own copy stands in)
+      const uint32_t name=api->read_u32(rec+80), own=api->read_u32(cur+68);
+      const bool dead=!(api->read_f32(cur+1912)>0.0f), shown=own_shown.count(name)!=0;
+      if((AsleepThere(name,now) || (shown && dead)) && (api->read_u32(cur+120)&0x04000000u) && !WorldPersonId(own,false)) {
+        const auto at=std::find(hidden_by_us.begin(),hidden_by_us.end(),own);
+        if(at!=hidden_by_us.end()) { SetCharacterHidden(scratch,cur,false); hidden_by_us.erase(at); }
+        if(!(api->read_u32(cur+120)&0x08000000u)) {
+          if(!shown) { own_shown[name]=own; static unsigned logged=0; if(logged++<30) { char mn[46]="?"; ModelName(cur,mn,sizeof(mn)); char line[160]; std::snprintf(line,sizeof(line),"Mission: %s (%08X) sleeps in the mission host's game: this game's own copy is shown",mn,name); ProbeLog(line); } }
+          continue;
+        }
+      } else if(shown) own_shown.erase(name);
+    }
     const uint32_t flags=api->read_u32(cur+120);
     // Any of this game's own cutscene actors still standing 2 s after the
     // cutscene, whatever its other flags (1.44 removed Troy, Dex and Johnny
@@ -16862,6 +18115,8 @@ void UpdateMissionMirror(GuestScratch& scratch,uint32_t player,uint64_t now) {
     for(uint32_t h:hidden_by_us) {
       const uint32_t o=ResolveHuman(h);
       if(!o || WorldPersonId(h,false)) continue;
+      // (mission_anyone) A person of the mission not in this game's world yet, or asleep in the mission host's: it may have to stand in for it.
+      if(mission_anyone) if(const uint32_t rec=ScriptRecord(o); rec && api->read_u32(rec+64) && (!(api->read_u32(o+120)&0x04000000u) || AsleepThere(api->read_u32(rec+80),now))) continue;
       auto at=hidden_at.find(h);
       if(at==hidden_at.end()) { hidden_at[h]=now; continue; }
       // Generic ones after 1 s; named ones (story characters) only after 5 s
@@ -16930,6 +18185,7 @@ void PauseHook(WmlContext* c,uint8_t* b) {
     if(logged++<20) { char line[140]; std::snprintf(line,sizeof(line),"Pause skipped (the world keeps running for the other player), from %08X, r3 %u%s",lr,r3,(lr==0x822A784Cu || r3==0) && audio_repair ? " (its sound pause owed)" : ""); ProbeLog(line); }
     return;
   }
+  result_page_pause=uint32_t(api->get_lr(c));
   original_pause(c,b);
 }
 // A game state anywhere on the state stack (822C04D0 tests the top; 82209B68
@@ -17275,7 +18531,262 @@ void MissionLockAsk(uint32_t hash,uint64_t now) {
   lock_pending_hash=hash; lock_pending_at=now; lock_pending_late=false; ++lock_n.asked;
   QueueEventTo(Event{kEventMissionLock,{kLockRequest,hash},0},SessionHost());
 }
+// (mod.ini mission_anyone) The script functions get_dist_char_to_char
+// 824CD4F8, get_dist_char_to_nav 824CD608 and get_dist_char_to_vehicle
+// 824CD6F0 know "#PLAYER#" as this game's own player (*0x8309ABEC) only: a
+// mission that waits until the player is near someone, or that brings people in
+// when the player comes, waited for the mission host alone. On the mission
+// host, in a mission, the answer is the nearest player's: asked again with each
+// other player's character as the player (PlayerSwap), the smallest kept. The
+// "too far away" tests then hold as long as one player is near.
+bool MirrorsMission() { return mirror_mission && connected.load() && share_missions && !IsMissionHost(); }
+uint32_t MissionHashNow() { const uint32_t m=api->read_u32(0x82B3106C); return m && Readable(m,4) ? api->read_u32(m) : 0; }
+bool LuaArgIsPlayer(uint32_t slot) {   // (a Lua 5.0 value: +0 its type, 4 a string: +4, its text at +16)
+  if(!Readable(slot,8) || api->read_u32(slot)!=4) return false;
+  const uint32_t text=api->read_u32(slot+4)+16;
+  static const char want[]="#PLAYER#";
+  if(!Readable(text,sizeof(want))) return false;
+  for(unsigned i=0;i<sizeof(want);++i) if(api->read_u8(text+i)!=uint8_t(want[i])) return false;
+  return true;
+}
+// A player whose character isn't here (made within 60 m, gone past 130 to 230 m)
+// counts from its own pose: a stand-in with its position is the player for the
+// question. A dead player brings no one nearer.
+// "Get away from" checks are the mission host's alone (all of the game's, found
+// by their target's name): with the nearest player's distance every other player
+// had to be far off as well.
+bool GetAwayTarget(uint32_t slot) {
+  if(!Readable(slot,8) || api->read_u32(slot)!=4) return false;
+  char name[48]{};
+  const uint32_t text=api->read_u32(slot+4)+16;
+  for(unsigned i=0;i+1<sizeof(name) && Readable(text+i,1);++i) { name[i]=char(api->read_u8(text+i)); if(!name[i]) break; }
+  const std::string_view n(name);
+  if(n=="vk02_chase_van" || n=="tss02_cop" || n=="tss02_cop2" || n=="wr03_lin_car") return true;
+  return (n.starts_with("vk05_") && n.ends_with("_driver")) || (n.starts_with("lc02_") && n.find("car")!=n.npos);
+}
+void NearestPlayerDistance(WmlContext* c,uint8_t* b,WmlGuestFunction original) {
+  const uint32_t L=uint32_t(api->get_r(c,3)), top=Readable(L,12) ? api->read_u32(L+8) : 0;
+  const bool ask=mission_anyone && top && connected.load() && share_missions && IsMissionHost() && MissionActive() && (LuaArgIsPlayer(top-8) || LuaArgIsPlayer(top-16)) && !GetAwayTarget(top-8) && !GetAwayTarget(top-16);
+  original(c,b);
+  if(!ask || api->read_u32(L+8)!=top+8 || api->read_u32(top)!=3) return;
+  const float own=api->read_f32(top+4);
+  float best=own;
+  int closest=-1;
+  const uint64_t result=api->get_r(c,3);
+  std::optional<GuestScratch> scratch;   // (made once, for the players without a character here)
+  for(int s=0;s<kSlots;++s) {
+    if(s==my_slot.load() || !Present(s)) continue;
+    PlayerPose q;
+    if(!RemotePoseOf(s,q) || (q.flags&kPoseDead)) continue;
+    auto one=[&](uint32_t player) {
+      api->write_u32(L+8,top); api->set_r(c,3,L);
+      const uint64_t r1=api->get_r(c,1);
+      if(scratch) api->set_r(c,1,r1-0x2000);   // (the stand-in lies between: the call's frames go below it)
+      { PlayerSwap swap(player); original(c,b); }
+      api->set_r(c,1,r1);
+      if(api->read_u32(L+8)==top+8 && api->read_u32(top)==3 && api->read_f32(top+4)<best) { best=api->read_f32(top+4); closest=s; }
+    };
+    if(const uint32_t o=AvatarObjOf(s); o && Readable(o,4252)) one(o);
+    else {
+      if(!scratch) scratch.emplace(c);
+      const uint32_t stand=scratch->data()+0x100;
+      std::memset(api->guest_pointer(stand),0,4252);
+      for(int i=0;i<3;++i) api->write_f32(stand+20+4*i,q.pos[i]);
+      api->write_f32(stand+1912,100.0f);
+      one(stand);
+    }
+  }
+  api->write_u32(top,3); api->write_f32(top+4,best); api->write_u32(L+8,top+8); api->set_r(c,3,result);
+  ++anyone_n.distances;
+  if(best<own) {
+    ++anyone_n.distances_nearer;
+    static unsigned logged=0; static uint64_t next=0;
+    if(const uint64_t now=MonoMs(); logged<30 && now>=next) { ++logged; next=now+2000; char line[160]; std::snprintf(line,sizeof(line),"Mission distance: slot %d is nearer (%.1f m, this game's player %.1f m%s)",closest,best,own,AvatarObjOf(closest) ? "" : "; by its pose, no character here"); ProbeLog(line); }
+  }
+}
+WmlGuestFunction original_dist_char=nullptr, original_dist_nav=nullptr, original_dist_vehicle=nullptr;
+void DistCharHook(WmlContext* c,uint8_t* b) { NearestPlayerDistance(c,b,original_dist_char); }
+void DistNavHook(WmlContext* c,uint8_t* b) { NearestPlayerDistance(c,b,original_dist_nav); }
+void DistVehicleHook(WmlContext* c,uint8_t* b) { NearestPlayerDistance(c,b,original_dist_vehicle); }
+// party_add 824D7C70 puts a mission's person into this game's own player's
+// party (*0x8309ABEC, its followers at +2096): someone another player went to
+// fetch ran off to the mission host. The player nearest to that person leads
+// instead (its character here within 20 m). The person: the first name in the
+// call's table (Lua 5.0: +12 its array of values), found among the script
+// records (head 0x8370F8DC, next +72, name +88, the human +84). party_dismiss
+// 824D8248 only lets go of this player's own followers (their leader at +4128),
+// so it is run for each other player's character too (its arguments still lie
+// on the script's stack: the top put back).
+uint32_t ScriptHumanByName(const char* name) {
+  const uint32_t head=api->read_u32(0x8370F8DC);
+  uint32_t r=head;
+  for(unsigned g=0;r && g<2048 && Readable(r,152);++g) {
+    bool same=true;
+    for(unsigned i=0;same;++i) { const char ch=char(api->read_u8(r+88+i)); same=ch==name[i]; if(!name[i]) break; if(i>=62) same=false; }
+    if(same) { const uint32_t o=api->read_u32(r+84); return o && Readable(o,4252) && api->read_u32(o+72)==1 && api->read_u32(o+3628)==r ? o : 0; }
+    r=api->read_u32(r+72);
+    if(r==head) break;
+  }
+  return 0;
+}
+int NearestPlayerTo(uint32_t human,float within,float* own_distance=nullptr) {   // (slot of a character here nearer than this game's player, or -1)
+  auto metres=[&](uint32_t o) { float d=0; for(int i=0;i<3;++i) { const float x=api->read_f32(o+20+4*i)-api->read_f32(human+20+4*i); d+=x*x; } return std::sqrt(d); };
+  const uint32_t player=api->read_u32(0x8309ABEC);
+  float best=Readable(player,4252) ? metres(player) : 1e9f; int slot=-1;
+  if(own_distance) *own_distance=best;
+  for(int s=0;s<kSlots;++s) if(const uint32_t o=Present(s) ? AvatarObjOf(s) : 0; o && Readable(o,4252) && api->read_f32(o+1912)>0.0f)
+    if(const float d=metres(o); d<best && d<within) { best=d; slot=s; }
+  return slot;
+}
+WmlGuestFunction original_party_add=nullptr, original_party_dismiss=nullptr;
+void PartyAddHook(WmlContext* c,uint8_t* b) {
+  const uint32_t L=uint32_t(api->get_r(c,3)), top=Readable(L,12) ? api->read_u32(L+8) : 0;
+  uint32_t leader=0; int slot=-1; char name[64]{};
+  if(mission_anyone && top && connected.load() && share_missions && IsMissionHost() && MissionActive() && Readable(top-8,8) && api->read_u32(top-8)==5) {
+    const uint32_t table=api->read_u32(top-4), array=Readable(table,32) && api->read_u32(table+28) ? api->read_u32(table+12) : 0;
+    if(Readable(array,8) && api->read_u32(array)==4) {
+      const uint32_t text=api->read_u32(array+4)+16;
+      for(unsigned i=0;i+1<sizeof(name) && Readable(text+i,1);++i) { name[i]=char(api->read_u8(text+i)); if(!name[i]) break; }
+      if(const uint32_t human=name[0] ? ScriptHumanByName(name) : 0) { slot=NearestPlayerTo(human,20.0f); if(slot>=0) leader=AvatarObjOf(slot); }
+    }
+  }
+  if(!leader) { original_party_add(c,b); return; }
+  const uint32_t before=api->read_u32(leader+2096);
+  { PlayerSwap swap(leader); original_party_add(c,b); }
+  const uint32_t member=ScriptHumanByName(name);
+  const bool joined=api->read_u32(leader+2096)>before || (member && api->read_u32(member+4128)==api->read_u32(leader+68));   // (or in that party already)
+  char line[200]; std::snprintf(line,sizeof(line),"Mission: %s joins %s's party here, not this player's (they are the nearest)%s",name,SlotName(slot).c_str(),joined ? "" : ": refused there, this player's instead"); ProbeLog(line);
+  if(joined) return;
+  api->write_u32(L+8,top); api->set_r(c,3,L);
+  original_party_add(c,b);
+}
+// A player's character goes (it left, drove far off, is made again): the
+// mission's people that followed it follow this game's player from here on
+// (82483828 adds one, 82449030 takes one off; followers at +2100, 20 bytes
+// each). Left behind they stood still for good, their leader a dead handle.
+// The game drops a follower 40 m or more from its leader after 15 s and tells
+// the script (82449168, on_dismiss: "you abandoned ..." fails 15 missions), so
+// one farther off than 30 m is put beside this player first. And not by
+// IsMissionHost: the last other player gone, the session is already over here.
+void HandFollowersOn(GuestScratch& scratch,uint32_t leader) {
+  if(!mission_anyone || !share_missions || !MissionActive() || mirror_mission || mirrored_hash || !Readable(leader,4252)) return;
+  const uint32_t player=api->read_u32(0x8309ABEC);
+  if(!Readable(player,4252) || player==leader) return;
+  std::vector<uint32_t> people;
+  for(uint32_t i=0, n=std::min<uint32_t>(api->read_u32(leader+2096),12);i<n;++i) if(const uint32_t o=ResolveHuman(api->read_u32(leader+2100+20*i))) if(api->read_u32(o+3628)) people.push_back(o);
+  for(uint32_t o:people) {
+    if(!(api->read_f32(o+1912)>0.0f)) continue;
+    float d=0; for(int i=0;i<3;++i) { const float x=api->read_f32(o+20+4*i)-api->read_f32(player+20+4*i); d+=x*x; }
+    d=std::sqrt(d);
+    scratch.ctx.r3.u64=leader; scratch.ctx.r4.u64=o; scratch.Call(0x82449030);
+    bool moved=false;
+    if(d>30.0f && !ResolveVehicle(api->read_u32(o+2496))) {
+      const uint32_t pos=scratch.data()+1300, matrix=scratch.data()+1316;
+      for(int i=0;i<3;++i) api->write_f32(pos+4*i,api->read_f32(player+20+4*i)-1.5f*api->read_f32(player+56+4*i)+(i==1 ? 0.1f : 0.0f));   // (1.5 m behind)
+      api->write_f32(pos+12,0);
+      for(int i=0;i<9;++i) api->write_f32(matrix+4*i,api->read_f32(player+32+4*i));
+      moved=MoveHuman(scratch,o,pos,matrix,0,true);
+    }
+    scratch.ctx.r3.u64=player; scratch.ctx.r4.u64=o; scratch.ctx.r5.u64=1;
+    const bool ok=scratch.Call(0x82483828) && api->read_u32(o+4128)==api->read_u32(player+68);
+    char line[200]; std::snprintf(line,sizeof(line),"Mission: the player %08X followed goes (%.0f m from this one): %s%s",api->read_u32(o+68),d,ok ? "it follows this player now" : "it couldn't be taken over",moved ? ", brought here" : ""); ProbeLog(line);
+  }
+}
+// Tailing (distance_display_on, on_tailing_close / far / good ...): 822E00E0,
+// once a frame, measures *0x8309ABEC to the watched object (its handle at
+// 0x8370E3C4) and starts the script's callback. "You've lost him" came while
+// another player was right behind the car: the player nearest to it counts.
+WmlGuestFunction original_tailing=nullptr;
+void TailingHook(WmlContext* c,uint8_t* b) {
+  const uint32_t h=api->read_u32(0x8370E3C4);
+  const uint32_t o=mission_anyone && h && h!=0xFFFFFFFFu && connected.load() && share_missions && IsMissionHost() && MissionActive() ? ResolveObject(h,120) : 0;
+  const int slot=o ? NearestPlayerTo(o,1e6f) : -1;
+  PlayerSwap swap(slot>=0 ? AvatarObjOf(slot) : 0);
+  original_tailing(c,b);
+}
+// notoriety_get 824D4290: "lose the police" ended when the mission host's own
+// stars were gone, with another player beside it still chased. The highest of
+// the players here counts (each character carries its player's levels,
+// WriteNotoriety).
+WmlGuestFunction original_notoriety_get=nullptr;
+void NotorietyGetHook(WmlContext* c,uint8_t* b) {
+  const uint32_t L=uint32_t(api->get_r(c,3)), top=Readable(L,12) ? api->read_u32(L+8) : 0;
+  original_notoriety_get(c,b);
+  if(!mission_anyone || !share_police || !top || !connected.load() || !share_missions || !IsMissionHost() || !MissionActive() || api->read_u32(L+8)!=top+8 || api->read_u32(top)!=3) return;
+  float most=api->read_f32(top+4); const float own=most; const uint64_t result=api->get_r(c,3);
+  for(int s=0;s<kSlots;++s) if(const uint32_t o=Present(s) ? AvatarObjOf(s) : 0; o && Readable(o,4252) && api->read_f32(o+1912)>0.0f) {
+    api->write_u32(L+8,top); api->set_r(c,3,L);
+    { PlayerSwap swap(o); original_notoriety_get(c,b); }
+    if(api->read_u32(L+8)==top+8 && api->read_u32(top)==3) most=std::max(most,api->read_f32(top+4));
+  }
+  api->write_u32(top,3); api->write_f32(top+4,most); api->write_u32(L+8,top+8); api->set_r(c,3,result);
+  if(most>own) { static unsigned logged=0; static uint64_t next=0; if(const uint64_t now=MonoMs(); logged<20 && now>=next) { ++logged; next=now+5000; char line[120]; std::snprintf(line,sizeof(line),"Mission: the police level asked for is another player's (%.0f, this player's %.0f)",most,own); ProbeLog(line); } }
+}
+// is_in_party 824D05E0 compares the person's leader with *0x8309ABEC: someone
+// who follows another player is in "the player's" party too. (lc04 asks it right
+// after party_add and took its own followers off again.) party_dismiss_all
+// 824D84B0 clears that one list only.
+WmlGuestFunction original_in_party=nullptr, original_dismiss_all=nullptr;
+void InPartyHook(WmlContext* c,uint8_t* b) {
+  const uint32_t L=uint32_t(api->get_r(c,3)), top=Readable(L,12) ? api->read_u32(L+8) : 0;
+  original_in_party(c,b);
+  if(!mission_anyone || !top || !connected.load() || !share_missions || !IsMissionHost() || !MissionActive() || api->read_u32(L+8)!=top+8 || api->read_u32(top)!=1 || api->read_u32(top+4)) return;
+  const uint64_t result=api->get_r(c,3);
+  for(int s=0;s<kSlots && !api->read_u32(top+4);++s) if(const uint32_t o=Present(s) ? AvatarObjOf(s) : 0; o && Readable(o,4252) && api->read_u32(o+2096)) {
+    api->write_u32(L+8,top); api->set_r(c,3,L);
+    PlayerSwap swap(o); original_in_party(c,b);
+  }
+  api->write_u32(L+8,top+8); api->set_r(c,3,result);
+}
+// is_player_in_vehicle 824D0A50: this game's player alone. "Find a car" waits
+// on it (vk08, wr02: while (not is_player_in_vehicle()) do thread_yield()): any
+// player's counts there. Asked once ("if"), it decides scenes and lines about
+// the mission host's own player: left as it is. A wait asks every frame from
+// the same script thread, so only after a second of that.
+WmlGuestFunction original_in_vehicle=nullptr;
+void InVehicleHook(WmlContext* c,uint8_t* b) {
+  const uint32_t L=uint32_t(api->get_r(c,3)), top=Readable(L,12) ? api->read_u32(L+8) : 0;
+  original_in_vehicle(c,b);
+  if(!mission_anyone || !top || !connected.load() || !share_missions || !IsMissionHost() || !MissionActive() || api->read_u32(L+8)!=top+8 || api->read_u32(top)!=1 || api->read_u32(top+4)) return;
+  static std::unordered_map<uint32_t,std::pair<uint64_t,uint64_t>> waits;   // (script thread: asked since, last)
+  const uint64_t now=MonoMs();
+  if(waits.size()>64) std::erase_if(waits,[&](const auto& w){ return MsSince(now,w.second.second)>2000; });
+  auto& w=waits[L];
+  if(MsSince(now,w.second)>300) w.first=now;
+  w.second=now;
+  if(MsSince(now,w.first)<1000) return;
+  for(int s=0;s<kSlots;++s) {
+    PlayerPose q;
+    if(s==my_slot.load() || !Present(s) || !RemotePoseOf(s,q) || q.vehicle<0) continue;
+    api->write_u32(top+4,1);
+    static unsigned logged=0;
+    if(logged++<20) { char line[140]; std::snprintf(line,sizeof(line),"Mission: it waits for the player to be in a car: %s is",SlotName(s).c_str()); ProbeLog(line); }
+    return;
+  }
+}
+void DismissAllHook(WmlContext* c,uint8_t* b) {
+  const uint64_t L=api->get_r(c,3);
+  original_dismiss_all(c,b);
+  if(!mission_anyone || !connected.load() || !share_missions || !IsMissionHost() || !MissionActive()) return;
+  const uint64_t result=api->get_r(c,3); const uint32_t top=Readable(uint32_t(L),12) ? api->read_u32(uint32_t(L)+8) : 0;
+  for(int s=0;s<kSlots;++s) if(const uint32_t o=Present(s) ? AvatarObjOf(s) : 0; o && Readable(o,4252) && api->read_u32(o+2096)) { api->set_r(c,3,L); PlayerSwap swap(o); original_dismiss_all(c,b); }
+  if(top) api->write_u32(uint32_t(L)+8,top);
+  api->set_r(c,3,result);
+}
+void PartyDismissHook(WmlContext* c,uint8_t* b) {
+  const uint32_t L=uint32_t(api->get_r(c,3)), top=Readable(L,12) ? api->read_u32(L+8) : 0;
+  original_party_dismiss(c,b);
+  if(!mission_anyone || !top || !connected.load() || !share_missions || !IsMissionHost()) return;
+  const uint32_t after=api->read_u32(L+8); const uint64_t result=api->get_r(c,3);
+  for(int s=0;s<kSlots;++s) if(const uint32_t o=Present(s) ? AvatarObjOf(s) : 0; o && Readable(o,4252) && api->read_u32(o+2096)) {
+    api->write_u32(L+8,top); api->set_r(c,3,L);
+    PlayerSwap swap(o); original_party_dismiss(c,b);
+  }
+  api->write_u32(L+8,after); api->set_r(c,3,result);
+}
 void MissionStartHook(WmlContext* c,uint8_t* b) {
+  MissionTriesReset();
+  if(!MissionActive()) MissionSyncReset();   // (what the last mission left, also without a session)
   view_holds_quiet_until=MonoMs()+kViewHoldQuietMs;   // (no new view hold while the mission loads: review_overnight M3)
   if(world_mode_shared && share_missions && connected.load() && running.load() && !applying_remote && !lock_starting) {   // (3.0 phase 2c: the mission lock)
     const uint32_t hash=uint32_t(api->get_r(c,3));
@@ -17313,6 +18824,63 @@ void MissionStartHook(WmlContext* c,uint8_t* b) {
 // Every update (shared mode, connected): a granted start made here, the
 // holder's release, the session host's state and its holder leaving, and a
 // mission whose host left ended here.
+// The mission here ends because its host left: MissionLockTick (shared), and in
+// an area session the lost host (StrandedMission).
+void MissionLeftTick(GuestScratch& scratch,uint64_t now) {
+  if(lock_left_at) {
+    if(!MissionActive()) {
+      char line[120]; std::snprintf(line,sizeof(line),"Mission host left: the mission here is over (%u tries)",lock_left_tries); ProbeLog(line);
+      lock_left_at=0;
+      if(mission_return) mirror_return_at=now+1500;   // (UpdateMissionFollow: this player back where it stood before the mission)
+    } else if(lock_left_tries>=10 || now-lock_left_at>20000) {
+      char line[200]; std::snprintf(line,sizeof(line),"Mission host left: the mission here couldn't be ended (%u tries, %llu s; mission state %u, end timer %08X)",lock_left_tries,(unsigned long long)((now-lock_left_at)/1000),api->read_u32(kMissionState),api->read_u32(kMissionEndTimer)); ProbeLog(line);
+      lock_left_at=0;
+    } else if(now>=lock_left_next) {
+      lock_left_next=now+1000;
+      if(CutscenePlaying()) {
+        if(joiner_cutscene && !CutsceneEndNow(now)) lock_left_next=now+100;   // (3.0: its start's deferred begin first)
+        else if(joiner_cutscene) {
+          PeopleQuota(scratch,false,now); quota_paused_until=now+20000;
+          scratch.Call(0x821F9700);
+          joiner_cutscene=false;
+          ProbeLog("Mission host left during a cutscene here: cutscene ended first, the mission end follows");
+        }
+      } else {
+        // (server-1) 82215360 returns at once in mission state 5 (a mission started in the "failed, asking"
+        // state: MissionFailTidy; the 10 tries of the retried mission): running (4) first, so its failure timer
+        // is armed and the state machine ends it. The end leaves state 5 with no screen: tidied after.
+        const uint32_t state=api->read_u32(kMissionState);
+        if(state==5) { api->write_u32(kMissionState,4); ProbeLog("Mission host left: the mission here was in the game's \"failed\" state (5): set running so it can be ended"); }
+        scratch.ctx.r3.u64=0; scratch.ctx.r4.u64=0;
+        ++applying_remote; scratch.Call(0x82215360); --applying_remote;
+        ++lock_left_tries;
+        mirror_fail_tidy_since=now; mirror_fail_activity_text=false;
+        if(lock_left_tries==1 || lock_left_tries==5) { char line[160]; std::snprintf(line,sizeof(line),"Mission host left: mission end asked for here (try %u: mission state %u, end timer %08X)",lock_left_tries,state,api->read_u32(kMissionEndTimer)); ProbeLog(line); }
+      }
+    }
+  }
+}
+// An area session's host is the mission host: when it left (or the link to it
+// was lost) the mission it ran went on here without it - its people gone, no
+// objective, no end - and nothing ended it: only the shared mode's lock did
+// (test of 2026-12-23: still in the mission 44 s later). Ended here the same
+// way: called while not connected, with what the session's end clears kept.
+bool StrandedMission() { return lock_left_at || ((mirror_return_at || mirror_fail_tidy_since) && !connected.load()); }
+void StrandedMissionBegins(uint64_t now) {   // (after MissionLockEnd, whose resets it follows)
+  lock_left_at=now; lock_left_next=now; lock_left_tries=0; ++lock_n.ended_left;
+  Notify(running.load() ? "Co-op: the host left. The mission is over." : "Co-op: you left the session. The mission is over.");
+  ProbeLog("Host left during its mission: the mission ends here too");
+}
+void StrandedMissionTick(GuestScratch& scratch,uint32_t player,uint64_t now) {
+  if(connected.load()) { if(!world_mode_shared) lock_left_at=0; return; }   // (back in: the host's mission starts here again if it still runs)
+  MissionLeftTick(scratch,now);
+  if(lock_left_at) return;
+  mirror_mission=false; mirrored_hash=0;
+  const bool through=!api->read_u32(0x82B3106C) && int32_t(api->read_u32(kMissionEndTimer))<0 && api->read_u32(kMissionState)!=5;   // (an activity's end asks nothing: state 0)
+  if(mirror_fail_tidy_since && !MissionFailTidy(scratch,"after the host left") && !through && MsSince(now,mirror_fail_tidy_since)<15000) return;
+  mirror_fail_tidy_since=0;
+  if(mirror_return_at && now>=mirror_return_at && !CutscenePlaying()) { mirror_return_at=0; MirrorReturn(scratch,player,now); }
+}
 void MissionLockTick(GuestScratch& scratch,uint64_t now) {
   const uint8_t me=my_slot.load();
   if(!world_mode_shared || !share_missions || me>=kSlots) return;
@@ -17397,38 +18965,7 @@ void MissionLockTick(GuestScratch& scratch,uint64_t now) {
   // once a second (it returns early in some states) until no mission runs, at
   // most 10 times. (review_phase4 L7) Never during a cutscene: the host's is
   // ended, any other (this game's own script's) is waited for, all within 20 s.
-  if(lock_left_at) {
-    if(!MissionActive()) {
-      char line[120]; std::snprintf(line,sizeof(line),"Mission host left: the mission here is over (%u tries)",lock_left_tries); ProbeLog(line);
-      lock_left_at=0;
-      if(mission_return) mirror_return_at=now+1500;   // (UpdateMissionFollow: this player back where it stood before the mission)
-    } else if(lock_left_tries>=10 || now-lock_left_at>20000) {
-      char line[200]; std::snprintf(line,sizeof(line),"Mission host left: the mission here couldn't be ended (%u tries, %llu s; mission state %u, end timer %08X)",lock_left_tries,(unsigned long long)((now-lock_left_at)/1000),api->read_u32(kMissionState),api->read_u32(kMissionEndTimer)); ProbeLog(line);
-      lock_left_at=0;
-    } else if(now>=lock_left_next) {
-      lock_left_next=now+1000;
-      if(CutscenePlaying()) {
-        if(joiner_cutscene && !CutsceneEndNow(now)) lock_left_next=now+100;   // (3.0: its start's deferred begin first)
-        else if(joiner_cutscene) {
-          PeopleQuota(scratch,false,now); quota_paused_until=now+20000;
-          scratch.Call(0x821F9700);
-          joiner_cutscene=false;
-          ProbeLog("Mission host left during a cutscene here: cutscene ended first, the mission end follows");
-        }
-      } else {
-        // (server-1) 82215360 returns at once in mission state 5 (a mission started in the "failed, asking"
-        // state: MissionFailTidy; the 10 tries of the retried mission): running (4) first, so its failure timer
-        // is armed and the state machine ends it. The end leaves state 5 with no screen: tidied after.
-        const uint32_t state=api->read_u32(kMissionState);
-        if(state==5) { api->write_u32(kMissionState,4); ProbeLog("Mission host left: the mission here was in the game's \"failed\" state (5): set running so it can be ended"); }
-        scratch.ctx.r3.u64=0; scratch.ctx.r4.u64=0;
-        ++applying_remote; scratch.Call(0x82215360); --applying_remote;
-        ++lock_left_tries;
-        mirror_fail_tidy_since=now; mirror_fail_activity_text=false;
-        if(lock_left_tries==1 || lock_left_tries==5) { char line[160]; std::snprintf(line,sizeof(line),"Mission host left: mission end asked for here (try %u: mission state %u, end timer %08X)",lock_left_tries,state,api->read_u32(kMissionEndTimer)); ProbeLog(line); }
-      }
-    }
-  }
+  MissionLeftTick(scratch,now);
   if(host!=lock_last_host && host!=kNoMissionHost && host!=me) {   // (review_phase2c L3: the last mission host's mission id isn't the new one's; the lock's hash until its own comes)
     host_mission_hash=mission_lock_hash.load();
     host_mission=false;
@@ -17436,7 +18973,9 @@ void MissionLockTick(GuestScratch& scratch,uint64_t now) {
   if(lock_last_host!=kNoMissionHost && host==kNoMissionHost) ShowMissionMarkers(scratch);   // (free again: anyone may start one)
   lock_last_host=host;
 }
+extern std::unordered_map<uint32_t,uint32_t> level_people; extern std::unordered_map<uint32_t,uint64_t> asleep_sent;
 void MissionLockEnd() {   // (session over)
+  level_people.clear(); asleep_sent.clear();
   mission_lock=MissionLockHeld{}; mission_lock_slot=kNoMissionHost; mission_lock_hash=0;
   lock_pending_hash=0; lock_pending_late=false; lock_chain_hash=0; lock_start_hash=0; lock_granted_at=lock_active_at=0;
   lock_gen_seen=lock_gen_mine=lock_regone_gen=0;
@@ -17496,7 +19035,147 @@ struct ActivityShare {
   std::array<uint32_t,kSlots> told_total{}; std::array<uint64_t,kSlots> told_from{}, told_at{};
   uint64_t next=0; bool noted=false;
 } activity_share;
-void ActivityShareEnd() { activity_share=ActivityShare{}; }
+// Drug Trafficking and Escort are decided by things only the mission host's game has (its dealer, its girl and her client,
+// its van): a mirror's own copy of them failed by itself after half a minute ("driver lost") and took the panel with the
+// deals done / the pleasure and footage bars off the joiner's screen (test of 2026-12-23). A mirror's copy waits instead,
+// and its panel shows the mission host's numbers (kEventActivityScore 3: type, two numbers, mission, passed). 821A39C8 is
+// one update of the running activity (r3: +8 its phase, 6 passed, 7 failed; +12 its state; +32 its fade).
+constexpr uint32_t kTrafficking=0x82048460, kEscort=0x820482FC;
+struct ActivityPanel { uint32_t type=0, a=0, b=0, hash=0; bool passed=false; uint64_t at=0, passed_at=0; uint32_t level=0; } activity_panel;   // a mirror: as the mission host told last
+unsigned activity_holds=0, activity_fails_held=0;
+void ActivityShareEnd() { activity_share=ActivityShare{}; activity_panel=ActivityPanel{}; }
+bool ActivityPanelHere(uint32_t act,ActivityPanel& p) {
+  const uint32_t st=Readable(act,48) ? api->read_u32(act+12) : 0;
+  if(!st || !Readable(st,220)) return false;
+  const uint32_t level=api->read_u32(st+4);
+  p.type=api->read_u32(st); p.hash=MissionHashHere();
+  if((p.type!=kTrafficking && p.type!=kEscort) || !Readable(level,444)) return false;
+  if(p.type==kTrafficking) { p.a=api->read_u32(st+184); p.b=api->read_u32(level+440); return true; }
+  const int32_t whole=int32_t(api->read_u32(level+28));   // (the bars: footage taken, and 1 - footage time left, both 0 to 1)
+  const float footage=api->read_f32(st+28), pleasure=whole>0 ? 1.0f-float(int32_t(api->read_u32(st+76)))/float(whole) : 0.0f;
+  std::memcpy(&p.a,&footage,4); std::memcpy(&p.b,&pleasure,4);
+  return true;
+}
+// 822A68A8: the activity's "completed" page with its two questions. A mirror goes where the mission host goes: without its
+// own page (it covered that player's screen until a button was pressed) the activity goes on by itself, as with A.
+WmlGuestFunction original_completed_page=nullptr;
+void CompletedPageHook(WmlContext* c,uint8_t* b) {
+  const uint32_t lr=uint32_t(api->get_lr(c));
+  if(connected.load() && mirror_mission && !IsMissionHost() && lr>=0x821A3AC8u && lr<0x821A4C40u) { ProbeLog("Mission: this activity is passed; the mission host answers its page for everybody"); return; }
+  original_completed_page(c,b);
+}
+// Insurance Fraud's panel is made of what this game's own player does: the money of the dive that is on (state +48 times
+// the multipliers +64 .. +104), the hits (0x827E5EE8, +8 on) and a clock that only starts once this player is in the scoring
+// area. A joiner who watched saw 3:00, no hits and no money while the mission host flew through the traffic (test of
+// 2026-12-23). The mission host sends those (kEventActivityScore 4); 821BADD0, the panel's update, shows them on the
+// others while their own player isn't in a dive. The clock: 0x827DE89C, +552 its end, +556 what is left while it is held (-1: it runs).
+constexpr uint32_t kFraud=0x8204836C, kFraudHits=0x827E5EE8, kFraudClock=0x827DE89C, kFraudDive=0x827DF154, kFraudNow=0x827AA6E0, kClockWrap=1800000000u;
+struct FraudPanel { uint32_t dive=0, left=0, hash=0, hits=0; bool held=false; uint64_t at=0; } fraud_panel;
+uint32_t FraudDive(uint32_t st) {
+  uint64_t v=api->read_u32(st+48);
+  if(v) for(uint32_t o : {64u,72u,76u,80u,84u,88u,92u,96u,100u,104u}) v=std::min<uint64_t>(v*api->read_u32(st+o),2000000000u);
+  return uint32_t(v);
+}
+uint32_t ClockLeft(uint32_t clock,bool& held) {
+  held=api->read_u32(clock+556)!=0xFFFFFFFFu;
+  const int64_t left=held ? int64_t(int32_t(api->read_u32(clock+556))) : (int64_t(api->read_u32(clock+552))-int64_t(api->read_u32(kFraudNow))+kClockWrap)%kClockWrap;
+  return left<0 || left>3600000 ? 0u : uint32_t(left);
+}
+WmlGuestFunction original_fraud_panel=nullptr;
+void FraudPanelHook(WmlContext* c,uint8_t* b) {
+  const uint32_t st=uint32_t(api->get_r(c,3)); const uint64_t now=MonoMs();
+  if(!connected.load() || !share_missions || !share_activity_scores || !Readable(st,152)) { original_fraud_panel(c,b); return; }
+  if(IsMissionHost()) {
+    original_fraud_panel(c,b);
+    static FraudPanel told; static uint64_t told_at=0;
+    if(!Readable(st,152) || api->read_u32(st)!=kFraud) return;
+    FraudPanel p; p.dive=FraudDive(st); p.hits=api->read_u32(kFraudHits+8) ? api->read_u32(kFraudHits) : 0; p.hash=MissionHashHere(); p.left=ClockLeft(kFraudClock,p.held);
+    const bool news=p.dive!=told.dive || p.hits!=told.hits || p.held!=told.held || p.hash!=told.hash;
+    if(MsSince(now,told_at)>=(news ? 150u : 1000u)) {
+      told=p; told_at=now;
+      QueueEvent(Event{kEventActivityScore,{4,kFraud,p.dive,p.left|(p.held ? 0x80000000u : 0u),p.hash,p.hits},0});
+    }
+    return;
+  }
+  const FraudPanel p=fraud_panel;
+  const uint32_t level=api->read_u32(st+4);
+  if(!mirror_mission || !p.at || MsSince(now,p.at)>3000 || p.hash!=MissionHashHere() || !Readable(level,32)) { original_fraud_panel(c,b); return; }
+  bool held=false; const uint32_t left=ClockLeft(kFraudClock,held);
+  const uint32_t want=p.held ? p.left : p.left>uint32_t(MsSince(now,p.at)) ? p.left-uint32_t(MsSince(now,p.at)) : 0u;
+  if(held!=p.held || (left>want ? left-want : want-left)>700) {
+    api->write_u32(kFraudClock+556,p.held ? want : 0xFFFFFFFFu);
+    if(!p.held) api->write_u32(kFraudClock+552,uint32_t((uint64_t(api->read_u32(kFraudNow))+want)%kClockWrap));
+  }
+  const bool own=(api->read_u8(st+36)&0x80)!=0 || api->read_u32(st+48)!=0;   // (this player's own dive: its own numbers)
+  if(own) { original_fraud_panel(c,b); return; }
+  const uint32_t hits=api->read_u32(kFraudHits), on=api->read_u32(kFraudHits+8);
+  if(p.hits) { api->write_u32(kFraudHits,p.hits); api->write_u32(kFraudHits+8,1); }
+  original_fraud_panel(c,b);
+  if(p.hits) { api->write_u32(kFraudHits,hits); api->write_u32(kFraudHits+8,on); }
+  if(p.dive) {   // (as the function itself writes it for its own player: "+%s", up for 1.5 s from now)
+    const uint64_t r3=api->get_r(c,3);
+    { GuestScratch scratch(c); scratch.ctx.r3.u64=kFraudDive; scratch.ctx.r4.u64=0x82049B50; scratch.ctx.r5.u64=p.dive; scratch.ctx.r6.u64=api->read_u32(level+16); scratch.Call(0x822DA828); }
+    api->write_u32(kFraudDive+544,1500); api->write_u32(kFraudDive+548,api->read_u32(kFraudNow));
+    api->set_r(c,3,r3);
+  }
+}
+WmlGuestFunction original_activity_run=nullptr;
+void ActivityRunHook(WmlContext* c,uint8_t* b) {
+  const uint32_t act=uint32_t(api->get_r(c,3));
+  if(!connected.load() || !share_missions || !share_activity_scores || !Readable(act,48)) { original_activity_run(c,b); return; }
+  if(IsMissionHost()) {
+    static ActivityPanel told; static uint64_t told_at=0;
+    ActivityPanel p; const bool here=ActivityPanelHere(act,p);
+    original_activity_run(c,b);
+    if(!here || !Readable(act,48) || api->read_u32(act+8)==6) return;   // (passed: ActivityPassedTick tells it)
+    const uint64_t now=MonoMs();
+    const bool changed=p.type!=told.type || p.a!=told.a || p.b!=told.b || p.hash!=told.hash;
+    if(MsSince(now,told_at)>=2000 || (changed && MsSince(now,told_at)>=250)) {
+      told=p; told_at=now;
+      QueueEvent(Event{kEventActivityScore,{3,p.type,p.a,p.b,p.hash,0,api->read_u32(act+20)+1},0});
+    }
+    return;
+  }
+  if(!mirror_mission) { original_activity_run(c,b); return; }
+  const uint32_t st=api->read_u32(act+12);
+  const uint32_t type=st && Readable(st,220) ? api->read_u32(st) : 0;
+  const bool told=activity_panel.type==type && activity_panel.hash==MissionHashHere() && activity_panel.at;
+  if((type==kEscort || (type==kTrafficking && api->read_u32(st+28)>=2)) && told) {
+    ++activity_holds;
+    static unsigned logged=0; static uint32_t logged_for=0;
+    if(logged_for!=st && logged++<20) { logged_for=st; char line[160]; std::snprintf(line,sizeof(line),"Mission: %s here waits for %s's, its panel shows theirs",type==kEscort ? "Escort" : "Drug Trafficking",MhThe()); ProbeLog(line); }
+    if(activity_panel.level && activity_panel.level<=8) {   // (its level on the panel: 0x82820958 +8, from the names 821A3840 uses)
+      const uint32_t name=api->read_u32(0x8370D7F0+(activity_panel.level-1)*4);
+      if(name) api->write_u32(0x82820958+8,name);
+    }
+    if(activity_panel.passed && MsSince(MonoMs(),activity_panel.passed_at)<5000) {   // (as this function does it itself when the activity's own update says passed)
+      activity_panel=ActivityPanel{};
+      api->write_u32(act+8,6); api->write_u8(act+32,1); api->set_r(c,3,1);
+      ProbeLog("Mission: the mission host's activity is passed: here too");
+      return;
+    }
+    if(type==kEscort) {
+      api->write_u32(0x827DE630+16,activity_panel.a); api->write_u32(0x827DE878+16,activity_panel.b);
+    } else {   // (its own update writes the line: with its phase at 5 it does only that)
+      const uint32_t level=api->read_u32(st+4), phase=api->read_u32(st+28);
+      const uint32_t whole=Readable(level,444) ? api->read_u32(level+440) : 0;
+      if(whole) {
+        const uint32_t r3=st;
+        api->write_u32(st+184,activity_panel.a); api->write_u32(level+440,activity_panel.b); api->write_u32(st+28,5);
+        { GuestScratch scratch(c); scratch.ctx.r3.u64=r3; scratch.Call(0x821EDD48); }
+        api->write_u32(st+28,phase); api->write_u32(level+440,whole);
+      }
+    }
+    api->write_u8(act+32,0); api->set_r(c,3,1);
+    return;
+  }
+  original_activity_run(c,b);
+  if(Readable(act,48) && api->read_u32(act+8)==7) {   // (the mission host's game says when it is lost)
+    api->write_u32(act+8,5); api->write_u8(act+32,0); api->set_r(c,3,1); ++activity_fails_held;
+    static uint64_t next_log=0;
+    if(const uint64_t now=MonoMs(); now>=next_log) { next_log=now+10000; char line[160]; std::snprintf(line,sizeof(line),"Mission: this game's own copy of the activity (%08X) says failed: %s decides, it goes on (%u)",type,MhThe(),activity_fails_held); ProbeLog(line); }
+  }
+}
 void TakeActivityScore(GuestScratch& scratch,const Event& e,uint64_t now) {
   ActivityShare& sh=activity_share;
   ActivityScoreAt a;
@@ -17516,6 +19195,19 @@ void TakeActivityScore(GuestScratch& scratch,const Event& e,uint64_t now) {
     sh.from[e.origin]+=e.a[2]; ++credit_n.adds; credit_n.points_added+=e.a[2];
     static unsigned logged=0;
     if(logged++<40) { char line[220]; std::snprintf(line,sizeof(line),"Mission credit: %u points of %s (slot %u) added to %s here: score %u -> %u (%llu from it so far)",e.a[2],SlotName(e.origin).c_str(),unsigned(e.origin),ActivityName(a.type),before,api->read_u32(a.field),(unsigned long long)sh.from[e.origin]); ProbeLog(line); }
+    return;
+  }
+  if(e.a[0]==4) {   // (a mirror: the mission host's Fraud panel)
+    if(!IsMissionHost() && e.origin==MissionHost()) fraud_panel=FraudPanel{e.a[2],e.a[3]&0x7FFFFFFFu,e.a[4],e.a[5],(e.a[3]&0x80000000u)!=0,now};
+    return;
+  }
+  if(e.a[0]==3 && !IsMissionHost() && e.origin==MissionHost()) {   // (a mirror: the mission host's panel)
+    // (passed counts for 5 s, and only for the activity that runs here: one that came as it ended was kept, and the next
+    // round of the same activity was "completed" on that screen as it began. Test of 2026-12-23.)
+    ActivityPanel& p=activity_panel;
+    const bool same=p.type==e.a[1] && p.hash==e.a[4];
+    if(e.a[5]) { if(api->read_u32(0x82B23B2C) && same) { p.passed=true; p.passed_at=now; } return; }
+    p=ActivityPanel{e.a[1],e.a[2],e.a[3],e.a[4],same && p.passed && MsSince(now,p.passed_at)<5000,now,p.passed_at,e.a[6]};
     return;
   }
   if(e.a[0]!=2 || IsMissionHost() || e.origin!=MissionHost()) return;   // (a mirror: the mission host's score)
@@ -17538,9 +19230,29 @@ void TakeActivityScore(GuestScratch& scratch,const Event& e,uint64_t now) {
   static unsigned logged=0;
   if(logged++<20) { char line[200]; std::snprintf(line,sizeof(line),"Mission credit: %s here shows the mission host's score: %u -> %u (its %u, %llu of ours on the way)",ActivityName(a.type),cur,sh.last,e.a[2],(unsigned long long)pending); ProbeLog(line); }
 }
+// The mission host, passed (phase 6): its "completed" screen asks whether to go on. The others are told once it is
+// answered: told at once they went on to the next level alone, into a van the mission host was about to leave.
+void ActivityPassedTick() {
+  static uint32_t type=0, hash=0;
+  const uint32_t act=IsMissionHost() ? api->read_u32(0x82B23B2C) : 0;
+  const uint32_t st=act && Readable(act,48) ? api->read_u32(act+12) : 0;
+  const uint32_t phase=act && Readable(act,48) ? api->read_u32(act+8) : 0;
+  if(phase==6) {
+    if(const uint32_t t=st && Readable(st,4) ? api->read_u32(st) : 0; t==kTrafficking || t==kEscort) { type=t; hash=MissionHashHere(); }
+    return;
+  }
+  // (the screen is up in phase 3, the next level's, with the fade (+28) at 2 until it is answered; 9 or none: it ends)
+  if(!type) return;
+  if(act && Readable(act,48) && phase!=9 && api->read_u32(act+28)==2 && phase<=3) return;
+  QueueEvent(Event{kEventActivityScore,{3,type,0,0,hash,1},0});
+  ProbeLog("Mission: this activity is passed and its screen answered: the others are told");
+  type=0;
+}
 // Every update while connected.
 void ActivityScoreTick(GuestScratch& scratch,uint64_t now) {
   (void)scratch;
+  if(share_activity_scores && share_missions) ActivityPassedTick();
+  if(!api->read_u32(0x82B23B2C) && activity_panel.at) activity_panel=ActivityPanel{};   // (over here: nothing of it for the next round)
   ActivityShare& sh=activity_share;
   if(!share_activity_scores || !share_missions) return;
   ActivityScoreAt a;
@@ -17762,7 +19474,7 @@ void UpdateBody(WmlContext* raw) {
   // players' characters and the copies still go a few at a time: v1 stopped
   // after the first update and left a client without its own traffic until a
   // restart.)
-  const bool leftovers=traffic_shared || peds_shared || avatars_cleaning || !car_copies.empty() || WorldCopiesLeft() || !orphan_drivers.empty() ||
+  const bool leftovers=traffic_shared || peds_shared || avatars_cleaning || StrandedMission() || (mirrored_hash && !connected.load()) || !car_copies.empty() || WorldCopiesLeft() || !orphan_drivers.empty() ||
                        std::any_of(remotes.begin(),remotes.end(),[](const Remote& r){ return r.avatar!=0; });
   // (3.0: the clothing pool's release window runs here too, once a second, but
   // isn't a leftover: it must not make the session-over block run every frame
@@ -17798,7 +19510,14 @@ void UpdateBody(WmlContext* raw) {
       for(auto& o:orphan_drivers) o.second=std::min(o.second,now);   // (let-go crews: no 4 s wait once it's over; still seated, 10 s more: final review F5)
       if(world_member_live) { WorldMemberReset(); world_member_live=false; }   // (the next session's area starts over: review A3-2)
       ShowMissionMarkers(scratch);
-      MissionLockEnd();   // (3.0 phase 2c)
+      if(!StrandedMission()) {
+        const bool stranded=mirrored_hash && share_missions && MissionActive() && MissionHashNow()==mirrored_hash;
+        const bool spot=mirror_from_set, brought=mirror_brought;
+        MissionLockEnd();   // (3.0 phase 2c)
+        if(stranded) { mirror_from_set=spot; mirror_brought=brought; StrandedMissionBegins(now); }
+      }
+      StrandedMissionTick(scratch,api->read_u32(0x8309ABEC),now);
+      StuckSceneTick(scratch,now);
       ActivityShareEnd();
       RemoveHostIcons(scratch);   // (2.4: the host's mission markers)
       passed_mission_hash=0;   // (2.4: a next session's mission of the same hash can start)
@@ -18002,7 +19721,7 @@ void UpdateBody(WmlContext* raw) {
     } else ProbeLog("Dedicated server: the session host has no character and no world (world_mode = shared: every game runs the world around its own player)");
   }
   if(!connected.load()) server_area_told=false;
-  if(connected.load()) { ActivityScoreTick(scratch,now); MissionCreditLog(now); }   // (issue #92)
+  if(connected.load()) { ActivityScoreTick(scratch,now); MissionCreditLog(now); ShareLevelDeaths(now); }   // (issue #92)
   { PERF_SECTION("mission follow"); if(connected.load() && !IsMissionHost()) UpdateMissionFollow(scratch,player,now); }
   if(connected.load() && !IsMissionHost() && share_missions && (!world_mode_shared || MissionHost()!=kNoMissionHost)) HideMissionMarkers(scratch,now);   // (2c, shared: only while another game holds the mission lock)
   UpdateSoundWatch(scratch,now);   // (3.0: every game, the session host too)
@@ -18018,9 +19737,26 @@ void UpdateBody(WmlContext* raw) {
   if(connected.load() && !IsMissionHost() && share_missions && host_mission.load()) UpdateMissionIntro(scratch);
   if(connected.load() && !IsMissionHost()) ApplyHostHud(scratch);
   if(connected.load() && IsMissionHost() && share_missions && share_mission_icons) ShareMissionIcons(scratch,now);   // (2.4)
+  if(running.load()) AnimSlotsExtend(scratch);
+  if(running.load()) PeopleExtend(scratch);
+  if(connected.load()) SeatMemoryTick(player,now);
+  StuckSceneTick(scratch,now);
+  if(connected.load() && IsMissionHost() && share_missions) ShareMissionSleepers(now);   // (mission_anyone)
+  MissionTriggersTick(scratch,now);
+  if(!MissionActive() || api->read_u32(0x82B31080)==5) MissionTriesReset();
+  if(!MissionActive() && (!mission_groups.empty() || have_objective || have_help)) MissionSyncReset();
+  if(connected.load() && !world_mode_shared) StrandedMissionTick(scratch,player,now);   // (back in after a lost link: nothing owed from it)
   if(connected.load() && IsMissionHost() && share_missions && (share_mission_cars || share_player_mission_cars)) ShareMissionCars(now);   // (2.4, mission_cars; 3.0, player_mission_cars)
   { PERF_SECTION("mission mirror"); if(connected.load() && !IsMissionHost()) UpdateMissionMirror(scratch,player,now); }
   if(connected.load() && !IsMissionHost()) UpdateHostIcons(scratch,now);   // (2.4: the host's mission markers here)
+  ExplanationTick(scratch,now);
+  BlockingPageTick(now);
+  OwnPlayerSunkTick(scratch,player,now);
+  ShareAims(scratch,now);
+  CarsBackTick(scratch,player,now);
+  OwnPlayerBackTick(scratch,player,now);
+  if(connected.load() && !IsMissionHost()) SharedSeatTick(scratch,player,now);
+  if(connected.load() && !IsMissionHost()) DerbyTick(scratch,player,now);
   if(connected.load() && !IsMissionHost()) UpdateMissionCars(scratch,player,now);   // (2.4, mission_cars: after the mirror's state for this update)
   if(connected.load() && IsMissionHost()) CarsSolidTick(scratch,now);   // (3.0: cars made unsolid while this game mirrored, shown again since)
   if(connected.load() && !IsMissionHost()) UpdateSharedCutscene(scratch,now);
@@ -18046,7 +19782,7 @@ if(connected.load()) {
   { PERF_SECTION("replica"); if(connected.load() && !hosting.load()) UpdateReplica(scratch,now); }
   { PERF_SECTION("events"); if(connected.load()) ApplyEvents(scratch,now); }
   { PERF_SECTION("car parts"); if(connected.load()) { ShareCarParts(now); ApplyCarParts(scratch,now); } }   // (2.2.10)
-  { PERF_SECTION("movers"); if(connected.load()) MoverTick(now); }   // (2.2.20)
+  { PERF_SECTION("movers"); if(connected.load()) MoverTick(now); PropsDownTick(scratch,now); }   // (2.2.20)
   { PERF_SECTION("items");   // (2.2.19)
     static bool had=false;
     if(connected.load() && share_items) { had=true; if(world_mode_shared) { ItemOwnerTick(scratch,now); CheckItemCopies(scratch,now); } else if(hosting.load()) ItemOwnerTick(scratch,now); else if(!WorldStreamSeen() && !item_copies.empty()) ItemsEnd(scratch); else CheckItemCopies(scratch,now); }   // (3.0 phase 2c, shared: every game owns its items and shows the others')
@@ -18881,18 +20617,26 @@ uint16_t FadeLeft(uint32_t start,uint32_t ms) {
 bool mission_cars_streaming=false;   // game thread (owner): the last tick's answer
 unsigned mission_cars_streamed=0;    // owner, 10 s: the mission vehicles that streamed in a tick (most)
 constexpr uint64_t kMissionCarsAckMs=10000;
+// (Three players and more) It streamed only while every member in the area said
+// it hides its own copies: one with other settings, one who had just joined, or
+// (shared) one anywhere in the city took the mission's cars away from all the
+// others. Every build that can join pairs a listed car with its own copy near
+// it (3.0's player_mission_cars), so nobody is waited for; and once they stream
+// in a mission they go on, also while no one is in the area for a moment.
 bool MissionCarsStream(uint64_t now) {
   if(!share_mission_cars || !share_missions || !share_traffic || !MissionActive()) return false;
-  bool any=false, all=true;
-  for(int s=0;s<kSlots;++s) if(world_members[s].in_area) {
-    any=true;
-    if(!mission_cars_ack[s] || now-mission_cars_ack[s]>kMissionCarsAckMs) all=false;
+  if(mission_cars_streaming) return true;
+  unsigned in_area=0, acked=0;
+  for(int s=0;s<kSlots;++s) if(world_members[s].in_area) { ++in_area; if(mission_cars_ack[s] && now-mission_cars_ack[s]<=kMissionCarsAckMs) ++acked; }
+  static uint64_t waiting_since=0;
+  if(!in_area || acked==in_area) waiting_since=0;
+  else if(!waiting_since) waiting_since=now;
+  if(waiting_since && now-waiting_since<5000) return false;   // (someone who has just joined says so within 2 s)
+  if(in_area && acked<in_area) {
+    static unsigned logged=0;
+    if(logged++<10) { char line[180]; std::snprintf(line,sizeof(line),"Mission cars (host): streaming though %u of %u players here haven't said they hide their own copies (mission_cars = 0 there, or just joined)",in_area-acked,in_area); ProbeLog(line); }
   }
-  if(any && all) return true;
-  if(!mission_cars_streaming) return false;
-  for(uint32_t h:world_mission_cars)   // (kept on: a player in a streamed one)
-    if(const cw::Entry* e=world_reg.Find(h)) if(!(e->flags&cw::kEntryExcluded) && PlayerSitsIn(h)) return true;
-  return false;
+  return in_area!=0;
 }
 // The registry's positions, flags, crews and authority, from the game objects (the owner, every tick).
 // 3.0 (the fades fix, findings 6): the story characters this game leaves out
@@ -18914,15 +20658,19 @@ void WorldRefresh(uint32_t player,uint64_t now) {
   // The players' cars here: this player's, each other player's character's
   // (and its seat), the car one is getting into. The driver's pose carries a
   // car; a car with players as passengers only, the first of them.
-  uint32_t in_car[kSlots]{}, seat[kSlots]{}, entering[kSlots]{};
+  uint32_t in_car[kSlots]{}, seat[kSlots]{}, entering[kSlots]{}, own_seat[kSlots]{};
   in_car[me]=api->read_u32(player+2496); seat[me]=api->read_u32(player+2500);
   for(int s=0;s<kSlots;++s) if(s!=me) {
-    if(const uint32_t av=AvatarObjOf(s)) if(ResolveVehicle(api->read_u32(av+2496))) { in_car[s]=api->read_u32(av+2496); seat[s]=api->read_u32(av+2500); }
+    if(const uint32_t av=AvatarObjOf(s)) if(ResolveVehicle(api->read_u32(av+2496))) {
+      in_car[s]=api->read_u32(av+2496); seat[s]=own_seat[s]=api->read_u32(av+2500);
+      if(PlayerPose q; RemotePoseOf(s,q) && q.vehicle>=0 && FindCar(q.vowner,q.vid)==ResolveVehicle(in_car[s])) own_seat[s]=q.seat;   // (for that car only)
+    }
     if(remotes[s].enter_car && now<remotes[s].enter_until) entering[s]=remotes[s].enter_car;
   }
   auto driver_of=[&](uint32_t h,uint32_t v) {
     if(!h) return -1;
-    for(int s=0;s<kSlots;++s) if(in_car[s]==h && seat[s]==0) return s;
+    if(in_car[me]==h && seat[me]==0) return int(me);
+    for(int s=0;s<kSlots;++s) if(s!=me && in_car[s]==h && own_seat[s]==0) return s;   // (the seat its own game has it in, not where its character sits here)
     int p=-1;
     for(int s=0;s<kSlots && p<0;++s) if(in_car[s]==h || entering[s]==h) p=s;
     if(p<0) return -1;
@@ -19007,7 +20755,7 @@ void WorldRefresh(uint32_t player,uint64_t now) {
           w.parked=2; e.changed_at=now; ++world_share.parked_disturbed;
           static unsigned logged=0;
           if(logged++<20) { char line[160]; std::snprintf(line,sizeof(line),"World (owner, shared): parked car %08X disturbed (%s): it streams from now on, this game's",e.local,disturbed); ProbeLog(line); }
-        } else w.why=kWhyParked;
+        } else if(!parked_shared) w.why=kWhyParked;
       }
       e.flags=uint8_t((e.flags&~(cw::kEntryRest|cw::kEntryInactive))|(rest ? cw::kEntryRest : 0)|(w.why ? cw::kEntryInactive : 0));
       // Authority (F2): a player in it or getting in; back 1 s after it rests with nobody.
@@ -19442,6 +21190,50 @@ Event MoverEventOf(uint32_t m,uint32_t uid,uint32_t sub,uint32_t step) {
   }
   return e;
 }
+// ---- Props that are down (2026-12-24) ----
+// A street light and a mailbox lay on the host's street and stood on a joiner's: only the moment a prop comes loose was told,
+// and a game that loads its street later (it came near, or came back) has everything standing. So every game keeps what is
+// down round its player and tells the others near it again and again (step 4); what still stands there comes loose. Down for
+// as long as one game near it has it down; a street everybody left comes back whole, as in the game alone.
+struct PropDown { uint32_t sub=0, x=0, z=0; float pos[3]{}; uint64_t told=0; };
+std::unordered_map<uint32_t,PropDown> props_down;                 // game thread: by uid
+unsigned props_down_told=0, props_down_put=0, props_down_up=0;    // 10 s
+void PropIsDown(uint32_t m,uint32_t uid,uint32_t sub) {
+  if(props_down.size()>=400 && !props_down.count(uid)) return;
+  PropDown& p=props_down[uid]; const Event e=MoverEventOf(m,uid,sub,4);
+  p.sub=sub; p.x=e.a[5]; p.z=e.a[7]; for(int i=0;i<3;++i) p.pos[i]=api->read_f32(m+20+i*4);
+}
+uint32_t MoverByUid(GuestScratch& scratch,uint32_t uid,uint32_t sub) {
+  for(uint32_t sb:{sub,255u}) { scratch.ctx.r3.u64=uid; scratch.ctx.r4.u64=sb; if(scratch.Call(0x824995B0) && scratch.ctx.r3.u32) return scratch.ctx.r3.u32; }
+  return 0;
+}
+void PropsDownTick(GuestScratch& scratch,uint64_t now) {
+  static uint64_t next=0, logged=0; static uint32_t last=0;
+  if(now<next || !share_props || !connected.load()) { if(!connected.load() && !props_down.empty()) props_down.clear(); return; }
+  next=now+100;
+  if(now-logged>10000) {
+    logged=now;
+    if(props_down_told || props_down_put || props_down_up) { char line[180]; std::snprintf(line,sizeof(line),"Props down: %u known round here, told %u, put down here for another game %u, standing again here %u",unsigned(props_down.size()),props_down_told,props_down_put,props_down_up); ProbeLog(line); }
+    props_down_told=props_down_put=props_down_up=0;
+  }
+  // One a time, in turn: 10 a second at most, each every 6 s at most.
+  auto it=props_down.find(last); if(it!=props_down.end()) ++it; if(it==props_down.end()) it=props_down.begin();
+  if(it==props_down.end()) return;
+  last=it->first;
+  PropDown& p=it->second;
+  if(now-p.told<6000) return;
+  p.told=now;
+  const float dx=local_x.load()-p.pos[0], dz=local_z.load()-p.pos[2];
+  const uint32_t m=MoverByUid(scratch,it->first,p.sub);
+  if(m && Readable(m,420) && !(api->read_u8(m+416)&0x80)) { ++props_down_up; props_down.erase(it); return; }   // (its street was loaded anew here)
+  if(dx*dx+dz*dz>140.0f*140.0f) { props_down.erase(it); return; }
+  bool other=false;
+  for(int s=0;s<kSlots && !other;++s) if(const uint32_t av=AvatarObjOf(s)) { const float ax=api->read_f32(av+20)-p.pos[0], az=api->read_f32(av+28)-p.pos[2]; other=ax*ax+az*az<140.0f*140.0f; }
+  if(!other) return;
+  Event e{kEventMover,{it->first,(p.sub&0xFF)|4u<<8|uint32_t(my_slot.load()&15)<<12},0};
+  std::memcpy(&e.a[2],p.pos,12); e.a[5]=p.x; e.a[7]=p.z;
+  QueueEvent(e); ++props_down_told;
+}
 void MoverLooseHook(WmlContext* c,uint8_t* b) {
   const uint32_t m=uint32_t(api->get_r(c,3)), lr=uint32_t(api->get_lr(c));
   uint32_t uid=0, sub=0;
@@ -19459,6 +21251,7 @@ void MoverLooseHook(WmlContext* c,uint8_t* b) {
   if(slot!=int(my_slot.load())) { ++movers_refused; return; }   // (the deciding game's comes)
   original_mover_loose(c,b);
   mover_claims[uid]={slot,now};
+  PropIsDown(m,uid,sub);
   // 2.2.22: told only when another player is within 150 m (the host sent 165
   // events in 10 s for its traffic's knock-overs anywhere).
   { bool near_other=false; for(int s2=0;s2<kSlots && !near_other;++s2) if(const uint32_t av=AvatarObjOf(s2)) { const float dx=api->read_f32(av+20)-api->read_f32(m+20), dz=api->read_f32(av+28)-api->read_f32(m+28); near_other=dx*dx+dz*dz<150.0f*150.0f; }
@@ -19466,7 +21259,160 @@ void MoverLooseHook(WmlContext* c,uint8_t* b) {
   QueueEvent(MoverEventOf(m,uid,sub,1)); ++movers_sent;
   if(mover_tracks.size()<16) mover_tracks.push_back({m,uid,sub,now,now+100,0});
 }
+// "Destroy the lab equipment" (lc01, lc10, vk06a, the barrio stronghold): a
+// level object's script record is at mover+220 (list 0x8370FE88, next +4, name
+// hash +72, the mover +152, on_mover_destroyed's callback +168), its hit
+// points at *(mover+324). 8249DF40 takes the damage and starts the callback
+// once they are gone - in the game of the player who broke it, never in the
+// mission host's, whose mission waited for good. So a mirror tells the mission
+// host, whose own one breaks the same way, or, that room not being loaded
+// there, has its callback started. Each one counts once.
+std::unordered_set<uint32_t> mission_movers_done; uint32_t mission_movers_of=0;   // game thread: broken in this mission (names), the mission's hash
+bool MissionMoverDone(uint32_t name) {   // (true: it had been already)
+  if(const uint32_t hash=MissionHashNow(); hash!=mission_movers_of) { mission_movers_done.clear(); mission_movers_of=hash; }
+  return !mission_movers_done.insert(name).second;
+}
+uint32_t MissionMoverRecord(uint32_t m) {   // (one the running mission waits for, or 0)
+  if(!mission_anyone || !share_missions || !connected.load() || !MissionActive() || !Readable(m,420)) return 0;
+  const uint32_t rec=api->read_u32(m+220), state=api->read_u32(m+324);
+  return Readable(rec,184) && Readable(state,136) && api->read_u32(rec+168)!=0xFFFFFFFFu && int32_t(api->read_u32(state))>0 ? rec : 0;
+}
+void MissionMoverBroken(uint32_t m,uint32_t handle,uint32_t name,uint32_t kind) {   // (after its damage: gone, or without hit points)
+  const bool there=Readable(m,420) && api->read_u32(m+68)==handle && Readable(api->read_u32(m+324),4);
+  if(there && int32_t(api->read_u32(api->read_u32(m+324)))>0) return;
+  if(MissionMoverDone(name)) return;
+  if(!MirrorsMission() || MissionHost()>=kSlots) return;
+  QueueEventTo(Event{kEventMissionMover,{name,MissionHashNow(),kind},0},MissionHost());
+  char line[140]; std::snprintf(line,sizeof(line),"Mission: level object %08X broken here: the mission host (slot %u) is told",name,unsigned(MissionHost())); ProbeLog(line);
+}
+void TakeMissionMover(GuestScratch& scratch,const Event& e,uint32_t avatar,const char* who) {
+  if(!mission_anyone || !share_missions || !IsMissionHost() || !MissionActive() || e.a[1]!=MissionHashNow()) return;
+  const uint32_t head=api->read_u32(0x8370FE88);
+  uint32_t rec=0;
+  for(uint32_t r=head, guard=0;r && guard<1024 && Readable(r,184);++guard) { if(api->read_u32(r+72)==e.a[0]) { rec=r; break; } r=api->read_u32(r+4); if(r==head) break; }
+  char line[200];
+  const uint32_t callback=rec ? api->read_u32(rec+168) : 0xFFFFFFFFu;
+  if(callback==0xFFFFFFFFu) { std::snprintf(line,sizeof(line),"Mission: level object %08X broken by %s: nothing here waits for it",e.a[0],who); ProbeLog(line); return; }
+  const uint32_t m=api->read_u32(rec+152);
+  const bool loaded=Readable(m,420) && api->read_u32(m+72)==3 && api->read_u32(m+220)==rec && Readable(api->read_u32(m+324),136) && api->read_u32(m+216);
+  if((loaded && int32_t(api->read_u32(api->read_u32(m+324)))<=0) || MissionMoverDone(e.a[0])) { std::snprintf(line,sizeof(line),"Mission: level object %08X broken by %s: broken here already",e.a[0],who); ProbeLog(line); return; }
+  bool broken=false;
+  if(loaded) {
+    const uint32_t handle=api->read_u32(m+68), by=avatar ? avatar : api->read_u32(0x8309ABEC);
+    ++replicated_depth;
+    scratch.ctx.r3.u64=m; scratch.ctx.r4.u64=100000; scratch.ctx.r5.u64=e.a[2]<16 ? e.a[2] : 0; scratch.ctx.r6.u64=by; scratch.ctx.r7.u64=0; scratch.ctx.r8.u64=0; scratch.ctx.r9.u64=0;
+    scratch.Call(0x8249DF40);
+    --replicated_depth;
+    broken=!Readable(m,420) || api->read_u32(m+68)!=handle || !Readable(api->read_u32(m+324),4) || int32_t(api->read_u32(api->read_u32(m+324)))<=0;
+  }
+  bool ran=broken;
+  if(!broken) {   // (as 8249DF40 starts it: the thread keeps the entry at +48)
+    const uint32_t entry=0x83131A70u+uint32_t(int32_t(callback)>>16)*20;
+    if(Readable(entry,20)) {
+      scratch.ctx.r3.u64=api->read_u32(entry+12); scratch.ctx.r4.u64=0; scratch.ctx.r5.u64=0; scratch.ctx.r6.u64=0;
+      if(scratch.Call(0x824C0160) && scratch.ctx.r3.u32) { api->write_u32(scratch.ctx.r3.u32+48,entry); ran=true; }
+    }
+  }
+  std::snprintf(line,sizeof(line),"Mission: level object %08X broken by %s: %s",e.a[0],who,broken ? "broken here too, the mission's on_mover_destroyed runs" : ran ? "not loaded here, the mission's on_mover_destroyed runs" : "its on_mover_destroyed couldn't be started"); ProbeLog(line);
+}
+// "Go there" (on_trigger): the game's scan runs a trigger for every player's
+// character in this game's world - another player's too, so its arrival counts
+// while its character is here (130 - 230 m). Farther off nobody arrived: lc01's
+// lab, entered by a joiner while the mission host stood across the city, stayed
+// closed, and its script broke on the equipment shot there (the lab it was in
+// unset: the game closed). A mirror runs the same script with the same triggers:
+// it tells the mission host, which starts the callback for a player it has no
+// character of, as 824E9120 does (action 0: +332 in, +336 out; the arguments
+// "#PLAYER#" and +388). Triggers: list 0x8370FE94, next +264, name hash +280,
+// +284 0x10 off, +286 / +292 how often it may and did. Only callbacks named
+// after the running mission: a level's own ones (a shop, a crib's door) are
+// for the player who is there alone.
+struct PendingTrigger { uint32_t name, mission; uint8_t slot; bool in; uint64_t until; };
+std::vector<PendingTrigger> pending_triggers;            // game thread (mission host)
+std::set<std::pair<uint32_t,uint8_t>> told_triggers;     // game thread (mission host): entered by a player without a character here (name, slot): not a second time once it has one
+uint32_t told_triggers_of=0;
+// No mission runs, or this one has failed: a retry has the same name and starts with everything unbroken and nobody anywhere.
+void MissionTriesReset() { mission_movers_done.clear(); mission_movers_of=0; told_triggers.clear(); told_triggers_of=0; pending_triggers.clear(); }
+std::string GuestText(uint32_t at,unsigned most) { std::string s; for(unsigned i=0;i<most && Readable(at+i,1);++i) { const char ch=char(api->read_u8(at+i)); if(!ch) break; s+=ch; } return s; }
+uint32_t MissionTriggerEntry(uint32_t trigger,bool in) {   // (its callback's entry in 0x83131A70, if it is the running mission's)
+  if(!Readable(trigger,392) || api->read_u32(trigger+328)!=0) return 0;
+  const uint32_t callback=api->read_u32(trigger+(in ? 332 : 336)), mission=api->read_u32(0x82B3106C);
+  if(callback==0xFFFFFFFFu || !Readable(mission,36)) return 0;
+  const uint32_t entry=0x83131A70u+uint32_t(int32_t(callback)>>16)*20;
+  if(!Readable(entry,20)) return 0;
+  std::string name=GuestText(mission+4,31);
+  if(const size_t first=name.find('_'); first!=name.npos) if(const size_t second=name.find('_',first+1); second!=name.npos) name.resize(second);
+  return !name.empty() && GuestText(api->read_u32(entry+12),63).starts_with(name) ? entry : 0;
+}
+WmlGuestFunction original_trigger_run=nullptr;
+void TriggerRunHook(WmlContext* c,uint8_t* b) {
+  const uint32_t trigger=uint32_t(api->get_r(c,3)), who=uint32_t(api->get_r(c,4)); const bool in=(api->get_r(c,5)&0xFF)!=0;
+  if(!mission_anyone || !share_missions || !connected.load() || !MissionActive() || !Readable(trigger,392)) { original_trigger_run(c,b); return; }
+  const uint32_t name=api->read_u32(trigger+280);
+  if(IsMissionHost()) {
+    if(told_triggers_of==MissionHashNow() && !told_triggers.empty()) if(const int s=who!=api->read_u32(0x8309ABEC) && Readable(who,4252) ? AvatarSlotOf(who) : -1; s>=0) {
+      const auto it=told_triggers.find({name,uint8_t(s)});
+      if(it!=told_triggers.end()) { if(in) { api->set_r(c,3,1); return; } told_triggers.erase(it); }
+    }
+    original_trigger_run(c,b);
+    return;
+  }
+  const bool tell=MirrorsMission() && who && who==api->read_u32(0x8309ABEC) && MissionTriggerEntry(trigger,in);
+  original_trigger_run(c,b);
+  if(!tell || !(api->get_r(c,3)&0xFF) || MissionHost()>=kSlots) return;
+  QueueEventTo(Event{kEventMissionTrigger,{name,MissionHashNow(),in ? 1u : 0u},0},MissionHost());
+}
+void TakeMissionTrigger(const Event& e,uint64_t now) {
+  if(!mission_anyone || !share_missions || !IsMissionHost() || !MissionActive() || e.a[1]!=MissionHashNow() || e.origin>=kSlots) return;
+  if(pending_triggers.size()<64) pending_triggers.push_back({e.a[0],e.a[1],uint8_t(e.origin),e.a[2]==1,now+3000});   // (its script may be a step ahead of this one: the trigger gets 3 s to be turned on)
+}
+void MissionTriggersTick(GuestScratch& scratch,uint64_t now) {   // (mission host, every update, and before an event that builds on them)
+  if(pending_triggers.empty()) return;
+  const uint32_t hash=MissionHashNow();
+  if(!hash || hash!=told_triggers_of) { told_triggers.clear(); told_triggers_of=hash; }
+  std::array<bool,kSlots> waits{};   // (one player's in their order)
+  for(auto it=pending_triggers.begin();it!=pending_triggers.end();) {
+    const PendingTrigger p=*it;
+    if(waits[p.slot]) { ++it; continue; }
+    if(p.mission!=hash || !IsMissionHost() || !connected.load()) { it=pending_triggers.erase(it); continue; }
+    const uint32_t avatar=AvatarObjOf(p.slot);
+    if(avatar && !told_triggers.count({p.name,p.slot})) { it=pending_triggers.erase(it); continue; }   // (its character is here: this game's own scan sees it)
+    const uint32_t head=api->read_u32(0x8370FE94);
+    uint32_t trigger=0;
+    for(uint32_t t=head, guard=0;t && guard<4096 && Readable(t,392);++guard) { if(api->read_u32(t+280)==p.name) { trigger=t; break; } t=api->read_u32(t+264); if(t==head) break; }
+    const uint32_t entry=trigger ? MissionTriggerEntry(trigger,p.in) : 0;
+    const bool off=trigger && (api->read_u8(trigger+284)&0x10);
+    if((!entry || (off && p.in)) && now<p.until) { waits[p.slot]=true; ++it; continue; }
+    it=pending_triggers.erase(it);
+    const unsigned most=trigger ? api->read_u8(trigger+286) : 0, times=trigger ? api->read_u8(trigger+292) : 0;
+    char line[200];
+    bool ran=false;
+    if(entry && !(off && p.in) && !(p.in && most && most<=times)) {
+      scratch.ctx.r3.u64=api->read_u32(entry+12); scratch.ctx.r4.u64=0; scratch.ctx.r5.u64=0; scratch.ctx.r6.u64=0;
+      const std::string callback=GuestText(api->read_u32(entry+12),63);
+      if(scratch.Call(0x824C0160) && scratch.ctx.r3.u32) {
+        const uint32_t thread=scratch.ctx.r3.u32;
+        scratch.ctx.r3.u64=api->read_u32(0x8309ABEC);
+        if(scratch.Call(0x824C0030)) { const uint32_t text=scratch.ctx.r3.u32; scratch.ctx.r3.u64=thread; scratch.ctx.r4.u64=text; ran=scratch.Call(0x824C5260); }
+        scratch.ctx.r3.u64=thread; scratch.ctx.r4.u64=api->read_u32(trigger+388); scratch.Call(0x824C5260);
+      }
+      if(p.in) { if(most) api->write_u8(trigger+292,uint8_t(std::min(times+1,255u))); told_triggers.insert({p.name,p.slot}); } else told_triggers.erase({p.name,p.slot});
+      std::snprintf(line,sizeof(line),"Mission: %s %s %08X, far from this player: %s %s",SlotName(p.slot).c_str(),p.in ? "reached" : "left",p.name,callback.c_str(),ran ? "runs" : "couldn't be started");
+    } else std::snprintf(line,sizeof(line),"Mission: %s %s %08X, far from this player: nothing here waits for it (%s)",SlotName(p.slot).c_str(),p.in ? "reached" : "left",p.name,!trigger ? "no such trigger" : !entry ? "no callback" : off ? "turned off" : "used up");
+    static unsigned logged=0; if(logged++<200) ProbeLog(line);
+  }
+}
+void MoverDamage(WmlContext* c,uint8_t* b);
 void MoverDamageHook(WmlContext* c,uint8_t* b) {
+  const uint32_t m=uint32_t(api->get_r(c,3)), kind=uint32_t(api->get_r(c,5)), rec=replicated_depth ? 0 : MissionMoverRecord(m);
+  if(!rec) { MoverDamage(c,b); return; }
+  const uint32_t handle=api->read_u32(m+68), name=api->read_u32(rec+72);
+  // (broken already as far as the mission goes, its room loaded here only now: a second time would count twice)
+  if(mission_movers_of==MissionHashNow() && mission_movers_done.count(name)) { const uint32_t was=api->read_u32(rec+168); api->write_u32(rec+168,0xFFFFFFFFu); MoverDamage(c,b); if(Readable(rec,184) && api->read_u32(rec+72)==name) api->write_u32(rec+168,was); return; }
+  MoverDamage(c,b);
+  MissionMoverBroken(m,handle,name,kind);
+}
+void MoverDamage(WmlContext* c,uint8_t* b) {
   if(!share_props || !connected.load() || replicated_depth || !(world_mode_shared ? world_actions : WorldActionsWith(0)) || world_boom_depth || replaying_proj || explosion_depth) { original_mover_damage(c,b); return; }
   const uint32_t lr=uint32_t(api->get_lr(c));
   int cause=CauseSlot(uint32_t(api->get_r(c,6)));
@@ -19503,6 +21449,19 @@ void MoverTick(uint64_t now) {
 void MoverEvent(GuestScratch& scratch,const Event& e,uint64_t now) {
   if(!share_props) return;
   const uint32_t uid=e.a[0], sub=e.a[1]&0xFF, step=(e.a[1]>>8)&15, from=(e.a[1]>>12)&15;
+  if(step==4) {   // (down in the sender's street, a while ago maybe: PropsDownTick)
+    const uint32_t m=MoverByUid(scratch,uid,sub);
+    if(!m || !Readable(m,420)) return;   // (not loaded here, or gone here too: told again in 6 s)
+    if(!(api->read_u8(m+416)&0x80)) {
+      ++replicated_depth;
+      const uint32_t state=api->read_u32(m+324);
+      if(Readable(state,136)) { api->write_u32(state+4,0); api->write_u32(state+132,api->read_u32(state+132)&0x7FFFFFFFu); }
+      scratch.ctx.r3.u64=m; scratch.ctx.r4.u64=1; scratch.Call(0x82499988);
+      --replicated_depth; ++props_down_put;
+    }
+    PropIsDown(m,uid,sub);
+    return;
+  }
   auto& cl=mover_claims[uid];
   if(cl.slot>=0 && int(from)!=cl.slot && now-cl.at<10000 && !(int(from)<cl.slot && now-cl.at<300)) return;   // (another game decides it)
   cl={int(from),now};
@@ -19523,6 +21482,7 @@ void MoverEvent(GuestScratch& scratch,const Event& e,uint64_t now) {
   // isn't the 36 bytes written (M). Loose here, its own physics from there.
   --replicated_depth;
   ++movers_applied;
+  PropIsDown(m,uid,sub);
 }
 // 82138AE8 (ExplosionHook, before the explosion runs). Host: a prop's death
 // or a car's second explosion near a member goes to the members (each game
@@ -19852,6 +21812,8 @@ void DescribeSeated(uint32_t o,const cw::Entry& e,cw::SeatedRec& r,const float* 
   r.id=e.local; r.car=e.car; r.seat=e.seat; r.team=TeamOf(o); r.weapon=WorldWeapon(o); r.flags=uint8_t(WorldPedFlags(o,e)|cw::kPedSeated);
   if(ext && ref && WorldFireExt(e,o,ref,MonoMs(),*ext)) r.weapon|=cw::kWeaponFire;
 }
+bool PaintThere(const std::vector<uint8_t>& look);
+extern std::unordered_map<uint32_t,uint64_t> unpainted_cars; unsigned late_paints=0;
 // A create (WWC1) with its tail: the name and look of a person (ReadLook,
 // the 8238B0B8 block), the paint of a car (ReadCarLook, CarLookPacket's
 // content: a game call, read once a tick per car whoever it goes to, review
@@ -19869,7 +21831,8 @@ bool WorldCreate(GuestScratch& scratch,cw::Entry& e,const float ref[3],uint64_t 
     if(!v || !DescribeCar(v,e,ref,r)) return false;
     auto [pt,fresh]=paints.try_emplace(e.local);
     if(fresh) pt->second=ReadCarLook(scratch,v);
-    if(pt->second.size()<=cw::kMaxPaint) c.paint=pt->second;
+    if(!PaintThere(pt->second)) { if(unpainted_cars.size()<256) unpainted_cars.try_emplace(e.local,0); }   // (told once it is there)
+    else if(pt->second.size()<=cw::kMaxPaint) c.paint=pt->second;
     for(auto& [k,p]:world_reg.Entries()) if(p.Seated() && p.car==e.local && p.Streams() && c.crew.size()<8) c.crew.push_back(p.local);
     c.first.assign(reinterpret_cast<const uint8_t*>(&r),reinterpret_cast<const uint8_t*>(&r)+sizeof(r));
   } else {
@@ -19921,13 +21884,24 @@ void WorldOwnerMap(bool reliable) {
 // the car was made) was the game's default: the user's mod-menu car showed
 // another colour on the other screen. Its look is shared as a player's car's
 // (ShareCarLook: read every 2 s, kMsgCarLook) and members apply it to the copy.
-bool WorldSharesLook(uint32_t handle) { const cw::Entry* e=world_on ? world_reg.Find(handle) : nullptr; return e && e->kind==cw::kKindScriptCar; }
+// 2026-12-23: any car can be told before its paint is there (its model still loading: the look is 6 bytes with no parts),
+// and stayed the colour each game rolled for it (3 of 15 cars). Those are shared too, until half a minute after it is.
+std::unordered_map<uint32_t,uint64_t> unpainted_cars;   // game thread: handle -> its paint seen since (0: not yet)
+bool PaintThere(const std::vector<uint8_t>& look) { return look.size()>6; }
+bool WorldSharesLook(uint32_t handle) { const cw::Entry* e=world_on ? world_reg.Find(handle) : nullptr; return e && (e->kind==cw::kKindScriptCar || unpainted_cars.count(handle)); }
 void WorldShareLooks(GuestScratch& scratch,uint64_t now) {
   static uint64_t next=0;
   if(now<next) return;
   next=now+1000;
   if(std::none_of(world_members.begin(),world_members.end(),[](const cw::Member& m){ return m.in_area; })) return;
   for(auto& [k,e]:world_reg.Entries()) if(e.kind==cw::kKindScriptCar && e.Streams()) if(const uint32_t v=ResolveVehicle(e.local)) ShareCarLook(scratch,v,now);
+  for(auto it=unpainted_cars.begin();it!=unpainted_cars.end();) {
+    const uint32_t v=ResolveVehicle(it->first);
+    if(!v || (it->second && MsSince(now,it->second)>30000)) { it=unpainted_cars.erase(it); continue; }
+    if(!it->second && PaintThere(ReadCarLook(scratch,v))) { it->second=now; ++late_paints; }
+    if(it->second) ShareCarLook(scratch,v,now);
+    ++it;
+  }
 }
 // ---- Sync checker (2.4), host: the truth near each member ----
 // Research notes/coop-2.3/sync_checker.md. Every 3 s per member in its area
@@ -20543,6 +22517,7 @@ struct WorldCopy {
   uint32_t create_time=0, last_time=0;  // owner clock: the create, the newest record taken
   uint64_t queued_at=0, made_at=0, deadline=0, next_paint=0, next_damage=0, next_write=0, next_seat=0, next_exit=0, next_standin=0, next_look=0;
   unsigned tries=0, exits=0;
+  uint64_t stuck_since=0;   // (a car: standing still at its owner's, held off its place here since)
   float pos[3]{}, rows[9]{1,0,0,0,1,0,0,0,1}, vel[3]{}, ang[3]{}, written[3]{};
   uint8_t damage=0, hp=255;
   bool paint_done=false, standin=false, was_driven=false, was_seated=false, held_logged=false, past_logged=false, waiting_counted=false;
@@ -20687,6 +22662,8 @@ void WorldIndex(WorldCopy& c,uint32_t local) {
   if(local) world_local[local]=cw::MakeKey(c.owner,c.id);
 }
 uint32_t WorldPersonId(uint32_t local,bool seated) { const WorldCopy* c=WorldAt(local); return c && !cw::IsCar(c->kind) && (seated || !c->car) ? c->id : 0; }
+// The slot whose pose carries a car copy of the world stream (its owner sends no records for it then), or -1.
+int WorldCarDriver(uint32_t local) { const WorldCopy* c=WorldAt(local); return c && cw::IsCar(c->kind) && c->driven!=coopnet::kNoSlot ? int(c->driven) : -1; }
 uint32_t WorldCarId(uint32_t local) { const WorldCopy* c=WorldAt(local); return c && cw::IsCar(c->kind) ? c->id : 0; }
 uint8_t WorldCopyOwner(uint32_t local) { const WorldCopy* c=WorldAt(local); return c ? c->owner : coopnet::kNoSlot; }
 uint32_t WorldPersonLocal(uint8_t owner,uint32_t id) { const WorldCopy* c=WorldFind(owner,id); return c && !cw::IsCar(c->kind) ? c->local : 0; }
@@ -20772,6 +22749,53 @@ void QueuePersonEvent(const Event& e,uint32_t handle) {
   for(int s=0;s<kSlots;++s) if(s!=world_slot && world_members[s].in_area && (!pe || pe->offer[s].created)) QueueEventTo(e,uint8_t(s));
 }
 
+// Whom a person aims at. The gun arm and the turn of the upper body follow the target the game's AI gives (820D8168, from
+// its +3716 state); a copy's brain is off, so it had none and shot past whoever its owner's person was shooting at (the
+// user, 2026-12-23). The owner tells it on a change and every 2 s; 820D8168 answers with that player or person here.
+bool share_aims=true;   // mod.ini people_aim = 1
+unsigned aims_told=0, aims_answered=0;
+void ShareAims(GuestScratch& scratch,uint64_t now) {
+  static uint64_t next=0;
+  struct Told { uint32_t a1=0, a2=0; uint64_t at=0; };
+  static std::unordered_map<uint32_t,Told> told;
+  if(!share_aims || !OwnsWorld() || now<next) return;
+  next=now+100;
+  if(told.size()>512) told.clear();
+  const uint32_t player=api->read_u32(0x8309ABEC);
+  struct Who { uint32_t handle, obj; };
+  std::vector<Who> who;
+  for(auto& [k,en]:world_reg.Entries()) if(!cw::IsCar(en.kind) && en.Streams()) if(const uint32_t o=ResolveHuman(en.local)) if((api->read_u32(o+216)&0x4000) && api->read_f32(o+1912)>0.0f) who.push_back({en.local,o});
+  for(const Who& w:who) {
+    uint32_t t=0;
+    if(HandWeapon(w.obj)>=0 && !api->read_u32(w.obj+780)) { scratch.ctx.r3.u64=w.obj; if(scratch.Call(0x820D8168)) t=scratch.ctx.r3.u32; }
+    uint32_t a1=0, a2=0;
+    if(t && Readable(t,4252) && api->read_u32(t+72)==1) {
+      if(t==player) a1=2;
+      else if(const int s=AvatarSlotOf(t); s>=0) { a1=3; a2=uint32_t(s); }
+      else if(const PersonNet n=NetOfPerson(api->read_u32(t+68)); n.owner<kSlots) { a1=4|uint32_t(coopworld::TagOrigin(n.tag))<<4; a2=n.handle; }
+    }
+    Told& p=told[w.handle];
+    if(p.a1==a1 && p.a2==a2 && (!a1 || MsSince(now,p.at)<2000)) continue;
+    const PersonNet n=NetOfPerson(w.handle);
+    if(n.owner>=kSlots) continue;
+    p=Told{a1,a2,now};
+    QueuePersonEvent(Event{kEventPedAim,{n.handle,a1|coopworld::ShortBits(n.tag),a2},0},w.handle); ++aims_told;
+  }
+}
+SharedPed* WorldPedOf(uint32_t handle);   // (a copy's, by its handle here)
+WmlGuestFunction original_ai_target=nullptr;
+void AiTargetHook(WmlContext* c,uint8_t* b) {
+  const uint32_t h=uint32_t(api->get_r(c,3));
+  if(share_aims && connected.load() && WorldViews() && Readable(h,4252)) if(const SharedPed* sp=WorldPedOf(api->read_u32(h+68)); sp && sp->aim_told && MonoMs()-sp->aim_told<6000) {
+    uint32_t t=0;
+    if(sp->aim_kind==2) t=AvatarObjOf(sp->aim_from);
+    else if(sp->aim_kind==3) t=int(sp->aim_at)==my_slot.load() ? api->read_u32(0x8309ABEC) : AvatarObjOf(int(sp->aim_at&15));
+    else if(sp->aim_kind==4) t=ResolveHuman(NetPersonLocal(sp->aim_at,coopworld::OriginTag(sp->aim_origin),false,coopnet::kNoSlot));
+    if(t && Readable(t,4252)) { api->set_r(c,3,t); ++aims_answered; return; }
+    api->set_r(c,3,0); return;
+  }
+  original_ai_target(c,b);
+}
 void WorldEye(float out[3]) {
   for(int i=0;i<3;++i) out[i]=api->read_f32(0x827D9778+44+i*4);
   if(!std::isfinite(out[0]) || !std::isfinite(out[1]) || !std::isfinite(out[2])) { out[0]=local_x.load(); out[1]=local_y.load(); out[2]=local_z.load(); }
@@ -20779,9 +22803,9 @@ void WorldEye(float out[3]) {
 float WorldDist(const float* a,const float* b) { const float dx=a[0]-b[0], dy=a[1]-b[1], dz=a[2]-b[2]; return std::sqrt(dx*dx+dy*dy+dz*dz); }
 // The pools (spec 3.6/27).
 unsigned WorldCarCap() { return 32-unsigned(std::min(26,1+std::max(0,player_count.load()-1)+4)); }
-unsigned WorldPeopleCap() { return 56; }
+unsigned WorldPeopleCap() { return 56+ExtraPeople(); }
 int WorldCarRoom() { return 30-int(api->read_u32(0x83710238)); }      // the vehicle pool (count 0x83710238 of 32), 2 spare
-int WorldPeopleRoom() { return 67-int(api->read_u32(0x8309ABAC)); }   // the humans (0x8309ABAC of 75), 8 spare
+int WorldPeopleRoom() { return std::min(67+int(ExtraPeople())-int(api->read_u32(0x8309ABAC)),AnimSlotsFree()-kAnimSlotsKept); }   // the humans (0x8309ABAC of 75), 8 spare; (three players and more) and the animation instances
 // 2.4: the people group's slots the host's people can have here: the live
 // level-0 quota (QuotaAfterRebuild; 2.2-2.3 assumed 11 of 12, while the
 // game's table left level 0 6-8) less its slots held by player bodies and this
@@ -20789,7 +22813,7 @@ int WorldPeopleRoom() { return 67-int(api->read_u32(0x8309ABAC)); }   // the hum
 // person whose model can't fit is declined (the host holds that id back 3-30
 // s) instead of made, waited for 8 s and destroyed after 20 (research
 // shared_model_budget.md 4.3).
-unsigned WorldModelSlots() { return PeopleLevel0() ? std::clamp<uint32_t>(quota_level0_live>model_own0 ? quota_level0_live-model_own0 : 0,4,11) : 11; }   // (people_level0 = 0: asked at the top level, 11 as before)
+unsigned WorldModelSlots() { return PeopleLevel0() ? std::clamp<uint32_t>(quota_level0_live>model_own0 ? quota_level0_live-model_own0 : 0,4,std::max(12u,api->read_u32(0x83E876B0u))-1) : std::max(12u,api->read_u32(0x83E876B0u))-1; }   // (people_level0 = 0: asked at the top level, 11 as before)
 // A person's model is loaded here (the people group's request for it holds its data).
 bool WorldModelLoaded(uint16_t model) { const uint32_t e=FindStreamEntry(model); return e && api->read_u32(e)!=0; }
 // The copies' distinct people models (2.2.17: a stand-in's real model too).
@@ -21105,6 +23129,7 @@ bool WorldAdoptCar(WorldCopy& c,uint64_t now) {
 constexpr float kTwinRadiusM=25.0f;
 struct MissionCarPair { uint32_t own=0, host_id=0; uint64_t lost_since=0; bool retired=false, player=false; };
 std::vector<MissionCarPair> mission_car_pairs;              // member, game thread
+uint32_t MissionCarHostId(uint32_t own) { for(const MissionCarPair& p:mission_car_pairs) if(p.own==own) return p.host_id; return 0; }
 std::unordered_set<uint32_t> mission_cars_let_go;           // member: own ones this player took (not hidden again this mission)
 std::unordered_map<uint32_t,uint64_t> host_mission_car_ids;  // member: the host's id -> when it was last listed
 struct FirstSeen { float pos[3]{}; };
@@ -21266,11 +23291,295 @@ void SetCarHidden(GuestScratch& scratch,uint32_t handle,bool hide) {
   }
   if(hide) CarUnsolid(scratch,handle);
 }
+// (mission_cars = 1) A mission's car stands in this game a moment before the
+// mission host's arrives and takes its place. A player quick enough got into
+// the own copy, which is then let go: the mission host's car stays empty, its
+// game makes a second one for the player, and the mission never sees anyone in
+// its car (test of 2026-12-23: the car made again every 2 s). So while the
+// mission host streams its cars, no getting in where an own mission car not
+// paired yet is in reach: at most 6 s from the first try, for one that never comes.
+// And the own one is out of sight (and of the collisions) from the start, not
+// only once the mission host's stands here: with both on one spot the game took
+// the mission host's away again for up to 15 s. Shown again after 20 s without
+// one to pair it with.
+std::unordered_map<uint32_t,uint64_t> twin_held, twin_early;   // own mission cars: held for since, hidden ahead of their pair since
+bool TwinPaired(uint32_t own);
+void HideTwinsEarly(GuestScratch& scratch,uint64_t now) {
+  const bool stream=mirror_mission && share_mission_cars && host_mission_cars_stream && MsSince(now,host_mission_cars_at)<=5000 && (world_mode_shared || WorldShown());   // (only where the mission host's cars show)
+  if(stream) for(uint32_t h:own_mission_cars) {
+    const uint32_t v=ResolveVehicle(h);
+    if(!v || CarHidden(v) || twin_early.count(h) || IsSharedCarHandle(h) || mission_cars_let_go.count(h) || TwinPaired(h) || PlayerSitsIn(h) || ShownOccupant(v)) continue;
+    SetCarHidden(scratch,h,true); twin_early[h]=now;
+    static unsigned logged=0;
+    if(logged++<20) { char line[160]; std::snprintf(line,sizeof(line),"Mission cars: this game's own mission vehicle %08X hidden at once, the mission host's comes in its place",h); ProbeLog(line); }
+  }
+  for(auto it=twin_early.begin();it!=twin_early.end();) {
+    if(!ResolveVehicle(it->first)) { it=twin_early.erase(it); continue; }
+    if(TwinPaired(it->first)) { it->second=0; ++it; continue; }   // (its pair keeps it hidden from here on, and shows it)
+    if(stream && MsSince(now,it->second)<20000) { ++it; continue; }
+    if(it->second) {
+      SetCarHidden(scratch,it->first,false);
+      char line[160]; std::snprintf(line,sizeof(line),"Mission cars: this game's own mission vehicle %08X shown again: %s",it->first,stream ? "none of the mission host's came in its place in 20 s" : "the mission host's cars don't stream any more"); ProbeLog(line);
+      it->second=0;
+    }
+    if(stream) ++it; else it=twin_early.erase(it);   // (0: not hidden ahead a second time in this mission)
+  }
+}
+bool OwnTwinInReach(uint32_t player,uint32_t asked,uint64_t now) {   // (asked: the car, 0 the nearest)
+  if(!mirror_mission || !share_mission_cars || !host_mission_cars_stream || own_mission_cars.empty()) return false;
+  uint32_t nearest=asked;
+  if(!nearest) {
+    float best=8.0f;
+    for(uint32_t i=0;i<4096;++i) {
+      const uint32_t v=api->read_u32(kObjectTable+12+i*16);
+      if(!v || !Readable(v,kVehicleSize) || api->read_u32(v+72)!=5 || (api->read_u32(v+68)&0xffff)!=i) continue;
+      const float dx=api->read_f32(v+20)-api->read_f32(player+20), dy=api->read_f32(v+24)-api->read_f32(player+24), dz=api->read_f32(v+28)-api->read_f32(player+28);
+      if(const float d=std::sqrt(dx*dx+dy*dy+dz*dz)+(CarHidden(v) ? 1.0f : 0.0f); d<best) { best=d; nearest=v; }   // (one that shows, at the same spot, comes first)
+    }
+  }
+  if(!mirror_mission || !share_mission_cars || !host_mission_cars_stream || MsSince(now,host_mission_cars_at)>5000 || !Readable(player,400)) return false;
+  for(uint32_t h:own_mission_cars) {
+    const uint32_t v=ResolveVehicle(h);
+    const auto early=twin_early.find(h);
+    const bool ahead=early!=twin_early.end() && early->second && !TwinPaired(h);
+    if(!v || (CarHidden(v) && !ahead) || IsSharedCarHandle(h) || mission_cars_let_go.count(h)) continue;
+    if(v!=nearest) continue;
+    if(ahead) return true;
+    if(twin_held.size()>64) twin_held.clear();
+    const uint64_t first=twin_held.try_emplace(h,now).first->second;
+    if(MsSince(now,first)<6000) return true;
+  }
+  return false;
+}
+bool TwinPaired(uint32_t own) { return std::any_of(mission_car_pairs.begin(),mission_car_pairs.end(),[&](const MissionCarPair& p){ return p.own==own; }); }
+// The game's explanations ("... Press START to continue", an activity's first one) wait for the button however long it
+// takes, and the mission host's script with them: one player away from the keys and nobody goes on. With other players in
+// the session each page goes on by itself after mod.ini explanation_seconds (0: waits, as alone). 82223610 runs their
+// queue: head *0x82B8BE88, +12 = 3 on screen, and on START 822230B8(head), the next page or the end.
+unsigned explanation_seconds=12;
+void ExplanationTick(GuestScratch& scratch,uint64_t now) {
+  static uint32_t shown=0, page=0; static uint64_t since=0;
+  const uint32_t head=api->read_u32(0x82B8BE88);
+  if(!explanation_seconds || !connected.load() || !Readable(head,32) || api->read_u32(head+12)!=3) { shown=0; return; }
+  if(const uint32_t p=api->read_u32(head+16); head!=shown || p!=page) { shown=head; page=p; since=now; return; }
+  if(MsSince(now,since)<uint64_t(explanation_seconds)*1000) return;
+  since=now;
+  static unsigned logged=0;
+  if(logged++<20) { char line[120]; std::snprintf(line,sizeof(line),"Explanation on screen for %u s: goes on by itself (page %d)",explanation_seconds,int32_t(page)); ProbeLog(line); }
+  scratch.ctx.r3.u64=head; scratch.Call(0x822230B8);
+}
+// A scene takes the player out of the world (+120: 0x04000000 off, 0x20000000 on) and its end puts it back. After a
+// mirrored activity's scene ended by the mission host's, that end never came: this player stayed unseen and couldn't
+// move, for the rest of the session (Insurance Fraud, test of 2026-12-23). Back in after 4 s without a scene.
+void OwnPlayerBackTick(GuestScratch& scratch,uint32_t player,uint64_t now) {
+  static uint64_t since=0;
+  if(!connected.load() || !Readable(player,4252) || CutscenePlaying() || (api->read_u32(player+120)&0x04000000u) || ResolveVehicle(api->read_u32(player+2496)) || !(api->read_f32(player+1912)>0.0f)) { since=0; return; }
+  if(!since) { since=now; return; }
+  if(MsSince(now,since)<4000) return;
+  since=now;
+  const uint32_t before=api->read_u32(player+120);
+  api->write_u32(player+120,before&~0x28000000u);
+  scratch.ctx.r3.u64=player; scratch.ctx.r4.u64=1; scratch.Call(0x823FECE8);
+  static unsigned logged=0;
+  if(logged++<20) { char line[160]; std::snprintf(line,sizeof(line),"This player was out of the world with no scene on (+120 %08X, +216 %08X): put back, now %08X",before,api->read_u32(player+216),api->read_u32(player+120)); ProbeLog(line); }
+}
+// This player fallen through the ground (moved somewhere the ground wasn't loaded yet): it stood 78 m down for over a
+// minute, until the mission ended (WR02, the Mac, 2026-12-23). Stilwater has nothing under -45 m. Back to the last spot it
+// stood on, or beside another player when that is nearer to where it fell.
+void OwnPlayerSunkTick(GuestScratch& scratch,uint32_t player,uint64_t now) {
+  static float good[3]{}, to[3]{}; static uint64_t next=0, low_since=0, hold_until=0, back_at=0; static bool have=false; static unsigned still=0, times=0;
+  if(!connected.load() || !Readable(player,4252) || CutscenePlaying() || ResolveVehicle(api->read_u32(player+2496)) || !(api->read_f32(player+1912)>0.0f) || !(api->read_u32(player+120)&0x04000000u)) { low_since=0; hold_until=0; still=0; return; }
+  auto put=[&]() {
+    const uint32_t pos=scratch.data()+1300, matrix=scratch.data()+1316, none=scratch.data()+1360;
+    for(unsigned i=0;i<3;++i) { api->write_f32(pos+i*4,to[i]); api->write_f32(none+i*4,0.0f); }
+    api->write_f32(pos+12,0); api->write_f32(none+12,0);
+    for(unsigned i=0;i<9;++i) api->write_f32(matrix+i*4,api->read_f32(player+32+i*4));
+    StopFalling(player);
+    return MoveHuman(scratch,player,pos,matrix,none,true);
+  };
+  // Held at the place it was put back to, in every update: the ground there may take a while yet (put back once, it fell
+  // again every 4 s; and 1.6 m too low it would have been under the ground when that came).
+  if(now<hold_until) {
+    const float dx=to[0]-api->read_f32(player+20), dz=to[2]-api->read_f32(player+28);
+    if(dx*dx+dz*dz>3.0f*3.0f) hold_until=0;   // (moved by something else, or walking: there is ground)
+    else if(api->read_f32(player+24)<to[1]-0.8f) put();
+    return;
+  }
+  if(now<next) return;
+  next=now+500;
+  const float y=api->read_f32(player+24);
+  if(y>-30.0f) {
+    static float last[3]{};
+    low_since=0;
+    float m=0; for(int i=0;i<3;++i) { const float d=api->read_f32(player+20+i*4)-last[i]; m+=i==1 ? d*d*100.0f : 0.0f; last[i]=api->read_f32(player+20+i*4); }
+    still=m<0.25f && api->read_u32(player+516)<=1 ? still+1 : 0;   // (its height the same for 2.5 s: it stands on something)
+    if(still>=5) { std::memcpy(good,last,sizeof(good)); have=true; if(MsSince(now,back_at)>20000) times=0; }
+    return;
+  }
+  still=0;
+  if(y>-45.0f) return;
+  if(!low_since) { low_since=now; return; }
+  if(MsSince(now,low_since)<1000) return;
+  low_since=0;
+  // Beside another player who stands within 300 m (its height is right), else to where this one stood last.
+  const char* where=nullptr; float best=300.0f*300.0f;
+  for(int s=0;s<kSlots;++s) if(PlayerPose q; s!=my_slot.load() && RemotePoseOf(s,q) && q.pos[1]>-30.0f && q.vehicle<0) {
+    const float dx=q.pos[0]-api->read_f32(player+20), dz=q.pos[2]-api->read_f32(player+28);
+    if(dx*dx+dz*dz<best) { best=dx*dx+dz*dz; for(int i=0;i<3;++i) to[i]=q.pos[i]+(i==0 ? 1.0f : i==1 ? 0.4f : 0.0f); where="beside another player"; }
+  }
+  if((!where || times>=3) && have) { std::memcpy(to,good,sizeof(to)); to[1]+=0.3f; where="to where it stood last"; }   // (the third time still nothing to stand on: away from there)
+  if(!where) return;
+  const bool ok=put();
+  hold_until=now+std::min<uint64_t>(15000,3000ull<<std::min(times,3u)); back_at=now; ++times;
+  static unsigned logged=0;
+  if(logged++<20) { char line[220]; std::snprintf(line,sizeof(line),"This player had fallen under the city (%.0f m): %s %s (%.0f %.1f %.0f), held there up to %u s until there is ground",y,ok ? "back" : "not moved",where,to[0],to[1],to[2],unsigned((hold_until-now)/1000)); ProbeLog(line); }
+}
+// A seat stays booked for a player's character taken out of it, and is refused to everybody (14 s, test of 2026-12-23).
+void SeatUnbook(uint32_t car,uint32_t seat) {
+  const uint32_t handle=api->read_u32(car+68);
+  for(uint32_t o : {52316u,52320u}) {
+    const uint32_t s=car+seat*108+o, booked=api->read_u32(s);
+    if(!booked || !IsAvatarHandle(booked)) continue;
+    const uint32_t a=ResolveHuman(booked);
+    if(!a || api->read_u32(a+2496)!=handle) api->write_u32(s,0);
+  }
+}
+// This game's own player straight into a passenger seat, as a mission's script asks for it: the request's last flag off (on,
+// as SeatInVehicle has it, the seat is refused while anybody holds the wheel), and out of the car first when in it.
+bool SeatOwnPlayer(GuestScratch& scratch,uint32_t player,uint32_t car,uint32_t seat) {
+  static const uint8_t direct[12]={1,0,0,1,0,0,1,1,0,0,0,0};
+  const uint32_t r=scratch.data()+1800, handle=api->read_u32(car+68);
+  ++replicated_depth;
+  if(api->read_u32(player+2496)) LeaveCarNow(scratch,player);
+  api->write_u32(r,player); api->write_u32(r+4,car); api->write_u32(r+8,3); api->write_u32(r+12,seat);
+  for(unsigned i=0;i<12;++i) api->write_u8(r+16+i,direct[i]);
+  scratch.ctx.r3.u64=r;
+  const bool ok=scratch.Call(0x8257B2C0) && api->read_u32(player+2496)==handle;
+  --replicated_depth;
+  return ok;
+}
+// Demolition Derby gives a car to the mission host's player only: the others stood in the arena on foot. Each gets one of
+// its own, of the mission host's model, beside where this player stands, once the mission host sits in its car.
+void DerbyTick(GuestScratch& scratch,uint32_t player,uint64_t now) {
+  static uint32_t given_for=0; static uint64_t next=0; static unsigned tries=0;
+  if(!mission_anyone || !mirror_mission || !MissionNamed("derby")) { given_for=0; tries=0; return; }
+  if(given_for || now<next || !Readable(player,4252) || CutscenePlaying()) return;
+  next=now+1000;
+  if(ResolveVehicle(api->read_u32(player+2496))) { given_for=1; return; }
+  PlayerPose q; const int h=MissionHost(), me=my_slot.load();
+  if(h<0 || h>=kSlots || !RemotePoseOf(h,q) || q.vehicle<0 || !(q.flags&0x10) || q.seat!=0 || !(api->read_u32(player+120)&0x04000000u)) return;
+  const float dx=api->read_f32(player+20)-q.vpos[0], dz=api->read_f32(player+28)-q.vpos[2];
+  if(dx*dx+dz*dz>200.0f*200.0f) return;   // (brought to the arena first)
+  // Beside the mission host's car, 5 m a slot along its right row, the way it faces.
+  const float side=(me&1 ? 1.0f : -1.0f)*5.0f*float((me+1)/2);
+  float at[3]; for(int i=0;i<3;++i) at[i]=q.vpos[i]+q.vrows[i]*side+(i==1 ? 0.3f : 0.0f);
+  const uint32_t made=CreateVehicle(scratch,q.vehicle,at,q.vrows), car=ResolveVehicle(made);
+  if(car) personal_cars[made]=now;
+  const bool ok=car && SeatOwnPlayer(scratch,player,car,0);
+  char line[160]; std::snprintf(line,sizeof(line),"Derby: a car of this player's own (type %d, %08X), %s",q.vehicle,made,ok ? "at its wheel" : car ? "not seated" : "not made"); ProbeLog(line);
+  if(ok || ++tries>=5) given_for=1;
+}
+// (shared_seat_since) Into the mission host's car, in the mission host's seat, once both are here; given up after a minute.
+// 82538B90 / 823FECE8 put nothing into the world while a cutscene runs (0x8370D991) but the scene's own cars, and its end
+// puts back only what it took out: a copy made meanwhile stayed out of the world for good. LC04's truck stood unseen
+// beside the joiners, the mission host in it (test of 2026-12-23). In once the scene is over for a second and a half.
+unsigned cars_brought_in=0;
+uint32_t shared_left_car=0; uint64_t shared_left_at=0;   // the shared seat's car this player was last out of, when
+void CarsBackTick(GuestScratch& scratch,uint32_t player,uint64_t now) {
+  static uint64_t next=0, scene_at=0;
+  if(CutscenePlaying() || api->read_u8(0x8370D991)) scene_at=now;
+  if(now<next || !connected.load() || !Readable(player,400) || MsSince(now,scene_at)<1500) return;
+  next=now+500;
+  auto look=[&](uint32_t handle,const char* what) {
+    const uint32_t v=ResolveVehicle(handle);
+    if(!v || (api->read_u32(v+120)&0x0C000000u)) return;   // (in it, or hidden on purpose)
+    const float dx=api->read_f32(v+20)-api->read_f32(player+20), dy=api->read_f32(v+24)-api->read_f32(player+24), dz=api->read_f32(v+28)-api->read_f32(player+28);
+    if(!(dx*dx+dy*dy+dz*dz<100.0f*100.0f)) return;
+    const uint32_t before=api->read_u32(v+120);
+    ++replicated_depth; scratch.ctx.r3.u64=handle; scratch.ctx.r4.u64=1; scratch.Call(0x82538B90); --replicated_depth;
+    ++cars_brought_in;
+    if(handle==shared_left_car && MsSince(now,shared_left_at)<8000 && mirror_mission && MissionActive() && !api->read_u32(player+2496)) {   // (put out with it, not got out: in again)
+      shared_left_car=0; shared_seat_since=now; shared_seat_next=now+300;
+      ProbeLog("Mission: this player was put out as the car left the world: into it again");
+    }
+    static unsigned logged=0;
+    if(logged++<30) { char line[180]; std::snprintf(line,sizeof(line),"Car %08X (%s) wasn't in the world here with no scene on (+120 %08X): brought in, now %08X (%u so far)",handle,what,before,api->read_u32(v+120),cars_brought_in); ProbeLog(line); }
+  };
+  if(const uint32_t mine=api->read_u32(player+2496)) look(mine,"this player's own");
+  for(const Remote& r:remotes) if(r.avatar) {   // (other players' characters, made or taken out meanwhile)
+    const uint32_t o=ResolveHuman(r.avatar);
+    if(!o || !(api->read_u32(o+216)&0x4000) || (api->read_u32(o+120)&0x0C000000u) || ResolveVehicle(api->read_u32(o+2496))) continue;
+    const float dx=api->read_f32(o+20)-api->read_f32(player+20), dz=api->read_f32(o+28)-api->read_f32(player+28);
+    if(!(dx*dx+dz*dz<100.0f*100.0f)) continue;
+    const uint32_t before=api->read_u32(o+120);
+    ++replicated_depth; scratch.ctx.r3.u64=o; scratch.ctx.r4.u64=1; scratch.Call(0x823FECE8); --replicated_depth;
+    static unsigned logged=0;
+    if(logged++<20) { char line[180]; std::snprintf(line,sizeof(line),"%s's character %08X wasn't in the world here with no scene on (+120 %08X): brought in, now %08X",r.tag,r.avatar,before,api->read_u32(o+120)); ProbeLog(line); }
+  }
+  std::vector<uint32_t> cars;
+  for(auto& [k,c]:world_copies) if(cw::IsCar(c.kind) && c.state==kCopyMade && c.local) cars.push_back(c.local);
+  for(uint32_t h:cars) look(h,"a copy");
+  cars.clear();
+  for(auto& [k,c]:car_copies) if(c.local) cars.push_back(c.local);
+  for(uint32_t h:cars) look(h,"a player's");
+}
+void SharedSeatTick(GuestScratch& scratch,uint32_t player,uint64_t now) {
+  // The activity's script switches the controls off (0x827D7B30 = 0) while it seats its player. One who came out of the van
+  // stood in the street without them for minutes (2026-12-24): on foot, no scene, for 4 s: on again.
+  {
+    static uint64_t off_since=0;
+    const uint32_t act=api->read_u32(0x82B23B2C), st=Readable(act,48) ? api->read_u32(act+12) : 0;
+    const uint32_t type=Readable(st,8) ? api->read_u32(st) : 0;
+    const bool stuck=mirror_mission && MissionActive() && (type==kTrafficking || type==kEscort) && Readable(player,4252) && !api->read_u32(player+2496) && !CutscenePlaying() &&
+      !api->read_u8(0x8370D991) && !api->read_u32(0x827D7B30);
+    if(!stuck) off_since=0; else if(!off_since) off_since=now;
+    if(off_since && MsSince(now,off_since)>4000) {
+      off_since=0; scratch.Call(0x824D92F0);
+      ProbeLog("Mission: this player stood on foot with the controls off for 4 s: on again");
+    }
+  }
+  if(shared_ride_car && MsSince(now,shared_ride_at)>5000 && (!MissionActive() || !Readable(player,4252) || api->read_u32(player+2496)!=shared_ride_car)) {
+    shared_left_car=shared_ride_car; shared_left_at=now; shared_ride_car=0;
+    // Out without having asked, standing, the mission still on: into it again (four times a minute at most).
+    static uint64_t from=0; static unsigned times=0;
+    if(MsSince(now,from)>60000) { from=now; times=0; }
+    if(mirror_mission && MissionActive() && Readable(player,4252) && !api->read_u32(player+2496) && MsSince(now,own_exit_asked)>5000 && times<4) {
+      ++times; shared_left_car=0; shared_seat_since=now; shared_seat_next=now+700;
+      ProbeLog("Mission: this player came out of the mission host's car without asking: into it again");
+    }
+  }
+  if(!shared_seat_since) return;
+  if(!mirror_mission || !MissionActive() || MsSince(now,shared_seat_since)>60000) {
+    if(MissionActive()) ProbeLog("Mission: the mission host's car didn't come within a minute: this player stays on foot");
+    shared_seat_since=0; return;
+  }
+  if(now<shared_seat_next || !Readable(player,4252)) return;
+  shared_seat_next=now+500;
+  if(PersonDead(player) || api->read_u32(player+516)==8 || CutscenePlaying()) return;   // (dead, lying or in a scene: later)
+  PlayerPose q; const int h=MissionHost();
+  if(h<0 || h>=kSlots || !RemotePoseOf(h,q) || q.vehicle<0 || !(q.flags&0x10) || q.seat<1) return;
+  // Left behind (the van isn't even known here then): brought beside the mission host first (UpdateMissionFollow).
+  const float hx=q.vpos[0]-api->read_f32(player+20), hz=q.vpos[2]-api->read_f32(player+28);
+  if(hx*hx+hz*hz>100.0f*100.0f && MsSince(now,shared_seat_since)>1500 && !api->read_u32(player+2496)) ride_catch_up=true;
+  const uint32_t target=FindCar(q.vowner,q.vid);
+  if(!target) return;
+  const float dx=api->read_f32(target+20)-api->read_f32(player+20), dz=api->read_f32(target+28)-api->read_f32(player+28);
+  if(dx*dx+dz*dz>120.0f*120.0f || !(api->read_u32(target+120)&0x04000000u)) return;   // (brought beside the mission host first; the car in the world)
+  const uint32_t handle=api->read_u32(target+68);
+  if(const uint32_t in=api->read_u32(player+2496); in && in!=handle && MsSince(now,shared_seat_since)>5000) { shared_seat_since=0; return; }   // (got into another car meanwhile: left alone)
+  if(const uint32_t occ=SeatedIn(handle,q.seat)) if(IsAvatarHandle(occ)) { ++replicated_depth; LeaveCarNow(scratch,ResolveHuman(occ)); --replicated_depth; }
+  SeatUnbook(target,q.seat);
+  const bool ok=SeatOwnPlayer(scratch,player,target,q.seat);
+  static unsigned logged=0;
+  if(ok || logged++<10) { char line[140]; std::snprintf(line,sizeof(line),"Mission: %s in the mission host's car %08X, seat %u",ok ? "this player sits" : "not yet",handle,q.seat); ProbeLog(line); }
+  if(ok) { shared_seat_since=0; shared_ride_car=handle; shared_ride_at=now; }
+  else if(logged<=3) LogSeatRefusal("This player",player,target,q.seat);
+}
 // Member, every update (connected, not hosting).
 void UpdateMissionCars(GuestScratch& scratch,uint32_t player,uint64_t now) {
   if(!share_missions) return;
   static uint64_t next_ack=0, next_scan=0, next_log=0, next_solid=0;
-  if(share_mission_cars && now>=next_ack) { next_ack=now+2000; if(MissionHost()<kSlots) QueueEventTo(Event{kEventMissionCarsOn,{1},0},MissionHost()); }
+  if((share_mission_cars || share_player_mission_cars) && now>=next_ack) { next_ack=now+2000; if(MissionHost()<kSlots) QueueEventTo(Event{kEventMissionCarsOn,{1},0},MissionHost()); }
   for(auto it=host_mission_car_ids.begin();it!=host_mission_car_ids.end();) it=now-it->second>2500 ? host_mission_car_ids.erase(it) : std::next(it);
   if(!MissionActive()) own_mission_cars.clear();
   if(mirror_mission && now>=next_scan) {   // (the mission groups' vehicle records: cars made before this game's hook saw them)
@@ -21285,6 +23594,7 @@ void UpdateMissionCars(GuestScratch& scratch,uint32_t player,uint64_t now) {
     }
     for(auto it=own_mission_cars.begin();it!=own_mission_cars.end();) it=ResolveVehicle(*it) ? std::next(it) : own_mission_cars.erase(it);
   }
+  if(mirror_mission) for(const auto& [h,at]:twin_early) if(at) CarUnsolid(scratch,h);   // (hidden ahead before it had a body: out of the collisions in the update it gets one, or it pushes the mission host's, made on the same spot, into the road)
   if(now>=next_solid) {   // (3.0, hidden_cars_ghost = 1:this game's own mission vehicles its mirrored script keeps hidden, and the ones hidden here for the host's)
     next_solid=now+1000;
     if(mirror_mission) { for(uint32_t h:own_mission_cars) CarUnsolid(scratch,h); for(const MissionCarPair& p:mission_car_pairs) CarUnsolid(scratch,p.own); }
@@ -21316,8 +23626,10 @@ void UpdateMissionCars(GuestScratch& scratch,uint32_t player,uint64_t now) {
       mission_car_pairs.clear();
     }
     mission_cars_let_go.clear();
+    HideTwinsEarly(scratch,now);   // (the ones hidden ahead shown again)
     return;
   }
+  HideTwinsEarly(scratch,now);
   const uint32_t own_car=Readable(player,4252) ? api->read_u32(player+2496) : 0;
   static uint64_t scene_until=0;   // (a cutscene and 1 s after: the mirror shows this game's hidden mission characters for it)
   if(CutscenePlaying()) scene_until=now+1000;
@@ -21361,7 +23673,8 @@ void UpdateMissionCars(GuestScratch& scratch,uint32_t player,uint64_t now) {
       if(h==own_car || mission_cars_let_go.count(h) || IsSharedCarHandle(h) || PlayerSitsIn(h)) continue;
       if(std::any_of(mission_car_pairs.begin(),mission_car_pairs.end(),[&](const MissionCarPair& p){ return p.own==h; })) continue;
       const uint32_t v=ResolveVehicle(h);
-      if(!v || CarHidden(v) || (ShownOccupant(v) && !share_crew_mission_cars)) continue;   // (one its script hid stays its script's; one with a shown driver stays, unless its people are hidden with it: mission_crew_cars)
+      const auto early=twin_early.find(h);
+      if(!v || (CarHidden(v) && !(early!=twin_early.end() && early->second)) || (ShownOccupant(v) && !share_crew_mission_cars)) continue;   // (one its script hid stays its script's; one with a shown driver stays, unless its people are hidden with it: mission_crew_cars)
       cw::TwinCand t; t.model=VehicleType(v); for(int i=0;i<3;++i) t.pos[i]=api->read_f32(v+20+i*4);
       handles.push_back(h); cands.push_back(t);
     }
@@ -21389,6 +23702,8 @@ void MissionCarsEnd(GuestScratch& scratch) {
     mission_car_pairs.clear();
   }
   ShowTwinCrew(scratch,0);
+  for(const auto& [h,at]:twin_early) if(at && ResolveVehicle(h)) SetCarHidden(scratch,h,false);
+  twin_early.clear(); twin_held.clear();
   mission_cars_let_go.clear(); host_mission_car_ids.clear(); host_mission_car_first.clear(); own_mission_cars.clear();
   host_mission_cars_at=0; host_mission_cars_stream=false; host_mission_cars_player=false;
   mission_cars_ack={}; mission_cars_streaming=false;
@@ -21471,6 +23786,26 @@ void WorldOnCreate(GuestScratch& scratch,const WorldIn& m,uint64_t now) {
   }
   if(car && WorldAdoptCar(cp,now)) return;
   world_queue.push_back(key);
+}
+// (Three players and more) Few animation instances left here: the farthest
+// people on foot go, two each 100 ms, before a mission's people find none.
+void WorldTrimPeople(GuestScratch& scratch,uint64_t now) {
+  static uint64_t next=0;
+  if(now<next || AnimSlotsFree()>=kAnimSlotsKept) return;
+  next=now+100;
+  float eye[3]; WorldEye(eye);
+  for(int n=0;n<2;++n) {
+    WorldCopy* farthest=nullptr; float d_far=15.0f;
+    for(auto& [k,o]:world_copies) {
+      if(cw::IsCar(o.kind) || o.state==kCopyFading || o.car || o.kind==cw::kKindMissionPerson) continue;
+      if(const float d=WorldDist(o.pos,eye);d>d_far) { d_far=d; farthest=&o; }
+    }
+    if(!farthest) return;
+    WorldDecline(cw::MakeKey(farthest->owner,farthest->id),farthest->kind,kDeclineRoom,farthest->pos,now);
+    WorldFade(scratch,*farthest,100,now); ++people_trimmed;
+    static unsigned logged=0;
+    if(logged++<20) { char line[140]; std::snprintf(line,sizeof(line),"Only %d animation instances free here: a passer-by %.0f m away goes (%u so far)",AnimSlotsFree(),d_far,people_trimmed); ProbeLog(line); }
+  }
 }
 void WorldOnRemove(GuestScratch& scratch,const WorldIn& m,uint64_t now) {
   cw::RemoveRec r;
@@ -21670,7 +24005,19 @@ void WorldSteerCar(GuestScratch& scratch,WorldCopy& c,uint32_t v,uint64_t now) {
     return;
   }
   const float snap=8.0f+speed*0.35f;
-  if(dist2>snap*snap || align<2.0f) {
+  // Standing still at its owner's and yet well off its place here: something
+  // holds it (pushed into the road by another car made on the same spot, it was
+  // steered against the road's underside for good, and fell through the city
+  // with the player who got in). Steering gets 0.6 s, then it is placed.
+  const bool off=speed<0.3f && dist2>0.6f*0.6f;
+  if(!off) c.stuck_since=0; else if(!c.stuck_since) c.stuck_since=now;
+  const bool stuck=off && now-c.stuck_since>600;
+  if(stuck) {
+    c.stuck_since=now;
+    static unsigned logged=0;
+    if(logged++<20) { char line[180]; std::snprintf(line,sizeof(line),"World: car %08X (copy %08X) stands still at its owner's but was held %.1f m off here (%.1f m in height): placed",c.id,c.local,std::sqrt(dist2),-e[1]); ProbeLog(line); }
+  }
+  if(stuck || dist2>snap*snap || align<2.0f) {
     const uint32_t data=scratch.data(), pos=data+1300, matrix=data+1316;
     for(unsigned i=0;i<3;++i) api->write_f32(pos+i*4,path_pos[i]);
     api->write_f32(pos+12,0);
@@ -21958,6 +24305,13 @@ void CopyDespawnHook(WmlContext* c,uint8_t* b) {
 }
 // Returns false when the copy is lost here (to be reported).
 bool WorldPlayerSitsIn(uint32_t car);   // (below, 2.4)
+SharedPed* WorldPedOf(uint32_t handle) { WorldCopy* w=const_cast<WorldCopy*>(WorldAt(handle)); return w && !cw::IsCar(w->kind) && w->state==kCopyMade ? &w->ped : nullptr; }
+// The speed a person falls with: its controller's body (+476, +8), +16 on. 8243E948 leaves it, so one put back fell on
+// with the speed it had, further each time.
+void StopFalling(uint32_t obj) {
+  const uint32_t control=api->read_u32(obj+476), body=Readable(control,12) ? api->read_u32(control+8) : 0;
+  if(Readable(body,32)) for(unsigned i=0;i<3;++i) api->write_f32(body+16+i*4,0.0f);
+}
 bool WorldApplyPerson(GuestScratch& scratch,WorldCopy& c,uint32_t obj,uint32_t player,uint64_t now,bool full) {
   SharedPed& sp=c.ped;
   // 3.0 (puppets = 1): its brain off for this update or not (PuppetBrainHook reads it in the game's next).
@@ -22067,6 +24421,7 @@ bool WorldApplyPerson(GuestScratch& scratch,WorldCopy& c,uint32_t obj,uint32_t p
   const bool hide=(sp.flags&cw::kPedHidden) || CutscenePlaying() || (!sp.look_applied && now-sp.ready_since<3000);
   SetCharacterHidden(scratch,obj,hide);
   MakePassive(obj,!(sp.flags&cw::kPedMission));
+  UnstickFall(scratch,sp,obj,now);
   WorldBurn(scratch,c,obj,now);   // (Package C: the host's person's burning; never in a car, 8245E3A0's own refusal)
   const uint32_t in_car=api->read_u32(obj+2496);
   if(c.car) {
@@ -22192,6 +24547,55 @@ bool WorldApplyPerson(GuestScratch& scratch,WorldCopy& c,uint32_t obj,uint32_t p
     ++peds_anims_cleared;
   }
   if(CutscenePlaying() || !sp.follow.count) return true;
+  // Under its path by over 2 m on two looks 250 ms apart: through the ground here. Back up, with the shape and the
+  // collisions a standing person has (8227B6A8 (controller, 0, 1), 8244BFA8 (human, 1)).
+  // One getting up (8/16, or 8/17: moved to a free spot first) stayed in it for good that way, 242 m down (the hour of
+  // 2026-12-23, 1 of 95 people): out of it by hand. Not one in its ragdoll (8/15).
+  const bool limp=api->read_u32(obj+516)==8 && api->read_u32(obj+520)==15;
+  if(limp) { sp.sunk=0; sp.held_up_until=0; }
+  else if(now<sp.held_up_until) {
+    // Put back and nothing to stand on there: 18 people of LC04 waited in a building that wasn't loaded here yet, and
+    // sank again and again. Held at its place, a longer while each time.
+    float pp[3], rr[9], vv[3];
+    sp.follow.Sample(uint32_t(int64_t(now)-sp.follow.offset-sp.follow.delay),pp,rr,vv);
+    if(pp[1]-api->read_f32(obj+24)>0.2f) {
+      const uint32_t pos=scratch.data()+1300, matrix=scratch.data()+1316, still=scratch.data()+1360;
+      for(unsigned i=0;i<3;++i) { api->write_f32(pos+i*4,pp[i]); api->write_f32(still+i*4,0.0f); }
+      api->write_f32(pos+12,0); api->write_f32(still+12,0);
+      for(unsigned i=0;i<9;++i) api->write_f32(matrix+i*4,rr[i]);
+      StopFalling(obj);
+      MoveHuman(scratch,obj,pos,matrix,still,false);
+    }
+  } else if(now>=sp.next_sunk) {
+    sp.next_sunk=now+250;
+    float pp[3], rr[9], vv[3];
+    sp.follow.Sample(uint32_t(int64_t(now)-sp.follow.offset-sp.follow.delay),pp,rr,vv);
+    const float gx=pp[0]-api->read_f32(obj+20), gz=pp[2]-api->read_f32(obj+28), under=pp[1]-api->read_f32(obj+24);
+    const uint32_t me=api->read_u32(0x8309ABEC);   // (only near this player: where nobody is the ground isn't there, and nobody sees it)
+    const float mx=Readable(me,40) ? pp[0]-api->read_f32(me+20) : 1e6f, mz=Readable(me,40) ? pp[2]-api->read_f32(me+28) : 1e6f;
+    if(!(under>2.0f && gx*gx+gz*gz<30.0f*30.0f && std::fabs(vv[1])<1.0f && mx*mx+mz*mz<200.0f*200.0f)) sp.sunk=0;   // (not one thrown up in the air there)
+    else if(++sp.sunk>=2) {
+      sp.sunk=0; ++people_sunk;
+      const uint32_t pos=scratch.data()+1300, matrix=scratch.data()+1316, still=scratch.data()+1360, control=api->read_u32(obj+476);
+      for(unsigned i=0;i<4;++i) api->write_f32(still+i*4,0.0f);
+      sp.held_up_until=now+std::min<uint64_t>(8000,500ull<<std::min(sp.sunk_times,4u)); if(sp.sunk_times<8) ++sp.sunk_times;
+      for(unsigned i=0;i<3;++i) api->write_f32(pos+i*4,pp[i]+(i==1 ? 0.1f : 0.0f));
+      api->write_f32(pos+12,0);
+      for(unsigned i=0;i<9;++i) api->write_f32(matrix+i*4,rr[i]);
+      const uint32_t was=api->read_u32(obj+516), part=api->read_u32(obj+520);
+      if(was==8) {
+        if(const int32_t slot=int32_t(api->read_u32(obj+784)); api->read_u32(obj+780) && slot>=0 && slot<12) { scratch.ctx.r3.u64=obj; scratch.ctx.r4.u64=0; ++replicated_depth; scratch.Call(0x82449EB8); --replicated_depth; }   // (its ragdoll let go)
+        api->write_u32(obj+516,0); api->write_u32(obj+520,0); sp.lying_since=0;
+      }
+      if(Readable(control,72)) { scratch.ctx.r3.u64=control; scratch.ctx.r4.u64=0; scratch.ctx.r5.u64=1; scratch.Call(0x8227B6A8); }
+      scratch.ctx.r3.u64=obj; scratch.ctx.r4.u64=1; scratch.Call(0x8244BFA8);
+      StopFalling(obj);
+      MoveHuman(scratch,obj,pos,matrix,still,true);
+      static unsigned logged=0;
+      if(logged++<40) { char line[260]; std::snprintf(line,sizeof(line),"World copy %08X was %.1f m under its place (state %u/%u): put back up (%u so far; place %.0f %.1f %.0f, going %.1f up, here at %.1f, +120 %08X)",c.id,under,was,part,people_sunk,pp[0],pp[1],pp[2],vv[1],pp[1]-under,api->read_u32(obj+120)); ProbeLog(line); }
+      return true;
+    }
+  }
   // 2.4 (F5): lying or getting up here (+780 its ragdoll, state 8): the game's
   // ragdoll and get-up own it (Drive teleported a ragdolling body onto the
   // path once the 3 s knockdown hold ran out), held 300 ms past it; at most
@@ -22354,6 +24758,17 @@ void SmoothWorldPeople(uint64_t now) {
     }
     for(unsigned i=0;i<3;++i) api->write_f32(obj+20+i*4,pos[i]);
     if(!c.held) for(unsigned i=0;i<9;++i) api->write_f32(obj+32+i*4,rows[i]);
+    else if(sp.aim_kind && sp.aim_told && now-sp.aim_told<6000) {
+      // Held, but aiming at somebody: the standing turn leaves up to 15 degrees, and the gun pointed past the player by as
+      // much (police, test of 2026-12-23). Turned to its owner's facing, 3 degrees a frame at most.
+      const float have=std::atan2(api->read_f32(obj+56),api->read_f32(obj+64)), want=std::atan2(rows[6],rows[8]);
+      const float off=std::remainder(want-have,6.2831853f);
+      if(std::fabs(off)>0.005f && std::fabs(off)<1.6f) {
+        const float yaw=have+std::clamp(off,-0.052f,0.052f), s=std::sin(yaw), k=std::cos(yaw);
+        const float turned[9]={k,0,-s,0,1,0,s,0,k};
+        for(unsigned i=0;i<9;++i) api->write_f32(obj+32+i*4,turned[i]);
+      }
+    }
   }
 }
 // 2.4: 824793C0(human, ...) is the corpse clean-up, run each frame for each
@@ -23162,6 +25577,7 @@ void WorldMemberReset() {
   for(auto it=world_copies.begin();it!=world_copies.end();) it=it->second.state==kCopyQueued ? world_copies.erase(it) : std::next(it);   // (never made: nothing to fade)
 }
 // Game thread, every update on a client (and after the session while copies are left).
+void WorldTrimPeople(GuestScratch& scratch,uint64_t now);
 void WorldMemberTick(GuestScratch& scratch,uint32_t player,uint64_t now) {
   const bool live=connected.load() && running.load() && WorldViews() && my_slot.load()<kSlots;
   if(live && !world_member_live) WorldMemberReset();
@@ -23169,6 +25585,7 @@ void WorldMemberTick(GuestScratch& scratch,uint32_t player,uint64_t now) {
   std::vector<WorldIn> in;
   { std::lock_guard lock(world_mutex); in.swap(world_in); }
   if(!live) in.clear();
+  if(live) WorldTrimPeople(scratch,now);
   if(!in.empty()) {
   PERF_SECTION("world apply: messages");
   for(const WorldIn& m:in) {
@@ -23459,6 +25876,7 @@ void BodyLog(uint64_t now,double secs) {
                 n.bad_people,n.taken_people,n.bad_cars,n.taken_cars,n.players,n.updates ? double(n.active)/n.updates : 0.0,n.strays,n.repairs,player_activations_refused,n.seen_update,n.guard_update,n.seen_shape,n.guard_shape,n.seen_remove,n.guard_remove,n.guard_add,n.guard_walk,layer_guard_skips,
                 n.destroys_refused,n.corpses,body_quarantine.size());
   ProbeLog(line); layer_guard_skips=0; player_activations_refused=0;
+  if(const unsigned used=BodyPlacesUsed(); used>=22) { std::snprintf(line,sizeof(line),"Body places: %u of the game's 24 in use (people_looks %u, room for %u other players' own shapes)",used,people_looks,BodyRoom()); ProbeLog(line); }
   if(anims_sent || anims_in || avatar_anims || avatar_customs || avatar_anim_refused) {   // (2.2.10)
     std::snprintf(line,sizeof(line),"Poses: %u of this player's sent, %u of other players' taken; put on their characters here: states %u, custom animations %u, refused %u (not in the set / not loaded)",
                   anims_sent,anims_in,avatar_anims,avatar_customs,avatar_anim_refused);
@@ -23974,6 +26392,18 @@ float AvatarKeepRadius(int slot) {
 // script function writes it, and it is a console variable in the image's
 // data, not in the save: the save can't keep our 0, review AB-9).
 int world_trains_saved=-1;
+// 82477B78(kind, ...): every person made. Without an animation instance none;
+// a passer-by (not a script's, 82479C18, nor co-op's own) not while few are left.
+void PersonMakeHook(WmlContext* c,uint8_t* b) {
+  const uint32_t lr=uint32_t(api->get_lr(c));
+  const bool script=lr>=0x82479C18u && lr<0x8247A100u, none=!api->read_u32(0x82C079E8);
+  if(none || (!script && !making_actor && connected.load() && player_count.load()>=2 && AnimSlotsFree()<kAnimSlotsKept)) {
+    ++(none ? people_refused_no_slot : passers_refused);
+    if(none) { static unsigned logged=0; if(logged++<20) { char line[160]; std::snprintf(line,sizeof(line),"No animation instance left (77 in the game): %s not made (from %08X, %u people here)",script ? "a mission's person" : making_actor ? "a copy" : "a passer-by",lr,api->read_u32(0x8309ABAC)); ProbeLog(line); } }
+    api->set_r(c,3,0); return;
+  }
+  original_person_make(c,b);
+}
 void WorldTrains(bool off) {
   if(off) {
     const uint8_t v=api->read_u8(0x827ACF87);
@@ -24752,6 +27182,44 @@ WmlGuestFunction original_parked_pass=nullptr, original_parked_state=nullptr, or
 // no longer deletes them), one to one: the nearest of this game's own
 // undisturbed cars within 2.5 m (2D) and 3 m up or down of that point, still
 // within 1 m of its own spot, heading the same way (30 degrees).
+int WorldSlotHere() { return world_slot; }
+// Still as it was parked: nobody in it, nothing broken, on its spot. (One that was entered, hit or pushed is kept instead.)
+bool ParkedCopyAsLeft(const WorldCopy& cp) {
+  const uint32_t v=ResolveVehicle(cp.local); if(!v) return true;
+  const float dx=api->read_f32(v+20)-cp.first_pos[0], dz=api->read_f32(v+28)-cp.first_pos[2];
+  return !OccupantHandle(v,0) && !(CarDamage(v)&7) && dx*dx+dz*dz<1.0f;
+}
+bool ParkedCopyAt(const float* p) {
+  for(auto& [k,cp]:world_copies) if(cw::IsCar(cp.kind) && cp.local && cp.state==kCopyMade) if(const uint32_t v=ResolveVehicle(cp.local)) {
+    const float d[3]={api->read_f32(v+20)-p[0],api->read_f32(v+24)-p[1],api->read_f32(v+28)-p[2]};
+    if(d[0]*d[0]+d[2]*d[2]<9.0f && std::fabs(d[1])<3.0f) return true;
+  }
+  return false;
+}
+// Records refused for another game's sake whose spot is this game's by now (that player left): from state 4 back among the
+// candidates, as 8241D828 does past 80 m.
+void ParkedSpotsAgain(WmlContext* c) {
+  static uint64_t next=0;
+  const uint64_t now=MonoMs();
+  if(now<next || parked_yielded.empty()) return;
+  next=now+1000;
+  const uint32_t sp=uint32_t(api->get_r(c,1));
+  if(sp<0x5000 || !Readable(sp-0x5000,0x5000)) return;
+  std::vector<uint32_t> again;
+  for(auto it=parked_yielded.begin();it!=parked_yielded.end();) {
+    float p[3];
+    if(!ParkedRecordPos(*it,p) || api->read_u32(*it+100)!=4) { it=parked_yielded.erase(it); continue; }
+    if(!WorldVetoOn() || (WorldSpawnSlot(p,kVetoReachParked)==world_slot && !ParkedCopyAt(p))) { again.push_back(*it); it=parked_yielded.erase(it); continue; }
+    ++it;
+  }
+  if(again.empty()) return;
+  GuestScratch scratch(c);
+  for(const uint32_t r:again) {
+    const uint32_t q=api->read_u32(r+4), info=api->read_u32(q ? q+52 : r+56);
+    scratch.ctx.r3.u64=r; scratch.ctx.r4.u64=info<255 && api->read_u32(0x829A9900+info*4) ? 1 : 0; scratch.Call(0x8241D210);
+    ++parked_again;
+  }
+}
 void WorldParkedHide(WmlContext* c) {
   static uint64_t next=0;
   const uint64_t now=MonoMs();
@@ -24760,7 +27228,7 @@ void WorldParkedHide(WmlContext* c) {
   std::vector<WorldCopy*> copies;
   // (review_phase3 M6: tried every 250 ms for the copy's first 60 s, not only once: this game's own car may
   // spawn on the spot later, when this player comes nearer)
-  for(auto& [k,cp]:world_copies) if(cp.kind==cw::kKindParked && cp.local && cp.state==kCopyMade && !cp.parked_matched && now-cp.made_at<=60000) copies.push_back(&cp);
+  for(auto& [k,cp]:world_copies) if(cp.kind==cw::kKindParked && cp.local && cp.state==kCopyMade && !cp.parked_matched && now-cp.made_at<=60000 && !(parked_shared && cp.owner>world_slot && ParkedCopyAsLeft(cp))) copies.push_back(&cp);   // (parked_shared: both games filled the spot before they met: the lower slot's stays, the other game takes its own away)
   if(copies.empty()) return;
   struct Own { uint32_t rec=0; float pos[3]{}, fwd[3]{}; bool taken=false; };
   std::vector<Own> own;
@@ -24768,7 +27236,7 @@ void WorldParkedHide(WmlContext* c) {
   for(unsigned guard=0;rec && guard<64 && Readable(rec,108);++guard) {
     const uint32_t h=api->read_u32(rec+96);
     const auto w=world_objs.find(h);
-    if(api->read_u32(rec+100)==3 && w!=world_objs.end() && w->second.why==kWhyParked && w->second.parked==1) if(const uint32_t v=ResolveVehicle(h)) {
+    if(api->read_u32(rec+100)==3 && w!=world_objs.end() && (w->second.why==kWhyParked || parked_shared) && w->second.parked==1) if(const uint32_t v=ResolveVehicle(h)) {
       Own o; o.rec=rec; ObjPos(v,o.pos);
       for(int i=0;i<3;++i) o.fwd[i]=api->read_f32(v+56+i*4);
       if(Dist2D(o.pos,w->second.spot)<=1.0f) own.push_back(o);
@@ -24803,7 +27271,7 @@ void ParkedPassHook(WmlContext* c,uint8_t* b) {
   if(parked_member_depth) { original_parked_pass(c,b); return; }
   traffic_turn_slot=-1;   // (824129C8 ran before in this update: its creations are over)
   original_parked_pass(c,b);
-  if(world_mode_shared) WorldParkedHide(c);   // (3.0 phase 2b)
+  if(world_mode_shared) { WorldParkedHide(c); if(parked_shared) ParkedSpotsAgain(c); }   // (3.0 phase 2b)
   if(!WorldSpawnsOn() || !(world_member_spawns&1)) { if(!world_parked_veto.empty()) world_parked_veto.clear(); return; }
   const uint64_t now=MonoMs();
   Viewpoint* v=NextParkedView(now);
@@ -25075,7 +27543,7 @@ void PeopleUpdateHook(WmlContext* c,uint8_t* b) {
   scratch.Call(0x82419208); const int32_t wanted=int32_t(scratch.ctx.r3.u32);
   scratch.Call(0x8240DB70); const int32_t have=int32_t(scratch.ctx.r3.u32);
   v->next_people=now+250;
-  if(have>=wanted || api->read_u32(0x8309ABAC)>=75) { ++world_b.people_full; return; }   // (never the make-room path for a member)
+  if(have>=wanted || api->read_u32(0x8309ABAC)>=75+ExtraPeople()) { ++world_b.people_full; return; }   // (never the make-room path for a member)
   {
     CameraPoseSwap cam(v->eye,v->fwd); people_pass=&cam; people_pass_slot=v->slot;
     scratch.ctx.r3.u64=1; scratch.ctx.r4.u64=v->speed>2.2352f ? 0 : 1; scratch.Call(0x8240F148);
@@ -25257,6 +27725,15 @@ void InstallWorldSpawnHooks() {
   api->hook(0x82412298,TrafficSpotsHook,&original_traffic_spots);
   api->hook(0x8240FBB0,PeopleUpdateHook,&original_people_update);
   api->hook(0x82479AB0,HumanCreateHook,&original_human_create);
+  api->hook(0x824F8838,ScriptRunHook,&original_script_run); api->hook(0x82701790,ScriptJumpHook,&original_script_jump); api->hook(0x824C0998,ScriptThreadHook,&original_script_thread);
+  if(people_looks>kGameLooks || car_looks>kGameCarLooks) { api->hook(0x8250C3D0,StreamGroupHook,&original_stream_group); api->hook(0x8250F780,LevelSlotsHook,&original_level_slots); api->hook(0x8241CA80,TableCopyHook,&original_table_copy); }
+  if(extra_people) {
+    api->hook(0x8240E538,PlacePeopleHook,&original_place_people); api->hook(0x8240FBB0,PopulationHook,&original_population); api->hook(0x8240F810,MakeWayHook,&original_make_way);
+    api->hook(0x82400968,SlotTakeHook,&original_slot_take); api->hook(0x82400B48,SlotNoteHook,&original_slot_note); api->hook(0x82400C20,SlotFreeHook,&original_slot_free);
+    api->hook(0x82400CE8,SlotRoomHook,&original_slot_room); api->hook(0x82478E68,PeopleSetupHook,&original_people_setup); api->hook(0x82400870,SlotsSetupHook,&original_slots_setup);
+  }
+  api->hook(0x826F0BC0,AnimPlayerHook,&original_anim_player); api->hook(0x8222A750,AnimsSetupHook,&original_anims_setup); api->hook(0x826F1560,PlayersSetupHook,&original_players_setup);
+  api->hook(0x82477B78,PersonMakeHook,&original_person_make); api->hook(0x82226DA8,AnimLookupHook,&original_anim_lookup);
   api->hook(0x820E9550,PedSetupHook,&original_ped_setup);
   api->hook(0x824194A8,TrafficWantedHook,&original_traffic_wanted);
   api->hook(0x82419208,PeopleWantedHook,&original_people_wanted);
@@ -25579,7 +28056,7 @@ void HandState(GuestScratch& scratch,const cw::Entry& e,cw::HandRec& r) {
   if(!o) return;
   ObjPos(o,r.pos);
   if(const auto w=world_objs.find(e.local); w!=world_objs.end()) { r.vel[0]=w->second.vel[0]; r.vel[2]=w->second.vel[1]; }
-  r.hp=api->read_f32(o+1912); r.hp_max=api->read_f32(o+1908); r.team=TeamOf(o);
+  r.hp=api->read_f32(o+1912); r.hp_max=PersonMostHp(o); r.team=TeamOf(o);
   r.combat_off=uint8_t(api->read_u8(o+3692)&0x08); r.attack=uint8_t(api->read_u8(o+3697)&0x70);
   r.ai_mode=uint16_t(api->read_u32(o+3716)); r.ai_sub=uint16_t(api->read_u32(o+3720));
   r.target_slot=r.ai_mode==10 ? HandTargetSlot(scratch,o) : 0xFF;
@@ -25719,7 +28196,7 @@ bool HandAdopt(GuestScratch& scratch,WorldCopy& c,const cw::HandRec* st,uint16_t
       if(!o || api->read_u32(o+2496)!=h) continue;
       SetCategory(scratch,o,2);
       MakePassive(o,true);
-      if(st) for(int i=0;i<st->n_crew;++i) if(st->crew[i]==p.id && st->crew_hp[i]>0) api->write_f32(o+1912,std::min(st->crew_hp[i],api->read_f32(o+1908)));
+      if(st) for(int i=0;i<st->n_crew;++i) if(st->crew[i]==p.id && st->crew_hp[i]>0) api->write_f32(o+1912,std::min(st->crew_hp[i],PersonMostHp(o)));
       const uint32_t ph=p.local;
       cw::HandRec pc{}; pc.type=cw::kHandOwner; cw::SetHandNet(pc,p.net); pc.epoch=epoch; pc.id=ph; pc.kind=cw::kKindCrew; pc.old_owner=p.owner; pc.old_id=p.id; pc.car=h;
       HandRecent pr; pr.at=now; pr.old_owner=p.owner; pr.old_id=p.id;
@@ -25760,7 +28237,7 @@ bool HandAdopt(GuestScratch& scratch,WorldCopy& c,const cw::HandRec* st,uint16_t
     const uint8_t combat=api->read_u8(o+3692), attack=api->read_u8(o+3697);
     api->write_u8(o+3692,uint8_t((combat&~0x08)|(st ? (st->combat_off&0x08) : 0)));
     api->write_u8(o+3697,uint8_t((attack&~0x70)|(st ? (st->attack&0x70) : 0)));
-    if(st && st->hp>0) api->write_f32(o+1912,st->hp_max>0 ? std::min(st->hp,st->hp_max) : st->hp);
+    if(st && st->hp>0) api->write_f32(o+1912,std::min(st->hp,PersonMostHp(o)));
     if(st && st->team<=6) api->write_u32(o+232,st->team);
     // (a fresh default behaviour; a fighter keeps its own, unless it was a puppet: review_final_shared M7, its
     // brain never ran here, so the mode and target it would keep are stale; the default fights back when hit)
@@ -25889,7 +28366,7 @@ void HandOnOffer(GuestScratch& scratch,uint8_t from,const cw::HandRec& r,uint64_
     else if(!(api->read_u32(o+216)&0x4000)) why=cw::kHandNotLoaded;
     else if(c->ped.dead || (api->read_u8(o+2569)&0x10) || ResolveVehicle(api->read_u32(o+2496))) why=cw::kHandBusy;
     else if(Dist2D(c->pos,world_views[0].eye)>cw::kHandPeople.keep && !(r.flags&cw::kHandEvac)) why=cw::kHandTooFar;
-    else { scratch.Call(0x8240DB70); if(int32_t(scratch.ctx.r3.u32)>=26 || api->read_u32(0x8309ABAC)>=75) why=cw::kHandNoRoom; }
+    else { scratch.Call(0x8240DB70); if(int32_t(scratch.ctx.r3.u32)>=26 || api->read_u32(0x8309ABAC)>=75+ExtraPeople()) why=cw::kHandNoRoom; }
   }
   if(why!=0xFF) { HandDecline(from,r,why); return; }
   acc.in.from=from; acc.in.epoch=r.epoch; acc.in.at=now;
@@ -27078,7 +29555,7 @@ void OnGameMessage(const coopnet::Received& m,bool host) {
       if(hp.length>=300) return;
       HudEvent e; e.kind=hp.kind; std::memcpy(e.a,hp.a,sizeof(e.a)); e.length=hp.length; std::memcpy(e.text,hp.text,sizeof(e.text));
       std::lock_guard lock(hud_mutex);
-      if(hud_in.size()<256) hud_in.push_back(e);
+      if(hud_in.size()<1024) hud_in.push_back(e);
       return;
     }
     case kMsgMissionId: {
@@ -28010,7 +30487,9 @@ extern "C" WML_EXPORT int wml_mod_init(const WmlApi* loader, const WmlMod* mod) 
     pin_top=GetPrivateProfileIntA("settings","pin_top",1,ini.c_str())!=0;
     people_level0=GetPrivateProfileIntA("settings","people_level0",1,ini.c_str())!=0;
     drop_own_mission=GetPrivateProfileIntA("settings","drop_own_mission",1,ini.c_str())!=0;
+    mission_anyone=GetPrivateProfileIntA("settings","mission_anyone",1,ini.c_str())!=0;   // (on when the line is missing)
     mission_return=GetPrivateProfileIntA("settings","mission_return",1,ini.c_str())!=0;   // (server-1: on when the line is missing)
+    ProbeLog(mission_anyone ? "mod.ini mission_anyone = 1: another player's pickup of a mission's object counts here, and a mission's distances are the nearest player's" : "mod.ini mission_anyone = 0: only the mission host's own player picks up a mission's objects and counts in its distances");
     ProbeLog(mission_return ? "mod.ini mission_return = 1: a player whose game mirrors another player's mission is put back where it stood at the mission's start when the mission fails or the mission host leaves (not from a car, dead, busted or within 30 m of the spot)"
                             : "mod.ini mission_return = 0: a player whose game mirrors another player's mission stays where the mission left it");
     pin_host_models=GetPrivateProfileIntA("settings","preload_host_models",0,ini.c_str())!=0;
@@ -28052,6 +30531,8 @@ extern "C" WML_EXPORT int wml_mod_init(const WmlApi* loader, const WmlMod* mod) 
     { char mode[16]{}; GetPrivateProfileStringA("settings","world_mode","area",mode,sizeof(mode),ini.c_str());   // (3.0)
       world_mode_shared=_stricmp(mode,"shared")==0;
       handover=GetPrivateProfileIntA("settings","handover",1,ini.c_str())!=0;   // (3.0 phase 3: on when the line is missing, as mod.ini ships it; shared only)
+      share_aims=GetPrivateProfileIntA("settings","people_aim",1,ini.c_str())!=0;
+      parked_shared=GetPrivateProfileIntA("settings","parked_shared",1,ini.c_str())!=0;
       host_migration=world_mode_shared && GetPrivateProfileIntA("settings","host_migration",1,ini.c_str())!=0;   // (3.0 phase 4: shared only)
       if(world_mode_shared) ProbeLog(host_migration ? "mod.ini host_migration = 1 (3.0 phase 4): the session goes on when its host leaves (the lowest slot still there takes over)" : "mod.ini host_migration = 0: the session ends when its host leaves");
       if(world_mode_shared) ProbeLog(handover ? "mod.ini world_mode = shared (3.0 phase 3): every game owns its world and streams it per object; spawn spots go to the nearest active player's game, the density is shared, parked cars stream once disturbed; one police response per group of wanted players, the mission lock (the mission host: whoever started it), items by their dropper's game, owner models, budgets per viewer; handover = 1: people and traffic change owner in place"
@@ -28059,7 +30540,17 @@ extern "C" WML_EXPORT int wml_mod_init(const WmlApi* loader, const WmlMod* mod) 
     world_actions=GetPrivateProfileIntA("settings","world_actions",1,ini.c_str())!=0;
     share_waypoints=GetPrivateProfileIntA("settings","waypoints",1,ini.c_str())!=0;   // (2.2.19)
     share_mission_icons=GetPrivateProfileIntA("settings","mission_icons",1,ini.c_str())!=0;   // (2.4)
-    share_mission_cars=GetPrivateProfileIntA("settings","mission_cars",0,ini.c_str())!=0;     // (2.4, experimental: off when the line is missing)
+    people_looks=GetPrivateProfileIntA("settings","people_looks",0,ini.c_str());
+    if(!people_looks) {   // (0: by the world. Shared, every player's game picks its own passers-by: with 12 looks up to 4 of 10 people were left out on the others' screens)
+      char mode[16]{}; GetPrivateProfileStringA("settings","world_mode","area",mode,sizeof(mode),ini.c_str());
+      people_looks=_strnicmp(mode,"shared",6)==0 ? 18 : 12;
+    }
+    people_looks=std::clamp<unsigned>(people_looks,12,20);   // (not 32: BodyRoom)
+    car_looks=std::clamp(int(GetPrivateProfileIntA("settings","car_looks",8,ini.c_str())),8,24);
+    extra_people=std::clamp(int(GetPrivateProfileIntA("settings","extra_people",0,ini.c_str())),0,175);
+    explanation_seconds=std::clamp(int(GetPrivateProfileIntA("settings","explanation_seconds",12,ini.c_str())),0,600);
+    script_catch=GetPrivateProfileIntA("settings","script_errors",1,ini.c_str())!=0;         // (on when the line is missing)
+    share_mission_cars=GetPrivateProfileIntA("settings","mission_cars",1,ini.c_str())!=0;     // (2.4; on when the line is missing)
     share_player_mission_cars=GetPrivateProfileIntA("settings","player_mission_cars",1,ini.c_str())!=0;   // (3.0: on when the line is missing)
     hidden_cars_unsolid=GetPrivateProfileIntA("settings","hidden_cars_ghost",1,ini.c_str())!=0;      // (3.0: on when the line is missing)
     { char pw[64]{}; GetPrivateProfileStringA("settings","server_password","",pw,sizeof(pw),ini.c_str()); server_password=pw; }   // (dedicated servers)
@@ -28125,6 +30616,14 @@ extern "C" WML_EXPORT int wml_mod_init(const WmlApi* loader, const WmlMod* mod) 
   ProbeLog((std::string("Whompays Coop 3.1 (= 3.0 + the session, clothing, mission and action fixes of the two-machine tests + high memory; 3.0 = 2.4 + world_mode = shared: every game runs the world around its own player and streams it to the players near it, people and cars change owner in place, the session goes on when its host leaves; the player list; the clothing pool): up to ")+std::to_string(max_players)+" players in one shared world (mod.ini max_players, 2-12), per-player wanted levels; protocol 13 (docs/COOP_V2.md)").c_str());
   if (api->hook(0x82209E30, UpdateHook, &original_update) != 0) return 2;
   api->hook(0x82212728, MissionStartHook, &original_mission_start);
+  if(mission_anyone) {   // (the nearest player counts in a mission's distances)
+    api->hook(0x824CD4F8,DistCharHook,&original_dist_char); api->hook(0x824CD608,DistNavHook,&original_dist_nav); api->hook(0x824CD6F0,DistVehicleHook,&original_dist_vehicle);
+    api->hook(0x824D7C70,PartyAddHook,&original_party_add); api->hook(0x824D8248,PartyDismissHook,&original_party_dismiss);
+    api->hook(0x824EA330,TriggerRunHook,&original_trigger_run);
+    api->hook(0x822E00E0,TailingHook,&original_tailing); api->hook(0x824D4290,NotorietyGetHook,&original_notoriety_get);
+    api->hook(0x824D0A50,InVehicleHook,&original_in_vehicle);
+    api->hook(0x824D05E0,InPartyHook,&original_in_party); api->hook(0x824D84B0,DismissAllHook,&original_dismiss_all);
+  }
   api->hook(0x821F9098, CutsceneStartHook, &original_cutscene_start);
   api->hook(0x821F9700, CutsceneEndHook, &original_cutscene_end);       // (2.3.4)
   api->hook(0x8241BD40, SlotRecomputeHook, &original_slot_recompute);   // (2.3.4, diagnostic)
@@ -28133,6 +30632,22 @@ extern "C" WML_EXPORT int wml_mod_init(const WmlApi* loader, const WmlMod* mod) 
   api->hook(0x822EF440, ObjectiveHook, &original_objective);
   api->hook(0x822E52C8, HelpHook, &original_help);
   api->hook(0x82215360, MissionEndHook, &original_mission_end);
+  api->hook(0x821A39C8, ActivityRunHook, &original_activity_run);
+  api->hook(0x821BADD0, FraudPanelHook, &original_fraud_panel);
+  api->hook(0x822A68A8, CompletedPageHook, &original_completed_page);
+  api->hook(0x82312590, WearBitsHook, &original_wear_bits);
+  api->hook(0x8248A7A8, PieceMarksHook, &original_piece_marks);
+  api->hook(0x8248A900, PiecePartsHook, &original_piece_parts);
+  api->hook(0x82538B90, CarInWorldHook, &original_car_in_world);
+  api->hook(0x823FECE8, InWorldHook, &original_in_world);
+  api->hook(0x825F2558, SoundRing<0>::Hook, &SoundRing<0>::original);
+  api->hook(0x825F25A8, SoundRing<1>::Hook, &SoundRing<1>::original);
+  api->hook(0x825F2698, SoundRing<2>::Hook, &SoundRing<2>::original);
+  api->hook(0x825F26F8, SoundRing<3>::Hook, &SoundRing<3>::original);
+  api->hook(0x825F2758, SoundRing<4>::Hook, &SoundRing<4>::original);
+  api->hook(0x8250F160, WaitModelHook, &original_wait_model);
+  api->hook(0x820D8168, AiTargetHook, &original_ai_target);
+  api->hook(0x82704600, StackStopHook, &original_stack_stop);
   api->hook(0x8220C778, PauseHook, &original_pause);
   api->hook(0x8220C868, UnpauseHook, &original_unpause);   // (3.0: the unlock popup's sound pause paid back)
   api->hook(0x823494D0, MenuContextHook, &original_menu_context);

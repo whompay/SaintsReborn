@@ -36,11 +36,11 @@ namespace sr {
 void LimitFrameRate(double fps);
 
 // Frame rate cap used by the present hook. F10 cycles it through
-// 30/60/90/120; the choice is kept in fps_cap.txt next to the executable.
+// 30/60/90/120/144; the choice is kept in fps_cap.txt next to the executable.
 extern std::atomic<int> g_fps_cap;
 void LoadFpsCap();
 int CycleFpsCap();
-// Options menu: set (and save) a cap from 30/60/90/120/0 (0 = unlimited).
+// Options menu: set (and save) a cap from 30/60/90/120/144/0 (0 = unlimited).
 void SetFpsCap(int cap);
 
 }  // namespace sr

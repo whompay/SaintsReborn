@@ -308,7 +308,17 @@ void PollMouseLocked(double& dx, double& dy) {
   }
   POINT cursor;
   GetCursorPos(&cursor);
-  ClipCursor(&screen);  // cheap, and follows window moves / resizes
+  // Follows window moves and resizes. Windows drops the clip by itself now and
+  // then, so it is also set again every 100 ms; at every poll of the controller
+  // it cost the game's main thread 1 % of its time.
+  static RECT clipped{};
+  static std::chrono::steady_clock::time_point clipped_at{};
+  const auto now = std::chrono::steady_clock::now();
+  if (!g_mouse.captured || !EqualRect(&clipped, &screen) || now - clipped_at > std::chrono::milliseconds(100)) {
+    ClipCursor(&screen);
+    clipped = screen;
+    clipped_at = now;
+  }
   if (!g_mouse.captured) {
     g_mouse.captured = true;
     SetCursorPos(center.x, center.y);
