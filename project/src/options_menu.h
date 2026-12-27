@@ -28,6 +28,9 @@ void SetDefaultResScale(int scale);
 // is loaded; weak GPUs get lighter defaults.
 void ApplyStartupGraphics(bool weak_gpu);
 
+// How much further than in the original the Draw Distance setting draws: 1, 1.33 or 2.
+float DrawDistanceScale();
+
 // Called often (from the input hook): applies rows changed with left / right
 // and keeps the widescreen setting in the game's memory.
 void OptionsMenuPoll(uint8_t* base);

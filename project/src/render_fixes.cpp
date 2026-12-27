@@ -4231,3 +4231,36 @@ extern "C" void __imp__sub_822366B8(PPCContext& ctx, uint8_t* base);
 PPC_FUNC(sub_822366B8) { ShadowLockGuard<__imp__sub_822366B8>(ctx, base, 268, 264); }
 extern "C" void __imp__sub_822335E8(PPCContext& ctx, uint8_t* base);
 PPC_FUNC(sub_822335E8) { ShadowLockGuard<__imp__sub_822335E8>(ctx, base, 364, 360); }
+
+// 25. Building shadows as far as the buildings. 82154530 (once a frame) sets how
+//    far from the camera the city casts shadows: Day_Shadow_Dist (125 m) and
+//    Night_Shadow_Dist (60 m) of gameplay_constants.xtbl. Display > Draw Distance
+//    draws the buildings from up to twice as far, but not their shadows. Here both
+//    distances grow with it (Original = the game's own), before the game reads
+//    them: a render job can read a result corrected afterwards too early, and the
+//    shadows flicker. File "city_shadow_dist_original" = always the game's own.
+namespace city_shadows {
+constexpr uint32_t kDistances[] = {0x838F85C0, 0x838F85C4};  // day, night (s32, metres)
+void Scale(uint8_t* base) {
+    static const bool off = FileExists("city_shadow_dist_original");
+    if (off) return;
+    static int32_t original[2] = {}, written[2] = {-1, -1};
+    const float scale = sr::DrawDistanceScale();
+    for (int i = 0; i < 2; ++i) {
+        const int32_t now = int32_t(Rd32(base, kDistances[i]));
+        if (now != written[i]) original[i] = now;
+        if (original[i] <= 0 || original[i] > 1000) continue;  // not loaded yet, or not what is expected
+        const int32_t want = int32_t(std::lround(float(original[i]) * scale));
+        if (want != now) {
+            Wr32(base, kDistances[i], uint32_t(want));
+            REXLOG_INFO("Building shadows: up to {} m by {} (the game's own: {} m)", want, i ? "night" : "day", original[i]);
+        }
+        written[i] = want;
+    }
+}
+}  // namespace city_shadows
+extern "C" void __imp__sub_82154530(PPCContext& ctx, uint8_t* base);
+PPC_FUNC(sub_82154530) {
+    city_shadows::Scale(base);
+    __imp__sub_82154530(ctx, base);
+}
