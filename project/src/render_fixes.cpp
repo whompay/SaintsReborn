@@ -3591,8 +3591,12 @@ namespace glass_alpha {
 // lenses at some angles. Disable it only for a glass draw with a pixel shader,
 // then restore it before another material can draw. Keep the state cache intact.
 bool IsGlass(uint32_t hash) {
+    // bb-glass1 _c, _mc, _ms, _s: lenses, about half of the cars
     return hash == 0xF04DA63F || hash == 0xFCAE7DF7 ||
-           hash == 0xE1196D93 || hash == 0xEDFAB65B;
+           hash == 0xE1196D93 || hash == 0xEDFAB65B ||
+           // bb-glass2 _c, _mc, _ms, _s: the windows of the other half
+           hash == 0xF20B1866 || hash == 0xEE1BD219 ||
+           hash == 0xF3ACC27D || hash == 0xEFBC0802;
 }
 class DrawScope {
     PPCContext& ctx_;
