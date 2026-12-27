@@ -52,6 +52,9 @@ constexpr uint32_t kTimeDivisor = 0x827AA6D4u;
 constexpr uint32_t kFixedStepFlag = 0x836FD673u, kFixedStepRate = 0x827D6D30u;
 constexpr uint32_t kActiveScreen = 0x839E0DF8u;
 constexpr uint32_t kCutscene = 0x8370D991u, kScriptedCutscene = 0x8370D990u;
+// R_trimmed_light_hull: the game leaves out what can't throw a shadow into the picture (824A0748), as if
+// the camera stood upright. With Roll, people and cars can lose their shadow: off while rolled.
+constexpr uint32_t kTrimmedLightHull = 0x827D6BE1u;
 constexpr float kPi = 3.14159265f;
 
 // XInput buttons.
@@ -160,6 +163,7 @@ bool g_base_from_mod = false;
 uint8_t g_saved_hud = 1;
 float g_saved_divisor = 1.0f;
 uint8_t g_saved_fixed_flag = 0;
+uint8_t g_saved_light_hull = 1;
 float g_saved_fixed_rate = 30.0f;
 double g_saved_scalar = 1.0;
 bool g_show = true;
@@ -365,6 +369,7 @@ void Start(uint8_t* base) {
   const float d = ReadF32(base, kTimeDivisor);
   g_saved_divisor = std::isfinite(d) && d > 0 && d < 100 ? d : 1.0f;
   g_saved_fixed_flag = PPC_LOAD_U8(kFixedStepFlag);
+  g_saved_light_hull = PPC_LOAD_U8(kTrimmedLightHull);
   const float rate = ReadF32(base, kFixedStepRate);
   g_saved_fixed_rate = std::isfinite(rate) && rate > 0 && rate < 100000 ? rate : 30.0f;
   g_saved_scalar = rex::Clock::GetGuestTimeScalar();
@@ -399,6 +404,7 @@ void Stop(uint8_t* base, const char* why) {
   WriteF32(base, kFixedStepRate, g_saved_fixed_rate);
   rex::Clock::SetGuestTimeScalar(g_saved_scalar);
   PPC_STORE_U8(kHudVisible, g_saved_hud);
+  PPC_STORE_U8(kTrimmedLightHull, g_saved_light_hull);
   WriteF32(base, kCamera + 188, g_fov_game);
   SetAudioPaused(false);
   // Back to the mods' look (or none).
@@ -431,6 +437,7 @@ void WriteCamera(uint8_t* base) {
   WriteV(base, kCamera + 92, up);
   WriteV(base, kCamera + 104, forward);
   WriteF32(base, kCamera + 188, g_fov);
+  PPC_STORE_U8(kTrimmedLightHull, g_roll != 0 ? 0 : g_saved_light_hull);
 }
 
 bool KeyDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
