@@ -4176,6 +4176,16 @@ void MaybeLog(uint8_t* base) {
                     a, f, l, p >> 10, Rd32(base, kPool + 60) >> 10);
 }
 }  // namespace shadow_pool
+// More room for the shadows of a crowd. Every shadow mesh is skinned on the CPU into this
+// pool: 35 - 80 KB for a person within 15 m of the camera. 2 MB is full at 30 - 40 people;
+// whoever comes after that has no shadow in that frame, and as the order changes each frame,
+// shadows blink. Here the pool may grow to 6 MB; it still commits only what a frame needs,
+// from the common page pool. File "shadow_pool_off" = the game's 2 MB.
+extern "C" void __imp__sub_82633108(PPCContext& ctx, uint8_t* base);
+PPC_FUNC(sub_82633108) {  // a growable pool's setup: r3 pool, r4 page pool, r5 name, r6 most bytes
+    if (ctx.r3.u32 == shadow_pool::kPool && ctx.r6.u32 == 0x200000 && !FileExists("shadow_pool_off")) ctx.r6.u64 = 0x600000;
+    __imp__sub_82633108(ctx, base);
+}
 extern "C" void __imp__sub_82633340(PPCContext& ctx, uint8_t* base);
 PPC_FUNC(sub_82633340) {  // a mempool's allocation: counted for the shadow pool only
     const uint32_t pool = ctx.r3.u32, size = ctx.r4.u32, lr = uint32_t(ctx.lr);
