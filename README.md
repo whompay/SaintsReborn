@@ -186,6 +186,7 @@ input. This repository adds the Saints Row-specific parts:
 | `project/src/render_fixes.cpp` | Rendering setup changes for PC (single-pass rendering) |
 | `project/src/kbm.cpp`, `project/src/glyphs.cpp` | Keyboard and mouse controls; controller / keyboard button prompts |
 | `tools/glyphgen` | Makes the keyboard button pictures from your game files during setup |
+| `tools/clothesfix`, `core/ClothesFix` | Clothes and hair that move with the body, worked out from your game files during setup |
 | `project/src/wml`, `project/launcher` | Whompay's Mod Loader and its launcher |
 | `modding` | Mod API header, examples and documentation |
 | `patches/rexglue-sdk` | Changes to the SDK that the game needs (a patch series per topic) |

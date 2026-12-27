@@ -475,6 +475,13 @@ if ($LASTEXITCODE -ne 0) {
     Write-Host "Warning: the keyboard/mouse button pictures could not be made; the game will show controller buttons." -ForegroundColor Yellow
 }
 
+# Clothes fix: new bone weights for a few models, worked out from your own game files.
+Step "Making the clothes fix"
+& (Join-Path $GameBuild "clothesfix.exe") (Join-Path $GameDir "packfiles") (Join-Path $Dist "core\ClothesFix\clothes.bin")
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "Warning: the clothes fix could not be made; clothes stay as in the original game." -ForegroundColor Yellow
+}
+
 # Online play over Epic (PLAYERS list, online lobbies, invites, chat, co-op by
 # join code): the Epic SDK and the game's Epic IDs can't be in the public
 # repository, so a ready-made online pack is downloaded from the GitHub release

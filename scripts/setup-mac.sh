@@ -486,6 +486,15 @@ else
   note "WARNING: the button pictures could not be made; the game will show controller buttons."
 fi
 
+step "Clothes fix"
+if /usr/bin/clang++ -std=c++20 -O2 -w -I"$ROOT/project/src/wml" -I"$ZLIB" "$ROOT/tools/clothesfix/clothesfix.cpp" \
+     "$ROOT/project/src/wml/packfile.cpp" "$GG"/*.o -o "$BUILD/host/clothesfix" >>"$LOG" 2>&1 &&
+   "$BUILD/host/clothesfix" "$GAME_DIR/packfiles" "$DIST/core/ClothesFix/clothes.bin" >>"$LOG" 2>&1; then
+  note "Made dist/core/ClothesFix/clothes.bin"
+else
+  note "WARNING: the clothes fix could not be made; clothes stay as in the original game."
+fi
+
 # ---------------------------------------------------------------------------
 # Online play over Epic: a ready-made online pack from the GitHub release
 # "online-pack", installed only when it was built from exactly this source

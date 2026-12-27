@@ -378,3 +378,10 @@ add_executable(glyphgen ../tools/glyphgen/glyphgen.cpp src/wml/packfile.cpp)
 target_include_directories(glyphgen PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/wml)
 target_compile_definitions(glyphgen PRIVATE _CRT_SECURE_NO_WARNINGS)
 target_link_libraries(glyphgen PRIVATE wml_zlib)
+
+# Clothes fix: setup runs clothesfix on the player's own game files to make
+# dist/core/ClothesFix/clothes.bin (see tools/clothesfix/README.md).
+add_executable(clothesfix ../tools/clothesfix/clothesfix.cpp src/wml/packfile.cpp)
+target_include_directories(clothesfix PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/wml)
+target_compile_definitions(clothesfix PRIVATE _CRT_SECURE_NO_WARNINGS)
+target_link_libraries(clothesfix PRIVATE wml_zlib)
