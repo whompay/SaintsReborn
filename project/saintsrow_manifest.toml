@@ -22,6 +22,13 @@ d3d_end = 0x825E6000
 rewrites = 224
 left = 21
 
+# Dot products as the console computes them. The default ("fast") rounds every product and partial sum, and the
+# last-bit difference makes thin geometry in the opening cutscene (a ledge, a phone booth) blink. native_math.inc and
+# native_shadow.inc compute the same dot products: change them together with these keys.
+[entrypoint.vector_math]
+vmsum3fp128 = "exact"
+vmsum4fp128 = "exact"
+
 [entrypoint.functions]
 # Unresolved branch targets
 0x82608CC0 = { name = "sub_82608CC0" }

@@ -168,7 +168,8 @@ bool Run(PPCContext& ctx, u8* base, bool count) {
                         // Planes == 0 here (the plane-table variant goes to the original).
                         // Lanes as the recompiled lvlx/vrlimi sequence leaves them (16-byte aligned
                         // frame): light-to-vertex vector (x, y, z, f0) in lanes 3..0; vertices
-                        // (x, y, z, -) - lane 0 never reaches the result (dot mask 0xE).
+                        // (x, y, z, -) - lane 0 never reaches the result (DotProduct3,
+                        // because vmsum3fp128 is "exact" in saintsrow_manifest.toml; keep in step).
                         const u32 v3 = u32(s64(stride) * s64(s32(r3))) + vbase;
                         const u32 a7 = u32(s64(stride) * s64(s32(r7))) + vbase;
                         const u32 a8 = u32(s64(stride) * s64(s32(r8))) + vbase;
@@ -207,7 +208,7 @@ bool Run(PPCContext& ctx, u8* base, bool count) {
                         const __m128 c1 = _mm_castsi128_ps(_mm_shuffle_epi32(_mm_castps_si128(e1), 0x78));
                         __m128 nrm = _mm_mul_ps(a, c2);
                         nrm = _mm_xor_ps(_mm_sub_ps(_mm_mul_ps(c1, d2), nrm), _mm_castsi128_ps(_mm_set1_epi32(int(0x80000000))));
-                        const double d = double(_mm_cvtss_f32(_mm_dp_ps(v11, nrm, 0xEF)));
+                        const double d = double(_mm_cvtss_f32(rex::ppc::simd::DotProduct3(v11, nrm, ctx.vscr.nj)));
                         u32 c;
                         if (wind != 0) c = (d < f0) ? 2 : 1;
                         else c = !(d < f0) ? 2 : 1;
