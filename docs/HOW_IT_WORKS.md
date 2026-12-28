@@ -23,6 +23,13 @@ what was changed and why.
 - **Mid-function hooks.** Two places inside functions get a short C++ hook:
   a voice-list loop in the audio code that can hit empty (null) slots, and a
   streaming routine whose byte-sized loop bounds are kept within 8 bits.
+- **Exact dot products.** By default the recompiler emits the VMX dot products
+  (`vmsum3fp128`, `vmsum4fp128`) as `dpps`, which rounds every product and
+  partial sum. The `exact` setting computes them bit for bit as the console
+  does. Without it, thin background geometry in the opening cutscene (a ledge
+  under a window, a phone booth) blinks on random frames. The native matrix
+  multiply and shadow-volume builder (`native_math.inc`, `native_shadow.inc`)
+  use the same functions.
 
 ## Game code overrides
 
