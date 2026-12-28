@@ -1450,11 +1450,8 @@ fn make_clothes(
     let mut c = tc
         .env
         .command(&packfile_tool(r, tc, root, game_build, "clothesfix")?);
-    c.arg(game_dir.join("packfiles")).arg(
-        dist.join("core")
-            .join("ClothesFix")
-            .join("clothes.bin"),
-    );
+    c.arg(game_dir.join("packfiles"))
+        .arg(dist.join("core").join("ClothesFix").join("clothes.bin"));
     run(r, c, "clothesfix", |_| {})
 }
 
