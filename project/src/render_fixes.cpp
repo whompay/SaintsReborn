@@ -3159,8 +3159,56 @@ SR_FRAMECAP_HOOK(825D8490, "resolve", kPathResolve)
 SR_FRAMECAP_HOOK(825E49C0, "clear?", kPathClear)
 #undef SR_FRAMECAP_HOOK
 
+// Glass after everything solid. A car's windows are drawn together with the car and write depth, and render jobs fill the
+// main list in any order: whoever comes after the car in the list (a driver, or only the driver's hair, hat or jacket, each
+// an entry of its own) is thrown away behind the glass for that frame. So the main pass (82191328) walks its list twice: first
+// everything but the glass, then only the glass. File "glass_order_original" = one walk, as before.
+namespace glass_last {
+thread_local int walk = 0;                       // 0: another pass, 1: all but the glass, 2: only the glass
+thread_local uint32_t object = 0;                // the 248-byte instance that is being drawn, if it is one
+thread_local uint32_t mesh = 0;                  // the mesh that is being drawn
+thread_local std::vector<uint32_t> waiting;      // meshes and 248-byte instances with glass left out in the first walk
+bool On() { static const bool on = !FileExists("glass_order_original"); return on; }
+void Wait(uint32_t who) { if (who && (waiting.empty() || waiting.back() != who)) waiting.push_back(who); }
+void LeaveOut() { Wait(object); Wait(mesh); }
+thread_local bool marks = false;                 // the marks of a mesh with glass are being drawn, in the second walk
+bool Waits(uint32_t who) { return std::binary_search(waiting.begin(), waiting.end(), who); }
+struct Drawing {
+    uint32_t& what;
+    uint32_t old;
+    Drawing(uint32_t& w, uint32_t now) : what(w), old(w) { what = now; }
+    ~Drawing() { what = old; }
+    Drawing(const Drawing&) = delete;
+    Drawing& operator=(const Drawing&) = delete;
+};
+bool MainPass(PPCContext& ctx, uint8_t* base, void (*pass)(PPCContext&, uint8_t*)) {  // false: not ours, draw as always
+    if (walk || !On()) return false;
+    PPCContext again = ctx;
+    waiting.clear();
+    walk = 1;
+    pass(ctx, base);
+    if (!waiting.empty()) {
+        std::sort(waiting.begin(), waiting.end());
+        walk = 2;
+        pass(again, base);
+    }
+    walk = 0;
+    return true;
+}
+// The marks on a mesh (822432F0) come after its materials. If its glass was left out, they wait for the second walk too.
+bool Marks(PPCContext& ctx, uint8_t* base, void (*draw)(PPCContext&, uint8_t*)) {  // false: draw as always
+    if (walk == 1) return !waiting.empty() && waiting.back() == mesh;
+    if (walk != 2 || marks) return false;
+    marks = true;
+    draw(ctx, base);
+    marks = false;
+    return true;
+}
+}  // namespace glass_last
 extern "C" void __imp__sub_822347C0(PPCContext& ctx, uint8_t* base);
 PPC_FUNC(sub_822347C0) {
+    if (glass_last::walk == 2 && !glass_last::Waits(ctx.r3.u32)) { ctx.r3.u64 = 0; return; }
+    glass_last::Drawing glass_object(glass_last::object, ctx.r3.u32);
     if (al_noprepass::Skip(ctx)) return;  // LOOK11 18b: far al object, pre-pass skipped (dist air_al_noprepass)
     al_noprepass::InstScope air_census_scope(ctx);  // LOOK11 air_draw_census (diagnostic)
     framecap::InstScope fc_inst(ctx);
@@ -3222,6 +3270,9 @@ bool Drawing(uint8_t* base) {
 }
 }  // namespace eyewear
 PPC_FUNC(sub_8223E8D8) {
+    const uint32_t glass_mesh = glass_last::walk ? Rd32(base, ctx.r3.u32 + 24) : 0;
+    if (glass_last::walk == 2 && !glass_last::Waits(glass_mesh)) { ctx.r3.u64 = 0; return; }
+    glass_last::Drawing glass_drawing(glass_last::mesh, glass_mesh);
     eyewear::Scope eyewear_scope(ctx.r3.u32);
     framecap::MeshScope fc_mesh(ctx);
     native_renderer_bridge::MeshScope bridge_mesh_scope(
@@ -3478,6 +3529,9 @@ inline bool sr_rt_plain() {
     extern "C" void __imp__sub_##A(PPCContext& ctx, uint8_t* base);                      \
     static void sr_timed_##A(PPCContext& ctx, uint8_t* base);                              \
     PPC_FUNC(sub_##A) {                                                                    \
+        if (0x##A == 0x82191328 && glass_last::MainPass(ctx, base, sub_##A)) return;       \
+        if (0x##A == 0x8263ECD0 && glass_last::walk == 2) return;  /* the pass's clear */  \
+        if (0x##A == 0x822432F0 && glass_last::Marks(ctx, base, sub_##A)) return;          \
         if (sr_rt_plain()) [[likely]] {                                                    \
             if (0x##A == 0x82193A20) cpu17_probe::Burn(1);                                 \
             if (0x##A == 0x821915E8) cpu17_probe::Burn(2);                                 \
@@ -3636,6 +3690,14 @@ bool IsGlass(uint32_t hash) {
            hash == 0xF20B1866 || hash == 0xEE1BD219 ||
            hash == 0xF3ACC27D || hash == 0xEFBC0802;
 }
+uint32_t Shader(PPCContext& ctx, uint8_t* base) {  // name hash of the shader that is set, 0 = none
+    const uint32_t tls = Rd32(base, ctx.r13.u32);
+    const uint32_t state = Rd32(base, tls + 7692);
+    const uint32_t shader = Rd32(base, state + 4252);
+    if (shader == 0xFFFFFFFFu) return 0;
+    const uint32_t shaders = Rd32(base, state + 4280);
+    return shaders ? Rd32(base, shaders + shader * 12) : 0;
+}
 class DrawScope {
     PPCContext& ctx_;
     uint8_t* base_;
@@ -3650,12 +3712,7 @@ public:
     DrawScope(PPCContext& ctx, uint8_t* base) : ctx_(ctx), base_(base) {
         const uint32_t device = ctx.r3.u32;
         if (!(Rd32(base, device + 10428) & 8) || !Rd32(base, device + 12200)) return;
-        const uint32_t tls = Rd32(base, ctx.r13.u32);
-        const uint32_t state = Rd32(base, tls + 7692);
-        const uint32_t shader = Rd32(base, state + 4252);
-        if (shader == 0xFFFFFFFFu) return;
-        const uint32_t shaders = Rd32(base, state + 4280);
-        if (!shaders || !IsGlass(Rd32(base, shaders + shader * 12))) return;
+        if (!IsGlass(Shader(ctx, base))) return;
         device_ = device;
         Set(false);
     }
@@ -3751,6 +3808,11 @@ static void sr_draw_indexed_hooked(PPCContext& ctx, uint8_t* base) {
         sr_draw_body(ctx, base);
         native_mesh::RecAfter(ctx, base);
         return;
+    }
+    if (glass_last::walk && !glass_last::marks) {
+        const bool glass = glass_alpha::IsGlass(glass_alpha::Shader(ctx, base));
+        if (glass && glass_last::walk == 1) glass_last::LeaveOut();
+        if (glass == (glass_last::walk == 1)) return;
     }
     if (glass_alpha::HasLens(ctx, base)) [[unlikely]] {
         PPCContext args = ctx, again = ctx;
