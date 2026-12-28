@@ -3184,7 +3184,45 @@ PPC_FUNC(sub_822347C0) {
 }
 extern "C" void __imp__sub_8223E8D8(PPCContext& ctx, uint8_t* base);
 #include "native_mesh.inc"
+// The glasses the player can wear (bglas_*) have no glass material: their lenses share bb-standard and bb-cloth1 with
+// clothes and much else. So the glass fix at the draw hook (glass_alpha) knows them by the model that is being drawn instead.
+namespace eyewear {
+struct Model { uint32_t materials, first, all; };  // number of materials, name hash of the first, all name hashes folded
+constexpr Model kModels[] = {
+    {6, 0x66EDC24D, 0x47D63802},   // bglas_largeframed
+    {5, 0x2F42BB77, 0x6ACD326B},   // bglas_largeround
+    {18, 0x66EDC24D, 0x45FFA720},  // bglas_pimp
+    {10, 0x8345192A, 0x049E31A1},  // bglas_section9
+    {9, 0xEA90CA8A, 0x387AC3ED},   // bglas_slim
+    {10, 0x76A5D494, 0x1F3BFB91},  // bglas_smallround
+    {7, 0xE21C603D, 0x901E113E},   // bglas_stalker
+    {8, 0x4FA74D35, 0x045C83C1},   // bglas_sunglassesa
+    {14, 0x7142A248, 0xFB4454B5},  // bglas_ultor
+};
+thread_local uint32_t instance = 0;  // the render instance 8223E8D8 is drawing on this thread
+struct Scope {
+    uint32_t old;
+    explicit Scope(uint32_t now) : old(instance) { instance = now; }
+    ~Scope() { instance = old; }
+};
+bool Drawing(uint8_t* base) {
+    const uint32_t mesh = instance ? Rd32(base, instance + 24) : 0;
+    const uint32_t table = mesh ? Rd32(base, mesh + 12) : 0;
+    if (!table) return false;
+    const uint32_t count = Rd32(base, table) >> 16, materials = Rd32(base, table + 4);  // 56 bytes each, name hash at +4
+    if (!count || !materials) return false;
+    const uint32_t first = Rd32(base, materials + 4);
+    for (const Model& m : kModels) {
+        if (m.materials != count || m.first != first) continue;
+        uint32_t all = 0;
+        for (uint32_t i = 0; i < count; ++i) all = ((all << 5) | (all >> 27)) ^ Rd32(base, materials + i * 56 + 4);
+        return all == m.all;
+    }
+    return false;
+}
+}  // namespace eyewear
 PPC_FUNC(sub_8223E8D8) {
+    eyewear::Scope eyewear_scope(ctx.r3.u32);
     framecap::MeshScope fc_mesh(ctx);
     native_renderer_bridge::MeshScope bridge_mesh_scope(
         ctx.r6.u32, native_renderer_bridge::Enabled() ? Rd32(base, ctx.r3.u32 + 24) : 0u);
@@ -3625,6 +3663,50 @@ public:
     DrawScope(const DrawScope&) = delete;
     DrawScope& operator=(const DrawScope&) = delete;
 };
+// The player's glasses: drawn as always first (the frame, with the limit on), then once more for only the pixels the limit
+// threw away (the faint lens). That second time without writing depth: the eyes are models of their own and are drawn after
+// the glasses, a lens in the depth buffer would hide them. Only draws in colour that are blended by their opacity.
+bool HasLens(PPCContext& ctx, uint8_t* base) {
+    const uint32_t device = ctx.r3.u32;
+    return eyewear::instance && (Rd32(base, device + 10428) & 0xF) == 0xE && Rd32(base, device + 12200) &&  // limit on, >=
+           (Rd32(base, device + 10424) & 0x1F) == 6 && Rd32(base, device + 10332) && eyewear::Drawing(base);
+}
+class LensScope {
+    PPCContext& ctx_;
+    uint8_t* base_;
+    uint32_t device_;
+    bool depth_;
+    void Limit(uint32_t func) {  // RB_COLORCONTROL bits 0-2; off and on again so that the game sends the register
+        PPCContext scratch = ctx_;
+        scratch.r3.u64 = device_;
+        scratch.r4.u64 = 0;
+        __imp__sub_825CDB08(scratch, base_);
+        const uint32_t control = (Rd32(base_, device_ + 10428) & ~7u) | func;
+        *reinterpret_cast<volatile uint32_t*>(base_ + device_ + 10428) = __builtin_bswap32(control);
+        scratch = ctx_;
+        scratch.r3.u64 = device_;
+        scratch.r4.u64 = 1;
+        __imp__sub_825CDB08(scratch, base_);
+    }
+    void DepthWrite(bool on) {  // render state 48, as the game's own mesh draw does it
+        PPCContext scratch = ctx_;
+        scratch.r3.u64 = 48;
+        scratch.r4.u64 = on ? 1 : 0;
+        __imp__sub_8219F258(scratch, base_);
+    }
+public:
+    LensScope(PPCContext& ctx, uint8_t* base)
+        : ctx_(ctx), base_(base), device_(ctx.r3.u32), depth_((Rd32(base, device_ + 10420) & 4) != 0) {
+        Limit(1);  // less than the limit
+        if (depth_) DepthWrite(false);
+    }
+    ~LensScope() {
+        if (depth_) DepthWrite(true);
+        Limit(6);  // at least the limit, as before
+    }
+    LensScope(const LensScope&) = delete;
+    LensScope& operator=(const LensScope&) = delete;
+};
 }  // namespace glass_alpha
 #include "native_draw.inc"
 #include "render_help.inc"  // 28. render-thread help-while-wait (AGENT_NATIVE19B, default OFF)
@@ -3668,6 +3750,13 @@ static void sr_draw_indexed_hooked(PPCContext& ctx, uint8_t* base) {
         native_mesh::RecBefore(ctx, base);
         sr_draw_body(ctx, base);
         native_mesh::RecAfter(ctx, base);
+        return;
+    }
+    if (glass_alpha::HasLens(ctx, base)) [[unlikely]] {
+        PPCContext args = ctx, again = ctx;
+        sr_draw_body(ctx, base);
+        glass_alpha::LensScope lens(args, base);
+        sr_draw_body(again, base);
         return;
     }
     glass_alpha::DrawScope glass(ctx, base);
