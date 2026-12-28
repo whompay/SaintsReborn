@@ -14,6 +14,7 @@
 #include "saintsrow_config.h"
 #include "saintsrow_init.h"
 #include "fps_overlay.h"
+#include "glyphs.h"
 #include "options_menu.h"
 #include "hw_profile.h"
 #include "kbm.h"
@@ -1126,6 +1127,10 @@ protected:
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
             TerminateProcess(GetCurrentProcess(), 0);
         }).detach();
+        // These two threads read guest memory, which TitleApp::OnStop frees.
+        // One more read after that was a crash report in the log on quitting.
+        sr::StopGlyphs();
+        sr::StopDiscordPresence();
         // Guest threads stop first; mod threads may still call the listeners,
         // which are cleared under their locks (a call in progress finishes
         // first) before the UI goes away.
