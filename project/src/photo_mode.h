@@ -1,6 +1,6 @@
 // Photo mode (Spider-Man / Uncharted style): Pause menu > OPTIONS > Photo Mode.
 // The world stands still (game time and audio paused), the HUD is hidden, a free camera flies
-// around the player within a range, FOV / roll / filters are set in a panel, and A saves the
+// around the player within a range, FOV / roll / filters are set in a panel of three pages (LB / RB), and A saves the
 // finished picture (with the filters, without the panel) as a PNG in Pictures\Saints Reborn.
 #pragma once
 #include <cstdint>
@@ -35,8 +35,10 @@ struct PanelRow {
 };
 struct Panel {
   bool show = false;
-  int selected = 0;
-  std::vector<PanelRow> rows;
+  std::vector<std::string> tabs;  // the pages' names
+  int tab = 0;
+  int selected = 0;             // the row, on this page
+  std::vector<PanelRow> rows;   // this page's
   std::string notice;
   float notice_alpha = 0.0f;
   float flash = 0.0f;  // 1 right after a photo, fading
