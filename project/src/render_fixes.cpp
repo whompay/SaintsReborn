@@ -3163,10 +3163,14 @@ SR_FRAMECAP_HOOK(825E49C0, "clear?", kPathClear)
 // main list in any order: whoever comes after the car in the list (a driver, or only the driver's hair, hat or jacket, each
 // an entry of its own) is thrown away behind the glass for that frame. So the main pass (82191328) walks its list twice: first
 // everything but the glass, then only the glass. File "glass_order_original" = one walk, as before.
+// The sky (82191108) is drawn after the main pass, wherever that has left no mark in the stencil. Glass that came first kept it
+// out, and the pane was black against the sky. So the second walk waits until the sky is there. The first walk may be on another
+// thread (821915E8 records it, the render thread joins it before it draws the sky), so what waits is handed over.
 namespace glass_last {
 thread_local int walk = 0;                       // 0: another pass, 1: all but the glass, 2: only the glass
 thread_local uint32_t object = 0;                // the 248-byte instance that is being drawn, if it is one
 thread_local uint32_t mesh = 0;                  // the mesh that is being drawn
+thread_local uint32_t own_mesh = 0;              // the instance that is being drawn with a mesh header made on the stack
 thread_local std::vector<uint32_t> waiting;      // meshes and 248-byte instances with glass left out in the first walk
 bool On() { static const bool on = !FileExists("glass_order_original"); return on; }
 void Wait(uint32_t who) { if (who && (waiting.empty() || waiting.back() != who)) waiting.push_back(who); }
@@ -3181,19 +3185,41 @@ struct Drawing {
     Drawing(const Drawing&) = delete;
     Drawing& operator=(const Drawing&) = delete;
 };
+std::mutex handover;
+std::vector<uint32_t> after_sky;                 // what waits for the sky, from the last first walk
+uint64_t after_sky_r3 = 0;                       // that walk's argument
+bool SkyComesLater(uint8_t* base) { return base[0x827D6C97] != 0; }  // 821929C8: 0 = the sky first, then the main pass
 bool MainPass(PPCContext& ctx, uint8_t* base, void (*pass)(PPCContext&, uint8_t*)) {  // false: not ours, draw as always
     if (walk || !On()) return false;
     PPCContext again = ctx;
     waiting.clear();
     walk = 1;
     pass(ctx, base);
-    if (!waiting.empty()) {
-        std::sort(waiting.begin(), waiting.end());
+    std::sort(waiting.begin(), waiting.end());
+    if (SkyComesLater(base)) {
+        std::lock_guard lock(handover);
+        after_sky = waiting;
+        after_sky_r3 = again.r3.u64;
+    } else if (!waiting.empty()) {
         walk = 2;
         pass(again, base);
     }
     walk = 0;
     return true;
+}
+void AfterSky(PPCContext& ctx, uint8_t* base) {
+    if (walk || !On()) return;
+    PPCContext again = ctx;
+    {
+        std::lock_guard lock(handover);
+        waiting.swap(after_sky);
+        after_sky.clear();
+        again.r3.u64 = after_sky_r3;
+    }
+    if (waiting.empty()) return;
+    walk = 2;
+    sub_82191328(again, base);
+    walk = 0;
 }
 // The marks on a mesh (822432F0) come after its materials. If its glass was left out, they wait for the second walk too.
 bool Marks(PPCContext& ctx, uint8_t* base, void (*draw)(PPCContext&, uint8_t*)) {  // false: draw as always
@@ -3204,7 +3230,22 @@ bool Marks(PPCContext& ctx, uint8_t* base, void (*draw)(PPCContext&, uint8_t*)) 
     marks = false;
     return true;
 }
+// Instances with materials of their own (82237770, +248), cars above all. They copy the mesh header to the stack, so its
+// address says nothing on another thread, or about which car it is: here the mesh goes by the instance.
+bool OwnMesh(PPCContext& ctx, uint8_t* base, void (*draw)(PPCContext&, uint8_t*)) {  // false: draw as always
+    const uint32_t who = ctx.r3.u32;
+    if (!walk || own_mesh == who || !Rd32(base, who + 248)) return false;
+    if (walk == 2 && !Waits(who)) { ctx.r3.u64 = 0; return true; }
+    Drawing own(own_mesh, who);
+    draw(ctx, base);
+    return true;
+}
 }  // namespace glass_last
+extern "C" void __imp__sub_82191108(PPCContext& ctx, uint8_t* base);
+PPC_FUNC(sub_82191108) {  // the sky
+    __imp__sub_82191108(ctx, base);
+    glass_last::AfterSky(ctx, base);
+}
 extern "C" void __imp__sub_822347C0(PPCContext& ctx, uint8_t* base);
 PPC_FUNC(sub_822347C0) {
     if (glass_last::walk == 2 && !glass_last::Waits(ctx.r3.u32)) { ctx.r3.u64 = 0; return; }
@@ -3270,7 +3311,8 @@ bool Drawing(uint8_t* base) {
 }
 }  // namespace eyewear
 PPC_FUNC(sub_8223E8D8) {
-    const uint32_t glass_mesh = glass_last::walk ? Rd32(base, ctx.r3.u32 + 24) : 0;
+    const uint32_t glass_mesh = !glass_last::walk ? 0
+        : glass_last::own_mesh ? glass_last::own_mesh : Rd32(base, ctx.r3.u32 + 24);
     if (glass_last::walk == 2 && !glass_last::Waits(glass_mesh)) { ctx.r3.u64 = 0; return; }
     glass_last::Drawing glass_drawing(glass_last::mesh, glass_mesh);
     eyewear::Scope eyewear_scope(ctx.r3.u32);
@@ -3532,6 +3574,7 @@ inline bool sr_rt_plain() {
         if (0x##A == 0x82191328 && glass_last::MainPass(ctx, base, sub_##A)) return;       \
         if (0x##A == 0x8263ECD0 && glass_last::walk == 2) return;  /* the pass's clear */  \
         if (0x##A == 0x822432F0 && glass_last::Marks(ctx, base, sub_##A)) return;          \
+        if (0x##A == 0x82237770 && glass_last::OwnMesh(ctx, base, sub_##A)) return;        \
         if (sr_rt_plain()) [[likely]] {                                                    \
             if (0x##A == 0x82193A20) cpu17_probe::Burn(1);                                 \
             if (0x##A == 0x821915E8) cpu17_probe::Burn(2);                                 \
