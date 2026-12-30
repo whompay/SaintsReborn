@@ -3159,8 +3159,97 @@ SR_FRAMECAP_HOOK(825D8490, "resolve", kPathResolve)
 SR_FRAMECAP_HOOK(825E49C0, "clear?", kPathClear)
 #undef SR_FRAMECAP_HOOK
 
+// Glass after everything solid. A car's windows are drawn together with the car and write depth, and render jobs fill the
+// main list in any order: whoever comes after the car in the list (a driver, or only the driver's hair, hat or jacket, each
+// an entry of its own) is thrown away behind the glass for that frame. So the main pass (82191328) walks its list twice: first
+// everything but the glass, then only the glass. File "glass_order_original" = one walk, as before.
+// The sky (82191108) is drawn after the main pass, wherever that has left no mark in the stencil. Glass that came first kept it
+// out, and the pane was black against the sky. So the second walk waits until the sky is there. The first walk may be on another
+// thread (821915E8 records it, the render thread joins it before it draws the sky), so what waits is handed over.
+namespace glass_last {
+thread_local int walk = 0;                       // 0: another pass, 1: all but the glass, 2: only the glass
+thread_local uint32_t object = 0;                // the 248-byte instance that is being drawn, if it is one
+thread_local uint32_t mesh = 0;                  // the mesh that is being drawn
+thread_local uint32_t own_mesh = 0;              // the instance that is being drawn with a mesh header made on the stack
+thread_local std::vector<uint32_t> waiting;      // meshes and 248-byte instances with glass left out in the first walk
+bool On() { static const bool on = !FileExists("glass_order_original"); return on; }
+void Wait(uint32_t who) { if (who && (waiting.empty() || waiting.back() != who)) waiting.push_back(who); }
+void LeaveOut() { Wait(object); Wait(mesh); }
+thread_local bool marks = false;                 // the marks of a mesh with glass are being drawn, in the second walk
+bool Waits(uint32_t who) { return std::binary_search(waiting.begin(), waiting.end(), who); }
+struct Drawing {
+    uint32_t& what;
+    uint32_t old;
+    Drawing(uint32_t& w, uint32_t now) : what(w), old(w) { what = now; }
+    ~Drawing() { what = old; }
+    Drawing(const Drawing&) = delete;
+    Drawing& operator=(const Drawing&) = delete;
+};
+std::mutex handover;
+std::vector<uint32_t> after_sky;                 // what waits for the sky, from the last first walk
+uint64_t after_sky_r3 = 0;                       // that walk's argument
+bool SkyComesLater(uint8_t* base) { return base[0x827D6C97] != 0; }  // 821929C8: 0 = the sky first, then the main pass
+bool MainPass(PPCContext& ctx, uint8_t* base, void (*pass)(PPCContext&, uint8_t*)) {  // false: not ours, draw as always
+    if (walk || !On()) return false;
+    PPCContext again = ctx;
+    waiting.clear();
+    walk = 1;
+    pass(ctx, base);
+    std::sort(waiting.begin(), waiting.end());
+    if (SkyComesLater(base)) {
+        std::lock_guard lock(handover);
+        after_sky = waiting;
+        after_sky_r3 = again.r3.u64;
+    } else if (!waiting.empty()) {
+        walk = 2;
+        pass(again, base);
+    }
+    walk = 0;
+    return true;
+}
+void AfterSky(PPCContext& ctx, uint8_t* base) {
+    if (walk || !On()) return;
+    PPCContext again = ctx;
+    {
+        std::lock_guard lock(handover);
+        waiting.swap(after_sky);
+        after_sky.clear();
+        again.r3.u64 = after_sky_r3;
+    }
+    if (waiting.empty()) return;
+    walk = 2;
+    sub_82191328(again, base);
+    walk = 0;
+}
+// The marks on a mesh (822432F0) come after its materials. If its glass was left out, they wait for the second walk too.
+bool Marks(PPCContext& ctx, uint8_t* base, void (*draw)(PPCContext&, uint8_t*)) {  // false: draw as always
+    if (walk == 1) return !waiting.empty() && waiting.back() == mesh;
+    if (walk != 2 || marks) return false;
+    marks = true;
+    draw(ctx, base);
+    marks = false;
+    return true;
+}
+// Instances with materials of their own (82237770, +248), cars above all. They copy the mesh header to the stack, so its
+// address says nothing on another thread, or about which car it is: here the mesh goes by the instance.
+bool OwnMesh(PPCContext& ctx, uint8_t* base, void (*draw)(PPCContext&, uint8_t*)) {  // false: draw as always
+    const uint32_t who = ctx.r3.u32;
+    if (!walk || own_mesh == who || !Rd32(base, who + 248)) return false;
+    if (walk == 2 && !Waits(who)) { ctx.r3.u64 = 0; return true; }
+    Drawing own(own_mesh, who);
+    draw(ctx, base);
+    return true;
+}
+}  // namespace glass_last
+extern "C" void __imp__sub_82191108(PPCContext& ctx, uint8_t* base);
+PPC_FUNC(sub_82191108) {  // the sky
+    __imp__sub_82191108(ctx, base);
+    glass_last::AfterSky(ctx, base);
+}
 extern "C" void __imp__sub_822347C0(PPCContext& ctx, uint8_t* base);
 PPC_FUNC(sub_822347C0) {
+    if (glass_last::walk == 2 && !glass_last::Waits(ctx.r3.u32)) { ctx.r3.u64 = 0; return; }
+    glass_last::Drawing glass_object(glass_last::object, ctx.r3.u32);
     if (al_noprepass::Skip(ctx)) return;  // LOOK11 18b: far al object, pre-pass skipped (dist air_al_noprepass)
     al_noprepass::InstScope air_census_scope(ctx);  // LOOK11 air_draw_census (diagnostic)
     framecap::InstScope fc_inst(ctx);
@@ -3184,7 +3273,49 @@ PPC_FUNC(sub_822347C0) {
 }
 extern "C" void __imp__sub_8223E8D8(PPCContext& ctx, uint8_t* base);
 #include "native_mesh.inc"
+// The glasses the player can wear (bglas_*) have no glass material: their lenses share bb-standard and bb-cloth1 with
+// clothes and much else. So the glass fix at the draw hook (glass_alpha) knows them by the model that is being drawn instead.
+namespace eyewear {
+struct Model { uint32_t materials, first, all; };  // number of materials, name hash of the first, all name hashes folded
+constexpr Model kModels[] = {
+    {6, 0x66EDC24D, 0x47D63802},   // bglas_largeframed
+    {5, 0x2F42BB77, 0x6ACD326B},   // bglas_largeround
+    {18, 0x66EDC24D, 0x45FFA720},  // bglas_pimp
+    {10, 0x8345192A, 0x049E31A1},  // bglas_section9
+    {9, 0xEA90CA8A, 0x387AC3ED},   // bglas_slim
+    {10, 0x76A5D494, 0x1F3BFB91},  // bglas_smallround
+    {7, 0xE21C603D, 0x901E113E},   // bglas_stalker
+    {8, 0x4FA74D35, 0x045C83C1},   // bglas_sunglassesa
+    {14, 0x7142A248, 0xFB4454B5},  // bglas_ultor
+};
+thread_local uint32_t instance = 0;  // the render instance 8223E8D8 is drawing on this thread
+struct Scope {
+    uint32_t old;
+    explicit Scope(uint32_t now) : old(instance) { instance = now; }
+    ~Scope() { instance = old; }
+};
+bool Drawing(uint8_t* base) {
+    const uint32_t mesh = instance ? Rd32(base, instance + 24) : 0;
+    const uint32_t table = mesh ? Rd32(base, mesh + 12) : 0;
+    if (!table) return false;
+    const uint32_t count = Rd32(base, table) >> 16, materials = Rd32(base, table + 4);  // 56 bytes each, name hash at +4
+    if (!count || !materials) return false;
+    const uint32_t first = Rd32(base, materials + 4);
+    for (const Model& m : kModels) {
+        if (m.materials != count || m.first != first) continue;
+        uint32_t all = 0;
+        for (uint32_t i = 0; i < count; ++i) all = ((all << 5) | (all >> 27)) ^ Rd32(base, materials + i * 56 + 4);
+        return all == m.all;
+    }
+    return false;
+}
+}  // namespace eyewear
 PPC_FUNC(sub_8223E8D8) {
+    const uint32_t glass_mesh = !glass_last::walk ? 0
+        : glass_last::own_mesh ? glass_last::own_mesh : Rd32(base, ctx.r3.u32 + 24);
+    if (glass_last::walk == 2 && !glass_last::Waits(glass_mesh)) { ctx.r3.u64 = 0; return; }
+    glass_last::Drawing glass_drawing(glass_last::mesh, glass_mesh);
+    eyewear::Scope eyewear_scope(ctx.r3.u32);
     framecap::MeshScope fc_mesh(ctx);
     native_renderer_bridge::MeshScope bridge_mesh_scope(
         ctx.r6.u32, native_renderer_bridge::Enabled() ? Rd32(base, ctx.r3.u32 + 24) : 0u);
@@ -3440,6 +3571,10 @@ inline bool sr_rt_plain() {
     extern "C" void __imp__sub_##A(PPCContext& ctx, uint8_t* base);                      \
     static void sr_timed_##A(PPCContext& ctx, uint8_t* base);                              \
     PPC_FUNC(sub_##A) {                                                                    \
+        if (0x##A == 0x82191328 && glass_last::MainPass(ctx, base, sub_##A)) return;       \
+        if (0x##A == 0x8263ECD0 && glass_last::walk == 2) return;  /* the pass's clear */  \
+        if (0x##A == 0x822432F0 && glass_last::Marks(ctx, base, sub_##A)) return;          \
+        if (0x##A == 0x82237770 && glass_last::OwnMesh(ctx, base, sub_##A)) return;        \
         if (sr_rt_plain()) [[likely]] {                                                    \
             if (0x##A == 0x82193A20) cpu17_probe::Burn(1);                                 \
             if (0x##A == 0x821915E8) cpu17_probe::Burn(2);                                 \
@@ -3591,8 +3726,20 @@ namespace glass_alpha {
 // lenses at some angles. Disable it only for a glass draw with a pixel shader,
 // then restore it before another material can draw. Keep the state cache intact.
 bool IsGlass(uint32_t hash) {
+    // bb-glass1 _c, _mc, _ms, _s: lenses, about half of the cars
     return hash == 0xF04DA63F || hash == 0xFCAE7DF7 ||
-           hash == 0xE1196D93 || hash == 0xEDFAB65B;
+           hash == 0xE1196D93 || hash == 0xEDFAB65B ||
+           // bb-glass2 _c, _mc, _ms, _s: the windows of the other half
+           hash == 0xF20B1866 || hash == 0xEE1BD219 ||
+           hash == 0xF3ACC27D || hash == 0xEFBC0802;
+}
+uint32_t Shader(PPCContext& ctx, uint8_t* base) {  // name hash of the shader that is set, 0 = none
+    const uint32_t tls = Rd32(base, ctx.r13.u32);
+    const uint32_t state = Rd32(base, tls + 7692);
+    const uint32_t shader = Rd32(base, state + 4252);
+    if (shader == 0xFFFFFFFFu) return 0;
+    const uint32_t shaders = Rd32(base, state + 4280);
+    return shaders ? Rd32(base, shaders + shader * 12) : 0;
 }
 class DrawScope {
     PPCContext& ctx_;
@@ -3608,18 +3755,57 @@ public:
     DrawScope(PPCContext& ctx, uint8_t* base) : ctx_(ctx), base_(base) {
         const uint32_t device = ctx.r3.u32;
         if (!(Rd32(base, device + 10428) & 8) || !Rd32(base, device + 12200)) return;
-        const uint32_t tls = Rd32(base, ctx.r13.u32);
-        const uint32_t state = Rd32(base, tls + 7692);
-        const uint32_t shader = Rd32(base, state + 4252);
-        if (shader == 0xFFFFFFFFu) return;
-        const uint32_t shaders = Rd32(base, state + 4280);
-        if (!shaders || !IsGlass(Rd32(base, shaders + shader * 12))) return;
+        if (!IsGlass(Shader(ctx, base))) return;
         device_ = device;
         Set(false);
     }
     ~DrawScope() { if (device_) Set(true); }
     DrawScope(const DrawScope&) = delete;
     DrawScope& operator=(const DrawScope&) = delete;
+};
+// The player's glasses: drawn as always first (the frame, with the limit on), then once more for only the pixels the limit
+// threw away (the faint lens). That second time without writing depth: the eyes are models of their own and are drawn after
+// the glasses, a lens in the depth buffer would hide them. Only draws in colour that are blended by their opacity.
+bool HasLens(PPCContext& ctx, uint8_t* base) {
+    const uint32_t device = ctx.r3.u32;
+    return eyewear::instance && (Rd32(base, device + 10428) & 0xF) == 0xE && Rd32(base, device + 12200) &&  // limit on, >=
+           (Rd32(base, device + 10424) & 0x1F) == 6 && Rd32(base, device + 10332) && eyewear::Drawing(base);
+}
+class LensScope {
+    PPCContext& ctx_;
+    uint8_t* base_;
+    uint32_t device_;
+    bool depth_;
+    void Limit(uint32_t func) {  // RB_COLORCONTROL bits 0-2; off and on again so that the game sends the register
+        PPCContext scratch = ctx_;
+        scratch.r3.u64 = device_;
+        scratch.r4.u64 = 0;
+        __imp__sub_825CDB08(scratch, base_);
+        const uint32_t control = (Rd32(base_, device_ + 10428) & ~7u) | func;
+        *reinterpret_cast<volatile uint32_t*>(base_ + device_ + 10428) = __builtin_bswap32(control);
+        scratch = ctx_;
+        scratch.r3.u64 = device_;
+        scratch.r4.u64 = 1;
+        __imp__sub_825CDB08(scratch, base_);
+    }
+    void DepthWrite(bool on) {  // render state 48, as the game's own mesh draw does it
+        PPCContext scratch = ctx_;
+        scratch.r3.u64 = 48;
+        scratch.r4.u64 = on ? 1 : 0;
+        __imp__sub_8219F258(scratch, base_);
+    }
+public:
+    LensScope(PPCContext& ctx, uint8_t* base)
+        : ctx_(ctx), base_(base), device_(ctx.r3.u32), depth_((Rd32(base, device_ + 10420) & 4) != 0) {
+        Limit(1);  // less than the limit
+        if (depth_) DepthWrite(false);
+    }
+    ~LensScope() {
+        if (depth_) DepthWrite(true);
+        Limit(6);  // at least the limit, as before
+    }
+    LensScope(const LensScope&) = delete;
+    LensScope& operator=(const LensScope&) = delete;
 };
 }  // namespace glass_alpha
 #include "native_draw.inc"
@@ -3664,6 +3850,18 @@ static void sr_draw_indexed_hooked(PPCContext& ctx, uint8_t* base) {
         native_mesh::RecBefore(ctx, base);
         sr_draw_body(ctx, base);
         native_mesh::RecAfter(ctx, base);
+        return;
+    }
+    if (glass_last::walk && !glass_last::marks) {
+        const bool glass = glass_alpha::IsGlass(glass_alpha::Shader(ctx, base));
+        if (glass && glass_last::walk == 1) glass_last::LeaveOut();
+        if (glass == (glass_last::walk == 1)) return;
+    }
+    if (glass_alpha::HasLens(ctx, base)) [[unlikely]] {
+        PPCContext args = ctx, again = ctx;
+        sr_draw_body(ctx, base);
+        glass_alpha::LensScope lens(args, base);
+        sr_draw_body(again, base);
         return;
     }
     glass_alpha::DrawScope glass(ctx, base);
@@ -4172,6 +4370,16 @@ void MaybeLog(uint8_t* base) {
                     a, f, l, p >> 10, Rd32(base, kPool + 60) >> 10);
 }
 }  // namespace shadow_pool
+// More room for the shadows of a crowd. Every shadow mesh is skinned on the CPU into this
+// pool: 35 - 80 KB for a person within 15 m of the camera. 2 MB is full at 30 - 40 people;
+// whoever comes after that has no shadow in that frame, and as the order changes each frame,
+// shadows blink. Here the pool may grow to 6 MB; it still commits only what a frame needs,
+// from the common page pool. File "shadow_pool_off" = the game's 2 MB.
+extern "C" void __imp__sub_82633108(PPCContext& ctx, uint8_t* base);
+PPC_FUNC(sub_82633108) {  // a growable pool's setup: r3 pool, r4 page pool, r5 name, r6 most bytes
+    if (ctx.r3.u32 == shadow_pool::kPool && ctx.r6.u32 == 0x200000 && !FileExists("shadow_pool_off")) ctx.r6.u64 = 0x600000;
+    __imp__sub_82633108(ctx, base);
+}
 extern "C" void __imp__sub_82633340(PPCContext& ctx, uint8_t* base);
 PPC_FUNC(sub_82633340) {  // a mempool's allocation: counted for the shadow pool only
     const uint32_t pool = ctx.r3.u32, size = ctx.r4.u32, lr = uint32_t(ctx.lr);
@@ -4217,3 +4425,36 @@ extern "C" void __imp__sub_822366B8(PPCContext& ctx, uint8_t* base);
 PPC_FUNC(sub_822366B8) { ShadowLockGuard<__imp__sub_822366B8>(ctx, base, 268, 264); }
 extern "C" void __imp__sub_822335E8(PPCContext& ctx, uint8_t* base);
 PPC_FUNC(sub_822335E8) { ShadowLockGuard<__imp__sub_822335E8>(ctx, base, 364, 360); }
+
+// 25. Building shadows as far as the buildings. 82154530 (once a frame) sets how
+//    far from the camera the city casts shadows: Day_Shadow_Dist (125 m) and
+//    Night_Shadow_Dist (60 m) of gameplay_constants.xtbl. Display > Draw Distance
+//    draws the buildings from up to twice as far, but not their shadows. Here both
+//    distances grow with it (Original = the game's own), before the game reads
+//    them: a render job can read a result corrected afterwards too early, and the
+//    shadows flicker. File "city_shadow_dist_original" = always the game's own.
+namespace city_shadows {
+constexpr uint32_t kDistances[] = {0x838F85C0, 0x838F85C4};  // day, night (s32, metres)
+void Scale(uint8_t* base) {
+    static const bool off = FileExists("city_shadow_dist_original");
+    if (off) return;
+    static int32_t original[2] = {}, written[2] = {-1, -1};
+    const float scale = sr::DrawDistanceScale();
+    for (int i = 0; i < 2; ++i) {
+        const int32_t now = int32_t(Rd32(base, kDistances[i]));
+        if (now != written[i]) original[i] = now;
+        if (original[i] <= 0 || original[i] > 1000) continue;  // not loaded yet, or not what is expected
+        const int32_t want = int32_t(std::lround(float(original[i]) * scale));
+        if (want != now) {
+            Wr32(base, kDistances[i], uint32_t(want));
+            REXLOG_INFO("Building shadows: up to {} m by {} (the game's own: {} m)", want, i ? "night" : "day", original[i]);
+        }
+        written[i] = want;
+    }
+}
+}  // namespace city_shadows
+extern "C" void __imp__sub_82154530(PPCContext& ctx, uint8_t* base);
+PPC_FUNC(sub_82154530) {
+    city_shadows::Scale(base);
+    __imp__sub_82154530(ctx, base);
+}

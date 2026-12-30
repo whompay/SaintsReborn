@@ -487,6 +487,13 @@ fn build_game(
         ));
     }
 
+    r.status("Making the clothes fix");
+    if let Err(e) = make_clothes(r, tc, root, &game_build, &game_dir, &dist) {
+        r.log(format!(
+            "Warning: the clothes fix could not be made ({e}); clothes stay as in the original game."
+        ));
+    }
+
     if eos.is_none() {
         r.status("Online play (Epic)");
         let _ = fs::remove_file(dist.join("online_pack.txt"));
@@ -1374,6 +1381,43 @@ fn copy_to_dist(
     Ok(())
 }
 
+/// Builds a tool that reads the player's own packfiles (tools/<name>/<name>.cpp),
+/// or finds the one the game build made.
+fn packfile_tool(
+    r: &Reporter,
+    tc: &Toolchain,
+    root: &Path,
+    game_build: &Path,
+    name: &str,
+) -> Result<PathBuf> {
+    if cfg!(windows) {
+        return Ok(game_build.join(format!("{name}.exe")));
+    }
+    // The game build made a Windows program; build one for this PC.
+    let out = root.join("build").join("host").join(name);
+    let zlib = game_build.join("_deps").join("zlib-src");
+    let zc: Vec<PathBuf> = [
+        "adler32", "compress", "crc32", "deflate", "inffast", "inflate", "inftrees", "trees",
+        "uncompr", "zutil",
+    ]
+    .iter()
+    .map(|n| zlib.join(format!("{n}.c")))
+    .collect();
+    let wml = root.join("project").join("src").join("wml");
+    host_tool(
+        r,
+        tc,
+        &out,
+        &[
+            root.join("tools").join(name).join(format!("{name}.cpp")),
+            wml.join("packfile.cpp"),
+        ],
+        &zc,
+        &[wml, zlib],
+    )?;
+    Ok(out)
+}
+
 /// Keyboard/mouse button pictures, made from the player's own game files
 /// (they contain parts of the game's textures, so they are not downloaded).
 fn make_glyphs(
@@ -1384,40 +1428,31 @@ fn make_glyphs(
     game_dir: &Path,
     dist: &Path,
 ) -> Result<()> {
-    let exe = if cfg!(windows) {
-        game_build.join("glyphgen.exe")
-    } else {
-        // The game build made a Windows glyphgen; build one for this PC.
-        let out = root.join("build").join("host").join("glyphgen");
-        let zlib = game_build.join("_deps").join("zlib-src");
-        let zc: Vec<PathBuf> = [
-            "adler32", "compress", "crc32", "deflate", "inffast", "inflate", "inftrees", "trees",
-            "uncompr", "zutil",
-        ]
-        .iter()
-        .map(|n| zlib.join(format!("{n}.c")))
-        .collect();
-        host_tool(
-            r,
-            tc,
-            &out,
-            &[
-                root.join("tools").join("glyphgen").join("glyphgen.cpp"),
-                root.join("project")
-                    .join("src")
-                    .join("wml")
-                    .join("packfile.cpp"),
-            ],
-            &zc,
-            &[root.join("project").join("src").join("wml"), zlib.clone()],
-        )?;
-        out
-    };
-    let mut c = tc.env.command(&exe);
+    let mut c = tc
+        .env
+        .command(&packfile_tool(r, tc, root, game_build, "glyphgen")?);
     c.arg(game_dir.join("packfiles"))
         .arg(root.join("tools").join("glyphgen").join("art.txt"))
         .arg(dist.join("kbm_ui.bin"));
     run(r, c, "glyphgen", |_| {})
+}
+
+/// Clothes fix: new bone weights for a few models, worked out from the
+/// player's own game files.
+fn make_clothes(
+    r: &Reporter,
+    tc: &Toolchain,
+    root: &Path,
+    game_build: &Path,
+    game_dir: &Path,
+    dist: &Path,
+) -> Result<()> {
+    let mut c = tc
+        .env
+        .command(&packfile_tool(r, tc, root, game_build, "clothesfix")?);
+    c.arg(game_dir.join("packfiles"))
+        .arg(dist.join("core").join("ClothesFix").join("clothes.bin"));
+    run(r, c, "clothesfix", |_| {})
 }
 
 #[cfg(test)]

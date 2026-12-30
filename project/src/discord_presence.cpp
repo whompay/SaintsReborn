@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -42,6 +43,8 @@ namespace {
 constexpr const char* kApplicationId = "1555304828085870663";
 
 uint8_t* g_base = nullptr;
+std::mutex g_memory_mutex;  // held while the thread reads guest memory
+bool g_stop = false;        // under g_memory_mutex
 
 uint32_t Load32(uint32_t address) {
   uint32_t v;
@@ -173,7 +176,11 @@ void Run(std::string app_id) {
     auto last_sent = std::chrono::steady_clock::time_point{};
     while (true) {
       std::string details, state;
-      Describe(details, state);
+      {
+        std::lock_guard<std::mutex> lock(g_memory_mutex);
+        if (g_stop) return;
+        Describe(details, state);
+      }
       const std::string key = details + "\n" + state;
       const auto now = std::chrono::steady_clock::now();
       // Discord takes at most 5 updates per 20 s; send on change (and once a minute).
@@ -229,4 +236,9 @@ void sr::StartDiscordPresence(const std::filesystem::path& exe_dir, uint8_t* gue
   (void)exe_dir;
   (void)guest_base;
 #endif
+}
+
+void sr::StopDiscordPresence() {
+  std::lock_guard<std::mutex> lock(g_memory_mutex);
+  g_stop = true;
 }

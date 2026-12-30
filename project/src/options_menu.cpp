@@ -628,6 +628,8 @@ void sr::ApplyStartupGraphics(bool weak_gpu) {
               from_file ? "shadows.txt" : weak_gpu ? "default for weak GPUs" : "default");
 }
 
+float sr::DrawDistanceScale() { return 1.0f / kDistanceScale[g_draw_distance]; }
+
 int sr::AspectFrameWidth() {
   if (g_frame_running >= 0) return kFrames[g_frame_running].w;
   if (g_aspect_running == kAspectDefault) return 0;

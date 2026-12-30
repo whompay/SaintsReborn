@@ -58,6 +58,8 @@ std::atomic<int> g_device{0};   // 0 controller, 1 keyboard/mouse
 std::atomic<int> g_context{1};
 std::atomic<int> g_loaded{0};  // 1 kbm_ui.bin loaded, -1 missing or damaged
 std::once_flag g_start;
+std::atomic<bool> g_stop{false};
+std::mutex g_memory_mutex;  // held by the thread while it uses guest memory
 
 uint64_t Key(const uint8_t* page) {
   // Sixteen 8-byte samples spread over the first 4 KB of the texture.
@@ -436,7 +438,7 @@ void ScanView(uint8_t* base, uint32_t view, size_t slice, size_t& scanned) {
     g_found_fonts.push_back({address, font});
     REXLOG_INFO("Glyphs: {}{} found at {:08X}", t.small ? "" : "font ", t.name, address);
   };
-  for (; piece < end; piece += slice * kPage) {
+  for (; piece < end && !g_stop.load(); piece += slice * kPage) {
     count = std::min(slice, size_t(end - piece) / kPage);
     ReadablePages(piece, count, readable);
     for (size_t i = 0; i < count; ++i) {
@@ -483,6 +485,8 @@ void Worker() {
   int last_logged_count = -1;
   for (;;) {
     std::this_thread::sleep_for(milliseconds(100));
+    std::lock_guard<std::mutex> lock(g_memory_mutex);
+    if (g_stop.load()) return;
     uint8_t* base = g_base.load();
     if (!base) continue;
     const auto now = steady_clock::now();
@@ -562,6 +566,11 @@ void GlyphsNoteInput(uint8_t* base, bool controller_used, bool kbm_used, GlyphCo
 #else
   (void)base; (void)controller_used; (void)kbm_used; (void)context;
 #endif
+}
+
+void StopGlyphs() {
+  g_stop.store(true);  // a scan ends after the piece it is at
+  std::lock_guard<std::mutex> lock(g_memory_mutex);
 }
 
 }  // namespace sr

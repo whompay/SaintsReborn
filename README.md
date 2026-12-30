@@ -157,7 +157,7 @@ Options, set by creating a file next to `saintsrow.exe`:
 | `audio_gain.txt` | Sound volume as a factor from `0.05` to `2.0`; `1.0` is the game's own mix. |
 | `fps_cap.txt` | Frame rate cap. F10 writes it for you. |
 | `physical_ext.txt` | A second 512 MB block of console memory, used by the co-op mod for other players' clothing and bodies: `1` (the default) or `0` for the console's 512 MB only. The block needs Direct3D 12 on an AMD GPU; with other GPUs or Vulkan the game runs without it. |
-| `draw_distance.txt` | From how far away buildings, trees, people and cars are drawn in detail: `0` as in the original, `1` a third further, `2` twice as far. The options menu writes it for you. |
+| `draw_distance.txt` | From how far away buildings, trees, people and cars are drawn in detail: `0` as in the original, `1` a third further, `2` twice as far. The shadows of buildings reach as much further. The options menu writes it for you. |
 | `scene_post` | The lighting effects (ambient occlusion, bloom, exposure, haze). The Lighting rows in the options menu write it for you: Lighting Style is `Off` (the original picture) until you choose one. Direct3D 12 only. |
 | `gpu_queue.txt` | How many GPU command buffers may be queued, `16` by default (`4` on PCs with fewer than 4 CPU cores). `0` waits for every buffer (slower, for troubleshooting). |
 | `gpu_max_lag.txt` | How far the GPU thread may fall behind the game, in microseconds, `4000` by default. `0` means no limit. |
@@ -186,6 +186,7 @@ input. This repository adds the Saints Row-specific parts:
 | `project/src/render_fixes.cpp` | Rendering setup changes for PC (single-pass rendering) |
 | `project/src/kbm.cpp`, `project/src/glyphs.cpp` | Keyboard and mouse controls; controller / keyboard button prompts |
 | `tools/glyphgen` | Makes the keyboard button pictures from your game files during setup |
+| `tools/clothesfix`, `core/ClothesFix` | Clothes and hair that move with the body, worked out from your game files during setup |
 | `project/src/wml`, `project/launcher` | Whompay's Mod Loader and its launcher |
 | `modding` | Mod API header, examples and documentation |
 | `patches/rexglue-sdk` | Changes to the SDK that the game needs (a patch series per topic) |
