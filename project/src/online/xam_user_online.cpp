@@ -346,6 +346,8 @@ std::string DescribeAnswer(const std::vector<StatsView>& answer) {
   return s.empty() ? std::string(" (nothing)") : s;
 }
 
+// The game reads the next page (page down, sub_8233B9E8) from the same handle,
+// so each read goes on at the rank after the last row of the one before.
 class StatsEnumerator final : public LiveEnumerator {
  public:
   StatsEnumerator(std::vector<StatsSpec> specs, std::string request, uint32_t rows)
@@ -353,14 +355,23 @@ class StatsEnumerator final : public LiveEnumerator {
   uint32_t ItemSize() const override { return StatsBufferSize(specs_, rows_); }
   uint32_t Fill(uint32_t buffer_ptr, uint32_t buffer_size, uint32_t& written) override {
     if (done_) return X_ERROR_NO_MORE_FILES;
-    done_ = true;
+    done_ = true;  // until this answer says there is more
     const auto answer = QueryStats(request_);
+    const StatsView* page = nullptr;
+    for (const auto& v : answer)
+      if (!v.rows.empty() && !page) page = &v;
+    if (!page && !first_) return X_ERROR_NO_MORE_FILES;
     if (!FillStats(buffer_ptr, Guest(buffer_ptr), std::min(buffer_size, ItemSize()), specs_, answer, rows_)) {
       ONLINE_WARN("LIVE leaderboards '{}': buffer of {} bytes too small", request_, buffer_size);
       written = 0;
       return X_ERROR_INSUFFICIENT_BUFFER;
     }
     ONLINE_INFO("LIVE leaderboards '{}':{}", request_, DescribeAnswer(answer));
+    first_ = false;
+    if (page && page->rows.back().rank && page->rows.back().rank < page->total) {
+      request_ = std::format("rank {} {} ", page->rows.back().rank + 1, rows_) + SpecViews(specs_, ' ');
+      done_ = false;
+    }
     written = 1;
     return X_ERROR_SUCCESS;
   }
@@ -369,7 +380,7 @@ class StatsEnumerator final : public LiveEnumerator {
   std::vector<StatsSpec> specs_;
   std::string request_;
   uint32_t rows_;
-  bool done_ = false;
+  bool first_ = true, done_ = false;
 };
 
 // TrueSkill (views 0xFFFF0000 + mode, server/gangs/skill.js): this player's
