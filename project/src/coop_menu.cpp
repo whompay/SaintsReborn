@@ -337,7 +337,13 @@ bool RankedLobby(uint8_t* base) { return R32(base, kLobbyKindVar) == 2; }
 // Set by SoloStartPoll once a hosted matchmade lobby has had 2+ players for
 // kMatchWaitMs: "Players to Start" no longer holds the match back.
 std::atomic<int> g_mm_need_override{0};
+// Gang Match (MULTIPLAYER > GANGS): a gang's leader searches with the whole
+// gang, and the other side is another gang. Flag set when matchmaking starts
+// (sub_8239C520).
+constexpr uint32_t kGangMatchVar = 0x8370F190u;
+bool GangMatch(uint8_t* base) { return Host(base, kGangMatchVar)[0] != 0; }
 int EffectiveMinPlayers(uint8_t* base) {
+  if (GangMatch(base)) return 2;  // two gangs of 1 or more: HoldGangMatch below
   const int forced = g_mm_need_override.load();
   const int v = forced ? std::min(MinPlayers(), forced) : MinPlayers();
   return RankedLobby(base) ? std::max(v, kRankedMinPlayers) : v;
@@ -1637,12 +1643,6 @@ bool sr::CoopResumePulse() {
 // while other players were still joining, and they ended up searching on
 // their own. A host alone now waits 20 s, so searching players can still
 // find this game first.
-// Gang Match (MULTIPLAYER > GANGS): a gang's leader searches with the whole
-// gang, and the other side is another gang. Flag set when matchmaking starts
-// (sub_8239C520).
-constexpr uint32_t kGangMatchVar = 0x8370F190u;
-bool GangMatch(uint8_t* base) { return Host(base, kGangMatchVar)[0] != 0; }
-
 // The groups of players in a hosted matchmaking lobby: 12 records of 608
 // bytes, first word = players in the group. Two gangs of about the same size
 // are there (the game's own rule, sub_823616C8: at most one player apart)?
@@ -1656,6 +1656,16 @@ bool TwoGangsIn(uint8_t* base) {
     ++groups;
   }
   return groups == 2 && std::abs(sizes[0] - sizes[1]) <= 1;
+}
+
+// The game starts a hosted match by the number of players alone, so a gang of
+// 2 would play against nobody: no start time (0x8282B708) until the other gang
+// is in. sub_82362108 sets it on every join / leave / finished connection.
+void HoldGangMatch(uint8_t* base) {
+  constexpr uint32_t kStartAt = 0x8282B708u;
+  if (!GangMatch(base) || int32_t(R32(base, kStartAt)) < 0 || TwoGangsIn(base)) return;
+  W32(base, kStartAt, 0xFFFFFFFFu);
+  REXLOG_INFO("Gang Match: waiting for another gang before the match starts");
 }
 
 int GangSearchSignal(uint32_t what) {  // online/xgi_live.cpp
@@ -1784,7 +1794,7 @@ void SoloStartPoll(uint8_t* base) {
   // Only a host alone with "Players to Start: 1": with more players the
   // game's own join / leave handling sets (and keeps) the countdown.
   const uint32_t players = std::max<uint32_t>(count, 1u);
-  if (players != 1 || need != 1 || RankedLobby(base)) return;
+  if (players != 1 || need != 1 || RankedLobby(base) || GangMatch(base)) return;
   if (start_at >= 0) return;  // the game has a start time: never shorten it
   W32(base, kStartAt, (clock + kSoloStartWaitMs) % 0x6B49D200u);
   REXLOG_INFO("Matchmaking: alone with Players to Start 1: match starts in {} s unless someone joins",
@@ -1809,8 +1819,17 @@ PPC_FUNC(sub_823647A8) {
     std::memcpy(kept, level, 8);
     std::memset(level, 0, 8);
   }
+  if (Host(base, 0x8370EB4Fu + 1613)[0]) HoldGangMatch(base);  // hosting: before the host loop looks at the start time
   __imp__sub_823647A8(ctx, base);
   if (level) std::memcpy(level, kept, 8);
+}
+
+// Players of a hosted match changed: sets or clears its start time.
+extern "C" void __imp__sub_82362108(PPCContext& ctx, uint8_t* base);
+PPC_FUNC(sub_82362108) {
+  ApplyMinPlayers(base);
+  __imp__sub_82362108(ctx, base);
+  HoldGangMatch(base);
 }
 
 // One step of the search for a match (before the game hosts one itself).

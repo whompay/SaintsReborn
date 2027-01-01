@@ -86,3 +86,9 @@ address = 0x8265F660
 name = "SrClampByteR8"
 registers = ["r8"]
 after_instruction = true
+
+[[entrypoint.midasm_hook]]
+address = 0x82392970
+name = "SrGangMatchMinPlayers"
+registers = ["r6"]
+jump_address_on_true = 0x82392988

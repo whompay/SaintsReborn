@@ -24,3 +24,8 @@ bool SrSkipNullVoiceDispatch(PPCRegister& r28) {
 void SrClampByteR10(PPCRegister& r10) { r10.u64 &= 0xFFu; }
 void SrClampByteR7(PPCRegister& r7) { r7.u64 &= 0xFFu; }
 void SrClampByteR8(PPCRegister& r8) { r8.u64 &= 0xFFu; }
+
+// sub_82392758 @ 0x82392970: BEGIN GAME in a gang lobby. The game wants 2
+// players (r6) of the gang there; here 1 is enough, so gangs can play 1 v 1.
+// The checks after it (everyone in the same gang, the mode's limits) stay.
+bool SrGangMatchMinPlayers(PPCRegister& r6) { return r6.s32 >= 1; }
