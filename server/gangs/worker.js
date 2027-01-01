@@ -1,6 +1,6 @@
 // Saints Reborn gangs server: a small stand-in for the DemonWare 1.7 lobby
 // ("MatchMaking Service") Saints Row's multiplayer gangs used.
-// Cloudflare Worker + D1. See research/gangs-restoration.md for the protocol.
+// Cloudflare Worker + D1.
 //
 // The game (gangs_bridge.cpp) POSTs the DemonWare stream frames it wrote to
 // /dw and gets back the frames the game should read. Frame: u16 little-endian
@@ -10,6 +10,8 @@
 // 4 stats, 6 mail, 8 misc), payload [u8 slot][u8 seq][u8 task][u8 user][args].
 // Reply: type 1, [u8 slot][u8 seq][u32 error][u8 task][...results].
 // Message 7 = login: untyped, i32 325 + 128-byte ticket (XUID at 25, name at 33).
+
+import { LB_SCHEMA, lbPlayer, lbWrite, lbRead } from './leaderboards.js';
 
 const T = { BOOL: 1, I8: 2, U8: 3, I16: 5, U16: 6, I32: 7, U32: 8, I64: 9, U64: 10, F32: 13, STR: 16, BLOB: 19 };
 const WIDTH = { 1: 1, 2: 8, 3: 8, 5: 16, 6: 16, 7: 32, 8: 32, 9: 64, 10: 64, 13: 32 };
@@ -331,20 +333,105 @@ async function handleTask(env, me, service, payload) {
       return ok();
     }
   } else if (service === 4) {  // ----------------------------------- stats
-    // 1 write, 3 read by entity, 5 read range, 6 ?: accepted, nothing stored yet
-    // is shown ("no statistics available"). Writes are kept for later.
-    if (task === 1) {
-      const vals = readRest(r);
-      await note(db, me.xuid, `stats write ${JSON.stringify(vals)}`);
-      return ok();
-    }
-    if (task === 3 || task === 5) return ok((w) => w.u32(0));
-    return ok();
+    return await teamStats(db, me, task, r, ok, fail);
   } else if (service === 8) {
     return ok();
   }
   await note(db, me.xuid, `unhandled ${service}/${task} ${JSON.stringify(readRest(r))}`);
   return ok();
+}
+
+// Gang statistics. Boards: 2 wins / losses (i32, u32), 3 cash / members (i64,
+// u32). A row the game writes starts with a rating it leaves to the server (the
+// biggest i64), and it cannot know the member count (the biggest i32).
+//   1 write       u8, i32 board, u64 team, row: a Gang Match result (one player
+//                 per gang: 1 win or 1 loss), or what a player earned in a match
+//   3 read team   i32 board, u64 team
+//   5 read page   i32 board, u64 team to centre on (0 = none), u64 first rank, i64 rows
+//   6 sent after every write (rank again): the ranks here are always current
+// Answer to 3 .. 6: u32 rows, u32 rows on the whole board, then the rows:
+//   u64 team, i64 rating, u64 rank, name, board fields.
+const BOARD_RECORD = 2, BOARD_CASH = 3;
+const MIN_MATCHES = 10;         // the game shows "N/R" below this: those gangs come last
+const MAX_STAT_ROWS = 20;       // the game's result buffer
+const MAX_EARNED = 1000000;     // most cash one match may bring
+const RESULT_GAP = 60, CASH_GAP = 20;  // s between two writes that count
+
+const MEMBER_COUNT = '(SELECT COUNT(*) FROM members m WHERE m.team_id = t.id)';
+const STAT_BOARDS = {
+  [BOARD_RECORD]: {
+    listed: 't.wins + t.losses > 0',
+    order: `(t.wins + t.losses >= ${MIN_MATCHES}) DESC, t.wins DESC, t.losses, t.id`,
+    rating: 't.wins',
+    row: (w, x) => w.i32(x.wins).u32(x.losses),
+  },
+  [BOARD_CASH]: {  // the board shows cash per member
+    listed: 't.cash > 0',
+    order: `t.cash / MAX(${MEMBER_COUNT}, 1) DESC, t.cash DESC, t.id`,
+    rating: 't.cash',
+    row: (w, x) => w.i64(x.cash).u32(x.members),
+  },
+};
+
+async function teamStats(db, me, task, r, ok, fail) {
+  if (task === 1) {
+    r.u8();
+    const board = r.i32(), team = Number(r.u64());
+    r.i64();
+    if (await memberRole(db, team, me.xuid) === null) return fail(ERR.NOT_ALLOWED);
+    // Counted writes, so a repeated one is not counted twice: a gang's results, a player's earnings.
+    const fresh = async (entity, gap) => {
+      const last = await one(db, 'SELECT updated FROM stats WHERE entity = ? AND board = ?', entity, board);
+      if (last && now() - last.updated < gap) return false;
+      await run(db, 'INSERT OR REPLACE INTO stats (entity, board, data, updated) VALUES (?, ?, ?, ?)', entity, board, me.xuid, now());
+      return true;
+    };
+    if (board === BOARD_RECORD) {
+      const wins = r.i32(), losses = r.u32();
+      if (!(wins === 1 && losses === 0) && !(wins === 0 && losses === 1)) return fail(ERR.GENERIC);
+      const used = await fresh(`team:${team}`, RESULT_GAP);
+      if (used) await run(db, 'UPDATE teams SET wins = wins + ?, losses = losses + ? WHERE id = ?', wins, losses, team);
+      await note(db, me.xuid, `gang match: ${team} ${wins ? 'won' : 'lost'}${used ? '' : ' (repeated)'}`);
+      return ok();
+    }
+    if (board === BOARD_CASH) {
+      const cash = Number(r.i64());
+      if (cash < 0 || cash > MAX_EARNED) return fail(ERR.GENERIC);
+      if (cash > 0 && await fresh(`player:${me.xuid}`, CASH_GAP)) {
+        await run(db, 'UPDATE teams SET cash = cash + ? WHERE id = ?', cash, team);
+        await note(db, me.xuid, `gang cash: ${team} +${cash}`);
+      }
+      return ok();
+    }
+    return fail(ERR.GENERIC);
+  }
+  if (task !== 3 && task !== 5) return ok(task === 6 ? (w) => w.u32(0) : undefined);
+
+  const board = r.i32(), b = STAT_BOARDS[board];
+  const team = Number(r.u64());
+  if (!b) return ok((w) => w.u32(0));
+  let first = 1, count = 1;
+  if (task === 5) {
+    first = Number(BigInt.asIntN(64, r.u64()));
+    count = Math.max(1, Math.min(MAX_STAT_ROWS, Number(r.i64())));
+  }
+  const ranked = `SELECT t.id, t.name, t.wins, t.losses, t.cash, ${MEMBER_COUNT} AS members, ${b.rating} AS rating,
+    ROW_NUMBER() OVER (ORDER BY ${b.order}) AS rank FROM teams t WHERE ${b.listed}`;
+  if (team) {
+    const mine = await one(db, `SELECT rank FROM (${ranked}) WHERE id = ?`, team);
+    if (!mine) return ok((w) => w.u32(0));
+    first = task === 3 ? mine.rank : mine.rank - Math.floor(count / 2);
+  }
+  const total = (await one(db, `SELECT COUNT(*) AS n FROM teams t WHERE ${b.listed}`)).n;
+  if (team) first = Math.min(first, total - count + 1);  // the last page is a full one
+  first = Math.max(1, first);
+  const rows = await q(db, `SELECT * FROM (${ranked}) WHERE rank >= ? ORDER BY rank LIMIT ?`, first, count);
+  return ok((w) => {
+    w.u32(rows.length);
+    if (!rows.length) return;
+    w.u32(total);
+    for (const x of rows) b.row(w.u64(x.id).i64(x.rating).u64(x.rank).str(x.name), x);
+  });
 }
 
 function readRest(r) {
@@ -372,6 +459,7 @@ function writeValues(w, vals) {
 export async function ensureSchema(db) {
   try { await db.prepare('ALTER TABLE players ADD COLUMN alt TEXT').run(); } catch (_) {}  // older databases
   for (const s of SCHEMA) await db.prepare(s).run();
+  for (const s of LB_SCHEMA) await db.prepare(s).run();
 }
 
 // Ties the friends-list XUID of this player's Epic id to their gang account and
@@ -439,6 +527,19 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === '/' || url.pathname === '/health') {
       return new Response('Saints Reborn gangs server\n', { headers: { 'content-type': 'text/plain' } });
+    }
+    if ((url.pathname === '/lb/write' || url.pathname === '/lb/read') && request.method === 'POST') {
+      // Leaderboards (leaderboards.js): plain text, the gang account by X-SR-Xuid + X-SR-Key.
+      if (!schemaReady) { await ensureSchema(env.DB); schemaReady = true; }
+      const text = await request.text();
+      if (text.length > 32768) return new Response('too big', { status: 413 });
+      const puid = (request.headers.get('x-sr-puid') || '').toLowerCase();
+      const who = await lbPlayer(env.DB, (request.headers.get('x-sr-xuid') || '').toLowerCase(),
+                                 (request.headers.get('x-sr-key') || '').toLowerCase(), request.headers.get('x-sr-name') || '',
+                                 /^[0-9a-f]{16,64}$/.test(puid) ? puid : '', bindAlt);
+      if (who.status !== 200) return new Response('forbidden', { status: who.status });
+      const out = url.pathname === '/lb/write' ? await lbWrite(env.DB, who.me, text) : await lbRead(env.DB, who.me, text);
+      return new Response(out, { headers: { 'content-type': 'text/plain' } });
     }
     if (url.pathname !== '/dw' || request.method !== 'POST') return new Response('not found', { status: 404 });
     const session = request.headers.get('x-sr-session') || '';

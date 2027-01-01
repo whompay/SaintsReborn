@@ -75,8 +75,10 @@ uint64_t ProfileXuid();
 // Leaderboards (xam_user_online.cpp).
 uint32_t LiveStatsRead(uint32_t num_xuids, uint32_t xuids_ptr, uint32_t num_specs, uint32_t specs_ptr,
                        uint32_t results_size, uint32_t results_ptr);
+void LiveSkillRefresh(int delay_ms);  // this player's TrueSkill, in the background
 void LiveStatsWrite(uint32_t session_obj, uint64_t xuid, uint32_t num_views, uint32_t views_ptr,
-                    uint32_t session_flags, int others, bool ranked);
+                    uint32_t session_flags, int others, bool ranked, int skill_board,
+                    uint64_t session_id);
 
 // Enumerators served by this layer (stats, friends): a handle XamEnumerate
 // fills from Fill (returns X_ERROR_NO_MORE_FILES when done).

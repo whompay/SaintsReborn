@@ -44,6 +44,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -1636,10 +1637,85 @@ bool sr::CoopResumePulse() {
 // while other players were still joining, and they ended up searching on
 // their own. A host alone now waits 20 s, so searching players can still
 // find this game first.
+// Gang Match (MULTIPLAYER > GANGS): a gang's leader searches with the whole
+// gang, and the other side is another gang. Flag set when matchmaking starts
+// (sub_8239C520).
+constexpr uint32_t kGangMatchVar = 0x8370F190u;
+bool GangMatch(uint8_t* base) { return Host(base, kGangMatchVar)[0] != 0; }
+
+// The groups of players in a hosted matchmaking lobby: 12 records of 608
+// bytes, first word = players in the group. Two gangs of about the same size
+// are there (the game's own rule, sub_823616C8: at most one player apart)?
+bool TwoGangsIn(uint8_t* base) {
+  int32_t sizes[2] = {};
+  int groups = 0;
+  for (uint32_t i = 0; i < 12; ++i) {
+    const int32_t n = int32_t(R32(base, 0x83A20830u + i * 608));
+    if (n <= 0) continue;
+    if (groups < 2) sizes[groups] = n;
+    ++groups;
+  }
+  return groups == 2 && std::abs(sizes[0] - sizes[1]) <= 1;
+}
+
+int GangSearchSignal(uint32_t what) {  // online/xgi_live.cpp
+  using Fn = int (*)(uint32_t);
+  static const Fn fn = [] {
+    HMODULE m = GetModuleHandleW(nullptr);
+    return m ? reinterpret_cast<Fn>(GetProcAddress(m, "SrGangSearch")) : nullptr;
+  }();
+  return fn ? fn(what) : -1;
+}
+std::atomic<int64_t> g_gang_search_ms{0};  // last step of a gang search, 0 = none
+
+// The game searches once and hosts when nothing was found. Two gangs that
+// search at the same time then both host and wait for good, and a host with a
+// gang around it can't move to the other one. So a gang searches again every
+// 2 s before it hosts: for kGangSearchMs when no other gang is looking, or when
+// this one goes first (lowest session id, SrGangSearch); the others keep
+// searching and find it. Returns false when the search step sub_823630B0
+// should not run this time. Its state (bytes at 0x8370F190): +1 results are
+// in, +2 search running, +8 current result (-1 before the first), +14 results
+// came from another member's search; the results at [0x8306861C].
+constexpr int64_t kGangSearchMs = 8000, kGangSearchLimitMs = 45000, kGangSearchGapMs = 2000;
+bool GangSearchStep(uint8_t* base) {
+  static int64_t started = 0, next = 0, jitter = 0;
+  const int64_t now = int64_t(SteadyMs());
+  if (now - g_gang_search_ms.load() > 3000) {
+    started = now;
+    next = 0;
+    jitter = int64_t(std::random_device{}() % 25000);  // used when our lobby is not advertised
+    REXLOG_INFO("Gang Match: searching for another gang");
+  }
+  g_gang_search_ms = now;
+  uint8_t* st = Host(base, kGangMatchVar);
+  const uint32_t what = 0x01000000u | (R32(base, 0x827AD2F0u) & 0xFFFF) << 8 | (RankedLobby(base) ? 1u : 0u);
+  const int before = GangSearchSignal(what);
+  const int64_t waited = now - started;
+  const int64_t limit = before > 0 ? kGangSearchLimitMs : before == 0 ? kGangSearchMs : kGangSearchMs + jitter;
+  if (int32_t(R32(base, kGangMatchVar + 8)) == -1 && (st[1] || st[14])) {
+    const uint32_t results = R32(base, 0x8306861Cu);
+    const bool none = st[14] || !results || R32(base, results) == 0;
+    if (none && waited < limit) {
+      st[1] = st[2] = st[14] = 0;
+      W32(base, 0x8306861Cu, 0);
+      next = now + kGangSearchGapMs;
+      return false;
+    }
+    REXLOG_INFO("Gang Match: {} after {} s ({} gang(s) before this one)",
+                none ? "no other gang yet, hosting" : "found a gang", waited / 1000, before);
+  }
+  return st[1] || st[2] || st[14] || now >= next;
+}
+
 constexpr uint32_t kSoloStartWaitMs = 20000;
 constexpr uint32_t kMatchWaitMs = 60000, kMatchCountdownMs = 10000;
 void SoloStartPoll(uint8_t* base) {
   constexpr uint32_t kMm = 0x8370EB4Fu, kStartAt = 0x8282B708u, kClock = 0x827AA6E0u;
+  if (const int64_t at = g_gang_search_ms.load(); at && int64_t(SteadyMs()) - at > 3000) {
+    g_gang_search_ms = 0;  // hosting, joined or left
+    GangSearchSignal(0);
+  }
   ApplyMinPlayers(base);  // keeps ranked at 2+ even if the lobby kind changed after the menus were built
   const bool screen = SteadyMs() - g_mm_update_ms.load() < 1000;
   const uint8_t mm_host = Host(base, kMm + 1606)[0];
@@ -1681,6 +1757,7 @@ void SoloStartPoll(uint8_t* base) {
       if (merge && merge()) return;
     }
   }
+  // (Not for a Gang Match: until the other gang is in, there is nobody to play.)
   // 2+ players for 60 s: start whatever "Players to Start" says (2026-10-28:
   // hosts on 4 / 7 kept 2-6 players on "Finding matches" forever). The need
   // drops to 2 (the game's own join / leave handling then agrees) and, if the
@@ -1689,7 +1766,7 @@ void SoloStartPoll(uint8_t* base) {
   {
     static auto wait_since = std::chrono::steady_clock::time_point{};
     const auto now = std::chrono::steady_clock::now();
-    if (count >= 2 && need > 2) {
+    if (count >= 2 && need > 2 && (!GangMatch(base) || TwoGangsIn(base))) {
       if (wait_since == std::chrono::steady_clock::time_point{}) wait_since = now;
       if (now - wait_since >= std::chrono::milliseconds(kMatchWaitMs)) {
         g_mm_need_override.store(2);
@@ -1700,7 +1777,7 @@ void SoloStartPoll(uint8_t* base) {
         wait_since = {};
         return;
       }
-    } else if (count < 2) {
+    } else if (count < 2 || GangMatch(base)) {
       wait_since = {};
     }
   }
@@ -1718,7 +1795,29 @@ void SoloStartPoll(uint8_t* base) {
 extern "C" void __imp__sub_823647A8(PPCContext& ctx, uint8_t* base);
 PPC_FUNC(sub_823647A8) {
   g_mm_update_ms = SteadyMs();
+  // In a party the member with the highest TrueSkill does the search for
+  // everyone. This was never the case here (the level was always 0), and the
+  // leader searching for the party is what works: the level (column 0 of the
+  // second view of the results at [0x83067F8C]) reads 0 in here. The game's
+  // achievements for it look at the end of a match (sub_8235FE58).
+  uint8_t* level = nullptr;
+  if (const uint32_t views = R32(base, 0x83067F8Cu); views > 0x10000)
+    if (const uint32_t rows = R32(base, views + 28); rows > 0x10000)
+      if (const uint32_t columns = R32(base, rows + 44); columns > 0x10000) level = Host(base, columns + 16);
+  uint8_t kept[8];
+  if (level) {
+    std::memcpy(kept, level, 8);
+    std::memset(level, 0, 8);
+  }
   __imp__sub_823647A8(ctx, base);
+  if (level) std::memcpy(level, kept, 8);
+}
+
+// One step of the search for a match (before the game hosts one itself).
+extern "C" void __imp__sub_823630B0(PPCContext& ctx, uint8_t* base);
+PPC_FUNC(sub_823630B0) {
+  if (GangMatch(base) && !GangSearchStep(base)) return;
+  __imp__sub_823630B0(ctx, base);
 }
 
 bool sr::MatchmakingScreenActive() { return SteadyMs() - g_mm_update_ms.load() < 1500; }

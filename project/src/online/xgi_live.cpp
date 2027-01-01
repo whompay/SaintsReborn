@@ -8,8 +8,9 @@
 // with it, the slot counts and the host's contexts / properties goes into the
 // host's member attributes of the shared EOS LAN lobby (eos_lan.cpp).
 // XSessionSearch* returns every other player's advert whose contexts match the
-// search's contexts (a context only counts when both sides have it). Joining
-// then runs over the EOS LAN like System Link.
+// search's contexts (a context only counts when both sides have it) and that is
+// a Gang Match lobby exactly when the search is for one. Joining then runs over
+// the EOS LAN like System Link.
 //
 // Advert (hex text): version 2 | XSESSION_INFO 60 | open public, open private,
 // filled public, filled private (u8 each) | u8 contexts, (u32 id, u32 value)*
@@ -111,6 +112,14 @@ void Put32(std::vector<uint8_t>& v, uint32_t x) {
 constexpr uint32_t kContextGameType = 0x800A;  // X_CONTEXT_GAME_TYPE: 0 ranked, 1 standard
 constexpr uint32_t kFlagMatchmaking = 0x8, kFlagArbitration = 0x10;
 
+// Gang Matches (MULTIPLAYER > GANGS): the game hosts and searches with this
+// property on 1 (sub_82363FB0, sub_8235F070), everything else with 0.
+constexpr uint32_t kPropGangMatch = 0x10000036;
+// Ours, in the advert of a gang's own lobby while its leader searches for
+// another gang (SrGangSearch): mode and kind of match looked for.
+constexpr uint32_t kPropGangSearching = 0x1000FFF0;
+uint32_t g_gang_searching = 0;  // needs g_live.mutex; 0 = not searching
+
 // Needs g_live.mutex.
 bool HostingRankedLocked() {
   auto it = g_live.contexts.find(kContextGameType);
@@ -161,7 +170,12 @@ void PublishAdvertLocked() {
   }
   std::vector<std::pair<uint32_t, std::vector<uint8_t>>> props;
   for (auto& [id, bytes] : g_live.properties)
-    if (bytes.size() <= 8 && props.size() < 16) props.push_back({id, bytes});
+    if (bytes.size() <= 8 && props.size() < 15) props.push_back({id, bytes});
+  if (g_gang_searching) {
+    std::vector<uint8_t> what;
+    Put32(what, g_gang_searching);
+    props.push_back({kPropGangSearching, what});
+  }
   v.push_back(uint8_t(props.size()));
   for (auto& [id, bytes] : props) {
     Put32(v, id);
@@ -221,6 +235,16 @@ bool ParseAdvert(const std::string& text, Advert& a) {
   }
   return true;
 }
+
+// A 32-bit property of an advert, 0 when it has none.
+uint32_t AdvertProperty(const Advert& a, uint32_t id) {
+  for (const auto& [pid, b] : a.properties)
+    if (pid == id && b.size() == 4) return uint32_t(b[0]) << 24 | uint32_t(b[1]) << 16 | uint32_t(b[2]) << 8 | b[3];
+  return 0;
+}
+// Only a matchmaking session: the property stays set after a Gang Match, until
+// the next matchmaking, also while the player hosts ordinary lobbies.
+bool AdvertIsGangMatch(const Advert& a) { return a.mm && AdvertProperty(a, kPropGangMatch) != 0; }
 
 // What the advert's host is doing (its SRACT, see online_players.cpp), empty
 // when unknown (an older game, or its details not in yet).
@@ -293,14 +317,21 @@ int32_t LevelForFilter(Mem* memory) {
 
 template <class Mem>
 uint32_t FillSearchResults(Mem* memory, uint32_t results_ptr, uint32_t buffer_size,
-                           uint32_t max_results, uint32_t num_ctx, uint32_t ctx_ptr, const char* what,
-                           const uint8_t* session_id = nullptr) {
+                           uint32_t max_results, uint32_t num_ctx, uint32_t ctx_ptr, uint32_t num_props,
+                           uint32_t props_ptr, const char* what, const uint8_t* session_id = nullptr) {
   const auto texts = eoslan::LiveAdverts(3000);
   std::vector<Advert> found;
   std::vector<std::pair<uint32_t, uint32_t>> wanted;
   for (uint32_t i = 0; ctx_ptr && i < num_ctx && i < 32; ++i) {
     auto* c = memory->template TranslateVirtual<uint8_t*>(ctx_ptr + i * 8);
     wanted.push_back({rex::memory::load_and_swap<uint32_t>(c), rex::memory::load_and_swap<uint32_t>(c + 4)});
+  }
+  // Search properties (24 bytes each: id, XUSER_DATA type at +8, value at +16).
+  bool gang_match = false;
+  for (uint32_t i = 0; props_ptr && i < num_props && i < 32; ++i) {
+    auto* p = memory->template TranslateVirtual<uint8_t*>(props_ptr + i * 24);
+    if (rex::memory::load_and_swap<uint32_t>(p) == kPropGangMatch)
+      gang_match = rex::memory::load_and_swap<uint32_t>(p + 16) != 0;
   }
   const bool me_modded = Modded();
   if (me_modded && !session_id) {
@@ -327,7 +358,9 @@ uint32_t FillSearchResults(Mem* memory, uint32_t results_ptr, uint32_t buffer_si
     for (auto& [id, value] : wanted)
       for (auto& [aid, avalue] : a.contexts)
         if (aid == id && avalue != value) ok = false;
-    if (!ok) continue;
+    // Gangs only meet gangs (until 2027-01 this was ignored: a gang ended up
+    // in an ordinary match, and single players in a gang's lobby).
+    if (!ok || AdvertIsGangMatch(a) != gang_match) continue;
     // Public matches are unmodded games only; Private Parties are joined by
     // invite (XSessionSearchByID above), never found by a search.
     if (me_modded || a.modded || a.priv) {
@@ -357,6 +390,7 @@ uint32_t FillSearchResults(Mem* memory, uint32_t results_ptr, uint32_t buffer_si
                 "parties are joined by invite)", what, other_kind, me_modded ? "modded" : "unmodded");
   std::string wanted_text;
   for (auto& [id, value] : wanted) wanted_text += std::format(" {:X}={}", id, value);
+  if (gang_match) wanted_text += " Gang Match";
   ONLINE_INFO("LIVE {}: {} advert(s) online, {} match (search contexts:{}; this game {})", what, texts.size(),
               found.size(), wanted_text, me_modded ? "modded" : "unmodded");
   if (!results_ptr || buffer_size < 8) return 0;
@@ -474,7 +508,10 @@ extern "C" __declspec(dllexport) int SrMatchmakingMerge() {
   bool alone = false;
   {
     std::lock_guard<std::mutex> l(g_live.mutex);
-    alone = g_live.hosting && (g_live.flags & kFlagMatchmaking) && g_live.remote == 0 && g_live.public_slots > 0;
+    // A gang is never alone and must stay together: coop_menu.cpp GangSearchStep.
+    auto gang = g_live.properties.find(kPropGangMatch);
+    const bool gang_match = gang != g_live.properties.end() && gang->second.size() == 4 && gang->second[3] != 0;
+    alone = !gang_match && g_live.hosting && (g_live.flags & kFlagMatchmaking) && g_live.remote == 0 && g_live.public_slots > 0;
     std::memcpy(mine, g_live.info, 60);
     ctx = g_live.contexts;
   }
@@ -505,7 +542,7 @@ extern "C" __declspec(dllexport) int SrMatchmakingMerge() {
   for (const auto& t : eoslan::LiveAdverts(0)) {
     Advert a;
     if (!ParseAdvert(t.text, a)) continue;
-    if (a.modded || t.modded || a.priv || !a.mm || a.open_pub == 0) continue;
+    if (a.modded || t.modded || a.priv || !a.mm || a.open_pub == 0 || AdvertIsGangMatch(a)) continue;
     if (std::memcmp(a.info, mine, 8) == 0) continue;
     bool same = true;
     for (uint32_t id : {0x800Au, 0x800Bu}) {
@@ -547,6 +584,32 @@ extern "C" __declspec(dllexport) int SrMatchmakingMerge() {
   return eoslan::JoinAdvertisedSession(best_hex, best_name) ? 1 : 0;
 }
 
+// Two gangs that look for a match at the same time (game: coop_menu.cpp
+// GangSearchStep): neither hosts yet, so neither finds the other. While
+// searching, the advert of the gang's own lobby says what it looks for, and
+// the one with the lowest session id hosts first. what = mode and kind of match
+// (not 0), or 0 when the search is over. Returns how many gangs looking for the
+// same match go before this one, -1 when this game is not advertised.
+extern "C" __declspec(dllexport) int SrGangSearch(uint32_t what) {
+  uint8_t mine[8];
+  {
+    std::lock_guard<std::mutex> l(g_live.mutex);
+    if (g_gang_searching != what) {
+      g_gang_searching = what;
+      if (g_live.hosting) PublishAdvertLocked();
+    }
+    if (!what || !g_live.hosting) return -1;
+    std::memcpy(mine, g_live.info, 8);
+  }
+  int before = 0;
+  for (const auto& t : eoslan::LiveAdverts(0)) {
+    Advert a;
+    if (!ParseAdvert(t.text, a) || a.modded || t.modded || AdvertProperty(a, kPropGangSearching) != what) continue;
+    if (std::memcmp(a.info, mine, 8) < 0) ++before;
+  }
+  return before;
+}
+
 // MULTIPLAYER > LOBBIES (game: online_players.cpp). SrPublicLobbies: first line
 // "#ready" / "#connecting" / "#modded" / "#off", then one line per public
 // lobby another unmodded game hosts:
@@ -554,7 +617,8 @@ extern "C" __declspec(dllexport) int SrMatchmakingMerge() {
 //   0x800B: 0 GB, 1 TGB, 2 BAC, 3 TBAC, 4 BOR, 5 PTP, 6 Co-op, -1 unknown)>|
 //   <players>|<max players>|<0 = in the lobby (joinable), 1 = a match is running,
 //   2 = searching for players / anything else (joins only work in the lobby)>
-// Private Parties and modded games never show (fair play, as in the search).
+// Private Parties and modded games never show (fair play, as in the search),
+// nor do Gang Matches (only for whole gangs).
 extern "C" __declspec(dllexport) int SrPublicLobbies(char* out, int size) {
   if (!out || size <= 1) return 0;
   std::string text;
@@ -566,7 +630,7 @@ extern "C" __declspec(dllexport) int SrPublicLobbies(char* out, int size) {
     for (const auto& t : adverts) {
       Advert a;
       if (!ParseAdvert(t.text, a)) continue;
-      if (a.modded || t.modded || a.priv) continue;
+      if (a.modded || t.modded || a.priv || AdvertIsGangMatch(a)) continue;
       int mode = -1;
       for (auto& [id, value] : a.contexts)
         if (id == 0x800B) mode = int(value);
@@ -604,7 +668,7 @@ extern "C" __declspec(dllexport) int SrJoinLobby(const char* session_hex) {
   if (want.size() != 120) return 0;
   for (const auto& t : eoslan::LiveAdverts(0)) {
     Advert a;
-    if (!ParseAdvert(t.text, a) || a.modded || t.modded || a.priv) continue;
+    if (!ParseAdvert(t.text, a) || a.modded || t.modded || a.priv || AdvertIsGangMatch(a)) continue;
     if (Hex(std::vector<uint8_t>(a.info, a.info + 60)) != want) continue;
     return eoslan::JoinAdvertisedSession(want, a.name.empty() ? t.name : a.name) ? 1 : 0;
   }
@@ -645,6 +709,8 @@ std::optional<uint32_t> XgiMessage(uint32_t message, uint32_t buffer_ptr, uint32
       uint32_t context_id = memory::load_and_swap<uint32_t>(buffer + 16);
       uint32_t context_value = memory::load_and_swap<uint32_t>(buffer + 20);
       if (SignedInToLive() && user_index == 0) {
+        static std::once_flag skill;
+        std::call_once(skill, [] { LiveSkillRefresh(0); });
         std::lock_guard<std::mutex> l(g_live.mutex);
         auto& slot = g_live.contexts[context_id];
         if (slot != context_value || !g_live.contexts.count(context_id)) {
@@ -718,7 +784,7 @@ std::optional<uint32_t> XgiMessage(uint32_t message, uint32_t buffer_ptr, uint32
         entry.flags = flags;
         entry.public_slots = num_slots_public;
         entry.private_slots = num_slots_private;
-        if (live_host) std::memcpy(entry.info, memory_->TranslateVirtual<uint8_t*>(session_info_ptr), 60);
+        if (session_info_ptr) std::memcpy(entry.info, memory_->TranslateVirtual<uint8_t*>(session_info_ptr), 60);
         g_live.sessions.push_back(entry);
       }
       if (live_host) {
@@ -851,7 +917,8 @@ std::optional<uint32_t> XgiMessage(uint32_t message, uint32_t buffer_ptr, uint32
                     user_index, num_results, num_props, num_ctx, props_ptr, ctx_ptr,
                     results_buffer_size, search_results_ptr);
       if (SignedInToLive()) {
-        FillSearchResults(memory_, search_results_ptr, results_buffer_size, num_results, num_ctx, ctx_ptr, "XSessionSearch");
+        FillSearchResults(memory_, search_results_ptr, results_buffer_size, num_results, num_ctx, ctx_ptr, num_props,
+                          props_ptr, "XSessionSearch");
       }
       return X_E_SUCCESS;
     }
@@ -875,7 +942,8 @@ std::optional<uint32_t> XgiMessage(uint32_t message, uint32_t buffer_ptr, uint32
                     results_buffer_size, search_results_ptr, num_users);
 
       if (SignedInToLive()) {
-        FillSearchResults(memory_, search_results_ptr, results_buffer_size, num_results, num_ctx, ctx_ptr, "XSessionSearchEx");
+        FillSearchResults(memory_, search_results_ptr, results_buffer_size, num_results, num_ctx, ctx_ptr, num_props,
+                          props_ptr, "XSessionSearchEx");
       }
       return X_E_SUCCESS;
     }
@@ -946,7 +1014,7 @@ std::optional<uint32_t> XgiMessage(uint32_t message, uint32_t buffer_ptr, uint32
       const uint32_t results_buffer_size = memory::load_and_swap<uint32_t>(buffer + 12);
       const uint32_t search_results_ptr = memory::load_and_swap<uint32_t>(buffer + 16);
       if (SignedInToLive()) {
-        const uint32_t n = FillSearchResults(memory_, search_results_ptr, results_buffer_size, 1, 0, 0,
+        const uint32_t n = FillSearchResults(memory_, search_results_ptr, results_buffer_size, 1, 0, 0, 0, 0,
                                              "XSessionSearchByID", session_id);
         if (!n) {
           static int told = 0;
@@ -987,12 +1055,14 @@ std::optional<uint32_t> XgiMessage(uint32_t message, uint32_t buffer_ptr, uint32
       uint32_t session_flags = 0;
       int others = 0;
       bool ranked = false;
+      uint64_t session_id = 0;  // the host's, so the same for everyone in the match
       {
         std::lock_guard<std::mutex> l(g_live.mutex);
         for (const auto& e : g_live.sessions)
           if (e.obj == obj_ptr) {
             session_flags = e.flags;
             others = e.remote;
+            session_id = memory::load_and_swap<uint64_t>(e.info);
           }
         auto it = g_live.contexts.find(kContextGameType);
         ranked = (session_flags & kFlagArbitration) || (it != g_live.contexts.end() && it->second == 0);
@@ -1013,7 +1083,12 @@ std::optional<uint32_t> XgiMessage(uint32_t message, uint32_t buffer_ptr, uint32
         }
         others = std::max(others, int(xuids.size()) - 1);
       }
-      LiveStatsWrite(obj_ptr, xuid, num_views, views_ptr, session_flags, others, ranked);
+      // The mode as the game picks its TrueSkill board (sub_8235FB40).
+      uint32_t mode = memory::load_and_swap<uint32_t>(memory_->TranslateVirtual(0x827D578Cu));
+      if (mode == 4) mode = memory::load_and_swap<uint32_t>(memory_->TranslateVirtual(0x827AD2F0u));
+      static constexpr int kSkillBoard[] = {6, 7, 0, 1, 4, 2, 3};
+      const int board = mode >= 13 && mode <= 19 ? kSkillBoard[mode - 13] : -1;
+      LiveStatsWrite(obj_ptr, xuid, num_views, views_ptr, session_flags, others, ranked, board, session_id);
       return X_E_SUCCESS;
     }
     case 0x000B0026: {
@@ -1056,7 +1131,8 @@ std::optional<uint32_t> XgiMessage(uint32_t message, uint32_t buffer_ptr, uint32
 
       if (SignedInToLive()) {
         FillSearchResults(memory_, search_results_ptr, results_buffer_size, num_results, num_ctx,
-                          non_weighted_search_contexts_ptr, "XSessionSearchWeighted");
+                          non_weighted_search_contexts_ptr, num_props, non_weighted_search_properties_ptr,
+                          "XSessionSearchWeighted");
       }
       return X_E_SUCCESS;
     }

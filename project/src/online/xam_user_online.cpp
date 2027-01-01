@@ -147,7 +147,7 @@ static_assert(sizeof(X_USER_STATS_SPEC) == 136, "XUSER_STATS_SPEC");
 namespace {
 
 constexpr uint16_t kColRank = 0xFFFF, kColRating = 0xFFFE, kColGamertag = 0xFFFD;
-constexpr uint8_t kDataInt32 = 1, kDataInt64 = 2, kDataUnicode = 4;
+constexpr uint8_t kDataInt32 = 1, kDataInt64 = 2, kDataDouble = 3, kDataUnicode = 4;
 
 struct StatsSpec {
   uint32_t view = 0;
@@ -158,7 +158,7 @@ struct StatsRow {
   uint32_t rank = 0;
   int64_t rating = 0;
   std::string name;
-  std::map<uint16_t, std::pair<int64_t, uint8_t>> columns;  // attribute -> value, XUSER_DATA type
+  std::map<uint16_t, std::pair<int64_t, uint8_t>> columns;  // attribute -> value (a double as its bits), XUSER_DATA type
 };
 struct StatsView {
   uint32_t view = 0, total = 0;
@@ -221,9 +221,13 @@ std::vector<StatsView> ParseStats(const std::string& text) {
         if (eq == std::string::npos) break;
         const size_t slash = t[i].find('/', eq);
         const uint16_t attr = uint16_t(std::strtoul(t[i].substr(0, eq).c_str(), nullptr, 16));
-        const int64_t value = std::strtoll(t[i].c_str() + eq + 1, nullptr, 10);
+        int64_t value = std::strtoll(t[i].c_str() + eq + 1, nullptr, 10);
         const uint8_t type = slash == std::string::npos ? kDataInt64 : uint8_t(std::strtoul(t[i].c_str() + slash + 1, nullptr, 10));
-        r.columns[attr] = {value, type == kDataInt32 ? kDataInt32 : kDataInt64};
+        if (type == kDataDouble) {  // TrueSkill MU / SIGMA
+          const double d = std::strtod(t[i].c_str() + eq + 1, nullptr);
+          std::memcpy(&value, &d, 8);
+        }
+        r.columns[attr] = {value, type == kDataInt32 || type == kDataDouble ? type : kDataInt64};
       }
       for (; i < t.size(); ++i) {
         if (!r.name.empty()) r.name += ' ';
@@ -325,7 +329,7 @@ bool FillStats(uint32_t base, uint8_t* data, uint32_t size, const std::vector<St
           type = it->second.second;
         }
         col[8] = type;
-        if (type == kDataInt64) Store64(col + 16, uint64_t(value));
+        if (type == kDataInt64 || type == kDataDouble) Store64(col + 16, uint64_t(value));
         else Store32(col + 16, uint32_t(int32_t(value)));
       }
       cols_at += 24 * ncols;
@@ -368,7 +372,37 @@ class StatsEnumerator final : public LiveEnumerator {
   bool done_ = false;
 };
 
+// TrueSkill (views 0xFFFF0000 + mode, server/gangs/skill.js): this player's
+// rows, fetched ahead so that the read while a match is set up never waits.
+constexpr uint32_t kSkillViews = 0xFFFF0000u, kSkillBoards = 8;
+constexpr uint16_t kColSkill = 0x3D;
+std::mutex g_skill_mutex;
+std::map<uint32_t, StatsRow> g_skill_rows;  // by view
+
 }  // namespace
+
+void LiveSkillRefresh(int delay_ms) {
+  static std::atomic<bool> busy{false};
+  if (!SignedInToLive() || busy.exchange(true)) return;
+  std::thread([delay_ms] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+    std::string request = "list ";
+    for (uint32_t i = 0; i < kSkillBoards; ++i) request += (i ? "," : "") + std::to_string(kSkillViews + i);
+    const auto answer = QueryStats(request + std::format(" {:016x}", OnlineXuid()));
+    std::string levels;
+    {
+      std::lock_guard<std::mutex> l(g_skill_mutex);
+      for (const auto& v : answer)
+        if (!v.rows.empty()) {
+          g_skill_rows[v.view] = v.rows[0];
+          auto it = v.rows[0].columns.find(kColSkill);
+          levels += std::format(" {}", it == v.rows[0].columns.end() ? 0 : it->second.first);
+        }
+    }
+    if (!levels.empty()) ONLINE_INFO("LIVE TrueSkill levels by mode:{}", levels);
+    busy = false;
+  }).detach();
+}
 
 // XUserReadStats (xgi_live.cpp 0xB0021): rows of these players (friends board,
 // the player's own stats). The title library checked results_size already.
@@ -380,27 +414,36 @@ uint32_t LiveStatsRead(uint32_t num_xuids, uint32_t xuids_ptr, uint32_t num_spec
   const uint32_t nx = std::min<uint32_t>(num_xuids, 100);
   for (uint32_t i = 0; i < nx && xuids_ptr; ++i)
     request += std::format(" {:016x}", Read64(xuids_ptr + i * 8));
-  // Reads that include a skill view (0xFFFFxxxx, TrueSkill: read when a Ranked
-  // match is set up, and on some STATISTICS pages) are answered here at once
-  // with a zero row per player for the other views - what the server answered
-  // before anyone had stats. 2026-10-28: once real stats came back (after a 1 s
+  // A read of a skill view (0xFFFFxxxx, TrueSkill) together with another view is
+  // the one made when a Ranked match is set up (sub_8235FB40). It is answered
+  // here at once: the level from the rows fetched ahead (LiveSkillRefresh), and
+  // a zero row per player for the other view - what the server answered before
+  // anyone had stats. 2026-10-28: once real stats came back (after a 1 s
   // wait on the game thread) the host ended every Ranked match right after it
   // started ("You lost").
   bool skill = false;
-  for (const auto& s : specs) skill = skill || (s.view >> 16) == 0xFFFFu;
+  for (const auto& s : specs) skill = skill || ((s.view >> 16) == 0xFFFFu && specs.size() > 1);
   std::vector<StatsView> answer;
   if (skill) {
     for (const auto& s : specs) {
-      if ((s.view >> 16) == 0xFFFFu) continue;
+      const bool is_skill = (s.view >> 16) == 0xFFFFu;
       StatsView v;
       v.view = s.view;
       for (uint32_t i = 0; i < nx && xuids_ptr; ++i) {
         StatsRow r;
-        r.xuid = Read64(xuids_ptr + i * 8);
+        const uint64_t xuid = Read64(xuids_ptr + i * 8);
+        if (is_skill) {
+          std::lock_guard<std::mutex> l(g_skill_mutex);
+          auto it = g_skill_rows.find(s.view);
+          if (xuid == OnlineXuid() && it != g_skill_rows.end()) r = it->second;
+          r.columns.try_emplace(kColSkill, int64_t(0), kDataInt64);
+        }
+        r.xuid = xuid;
         v.rows.push_back(std::move(r));
       }
       answer.push_back(std::move(v));
     }
+    LiveSkillRefresh(0);  // for the next one
   } else {
     answer = QueryStats(request);
   }
@@ -422,6 +465,8 @@ struct PendingStats {
   uint32_t flags = 0;
   int others = 0;
   bool ranked = false;
+  int skill_board = -1;     // the mode's TrueSkill board, 0 .. 7
+  uint64_t session_id = 0;  // the same for everyone in the match
   std::vector<uint64_t> xuids;
   std::string lines;
 };
@@ -430,7 +475,7 @@ std::map<uint32_t, PendingStats> g_pending_stats;
 }  // namespace
 
 void LiveStatsWrite(uint32_t session_obj, uint64_t xuid, uint32_t num_views, uint32_t views_ptr,
-                    uint32_t session_flags, int others, bool ranked) {
+                    uint32_t session_flags, int others, bool ranked, int skill_board, uint64_t session_id) {
   if (!SignedInToLive() || !views_ptr || !num_views) return;
   std::string lines;
   for (uint32_t i = 0; i < std::min<uint32_t>(num_views, 64); ++i) {
@@ -478,6 +523,8 @@ void LiveStatsWrite(uint32_t session_obj, uint64_t xuid, uint32_t num_views, uin
     b.flags = session_flags ? session_flags : b.flags;
     b.others = std::max(b.others, others);
     b.ranked = b.ranked || ranked;
+    if (skill_board >= 0) b.skill_board = skill_board;
+    if (session_id) b.session_id = session_id;
     if (std::find(b.xuids.begin(), b.xuids.end(), xuid) == b.xuids.end()) b.xuids.push_back(xuid);
     b.lines += lines;
   }
@@ -493,10 +540,12 @@ void LiveStatsWrite(uint32_t session_obj, uint64_t xuid, uint32_t num_views, uin
       g_pending_stats.erase(it);
     }
     const int others = std::max(b.others, int(b.xuids.size()) - 1);
-    std::string body = std::format("S {:x} {} {} {}\n", b.flags, others, b.ranked ? 1 : 0,
-                                   Modded() ? 1 : 0) + b.lines;
+    std::string body = std::format("S {:x} {} {} {}", b.flags, others, b.ranked ? 1 : 0, Modded() ? 1 : 0);
+    if (b.skill_board >= 0) body += std::format(" {} {:016x}", b.skill_board, b.session_id);
+    body += "\n" + b.lines;
     ONLINE_INFO("Leaderboards: posting {} player(s), others {}, ranked {}", b.xuids.size(), others, b.ranked ? 1 : 0);
     LiveStatsPostAsync("/lb/write", PlayerName(), std::move(body));
+    if (b.ranked) LiveSkillRefresh(15000);  // once the other games reported the match too
   }).detach();
 }
 
