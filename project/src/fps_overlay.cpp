@@ -5,6 +5,7 @@
 
 #include "fps_overlay.h"
 #include "photo_mode.h"
+#include "photo_panel.h"
 #include "chat.h"
 #include "wml/mod_loader.h"
 #include "world_studio_bridge.h"
@@ -293,7 +294,9 @@ void DrawOnlineNotice(ImGuiIO& io) {
 // Photo mode (photo_mode.cpp): a dark panel on the left - title, the rows (value and a slider
 // bar, the chosen row in the game's yellow), the controls at the bottom; a white flash when a
 // photo is taken, notices at the bottom. None of it is in the saved photo (captured before overlays).
+// Drawn with the game's own menu pictures (photo_panel.cpp); the plain panel below only if they can't be read.
 void DrawPhotoMode(ImGuiIO& io, const sr::photo::Panel& ph) {
+  if (sr::photo::DrawPanel(ImGui::GetForegroundDrawList(), io.DisplaySize, ph)) return;
   const float W = io.DisplaySize.x, H = io.DisplaySize.y;
   const float s = std::max(0.75f, H / 1080.0f);
   ImFont* font = g_font ? g_font : ImGui::GetFont();
@@ -305,8 +308,8 @@ void DrawPhotoMode(ImGuiIO& io, const sr::photo::Panel& ph) {
     const float w = 470 * s;
     const char* help1 = ph.keyboard ? "WASD move   Mouse look   Q / E down / up   Shift fast   Ctrl slow"
                                     : "LS move   RS look   LT / RT down / up   LS click fast";
-    const char* help2 = ph.keyboard ? "Arrows choose / change   Enter photo   H hide   R reset   Esc exit"
-                                    : "D-pad choose / change   A photo   Y hide   B exit";
+    const char* help2 = ph.keyboard ? "Arrows choose / change   Enter photo   H hide   PgUp / PgDn page   Esc exit"
+                                    : "D-pad choose / change   LB / RB page   A photo   Y hide   B exit";
     const float h = pad * 2 + title * 1.15f + row_h * float(ph.rows.size()) + sm * 3.4f;
     const ImVec2 p0(40 * s, std::max(20 * s, (H - h) * 0.5f)), p1(p0.x + w, p0.y + h);
     dl->AddRectFilled(p0, p1, IM_COL32(12, 8, 18, 215), 8 * s);
@@ -593,6 +596,7 @@ void FpsOverlay::Shutdown() {
   impl_->mod_text.Hide();
   impl_->notice.Hide();
   impl_->fps.Hide();
+  sr::photo::ReleasePanelArt();
   impl_.reset();
 }
 

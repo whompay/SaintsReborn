@@ -9,6 +9,7 @@
 // copies the finished frame (RexCaptureRequest / RexCaptureTake, command_processor.cpp) and it is
 // written as a PNG with WIC on a worker thread.
 #include "photo_mode.h"
+#include "photo_panel.h"
 
 #include "saintsrow_config.h"
 #include "saintsrow_init.h"
@@ -59,7 +60,7 @@ constexpr float kPi = 3.14159265f;
 
 // XInput buttons.
 constexpr uint16_t kUp = 0x0001, kDown = 0x0002, kLeft = 0x0004, kRight = 0x0008, kStart = 0x0010,
-                   kBack = 0x0020, kLS = 0x0040, kA = 0x1000, kB = 0x2000, kX = 0x4000, kY = 0x8000;
+                   kBack = 0x0020, kLS = 0x0040, kRS = 0x0080, kLB = 0x0100, kRB = 0x0200, kA = 0x1000, kB = 0x2000, kX = 0x4000, kY = 0x8000;
 
 struct V {
   float x = 0, y = 0, z = 0;
@@ -124,14 +125,26 @@ struct RowDef {
   int look;  // -1 = not a look value
 };
 const RowDef kRows[kRowCount] = {
-    {"Field of view", 15, 110, 1, -1},  {"Roll", -45, 45, 1, -1},
-    {"Camera range", 2, 25, 0.5f, -1},  {"Filter", 0, float(kPresetCount - 1), 1, -1},
+    {"Field of View", 15, 110, 1, -1},  {"Roll", -45, 45, 1, -1},
+    {"Camera Range", 2, 25, 0.5f, -1},  {"Filter", 0, float(kPresetCount - 1), 1, -1},
     {"Exposure", -2, 2, 0.05f, kExposure}, {"Contrast", 0.5f, 1.5f, 0.02f, kContrast},
     {"Saturation", 0, 2, 0.05f, kSaturation}, {"Temperature", -1, 1, 0.05f, kTemperature},
     {"Tint", -1, 1, 0.05f, kTint},      {"Vignette", 0, 1, 0.05f, kVignette},
     {"Bloom", 0, 2, 0.05f, kBloom},     {"Sharpen", 0, 1, 0.05f, kSharpen},
-    {"Fade", 0, 0.2f, 0.01f, kBlackLevel}, {"Reset all", 0, 0, 0, -1},
+    {"Fade", 0, 0.2f, 0.01f, kBlackLevel}, {"Reset All", 0, 0, 0, -1},
 };
+
+// The pages of the panel (LB / RB). Reset is the last row of each and resets everything.
+struct TabDef {
+  const char* name;
+  std::vector<int> rows;
+};
+const TabDef kTabs[] = {
+    {"CAMERA", {kRowFov, kRowRoll, kRowRange, kRowReset}},
+    {"COLOR", {kRowFilter, kRowExposure, kRowContrast, kRowSaturation, kRowTemperature, kRowTint, kRowReset}},
+    {"EFFECTS", {kRowVignette, kRowBloom, kRowSharpen, kRowFade, kRowReset}},
+};
+constexpr int kTabCount = int(sizeof(kTabs) / sizeof(kTabs[0]));
 
 // ---- state
 std::mutex g_mutex;  // input, panel snapshot
@@ -167,7 +180,9 @@ uint8_t g_saved_light_hull = 1;
 float g_saved_fixed_rate = 30.0f;
 double g_saved_scalar = 1.0;
 bool g_show = true;
-int g_sel = 0;
+int g_tab = 0;
+int g_tab_sel[kTabCount] = {};  // the row chosen on each page
+int SelectedRow() { return kTabs[g_tab].rows[size_t(g_tab_sel[g_tab])]; }
 uint16_t g_prev_buttons = 0;
 bool g_prev_keys[256] = {};
 double g_repeat_at[4] = {};
@@ -385,14 +400,14 @@ void Start(uint8_t* base) {
     g_pad.mdx = g_pad.mdy = 0;
   }
   g_show = true;
-  g_sel = 0;
+  g_tab = 0;
+  std::fill(std::begin(g_tab_sel), std::end(g_tab_sel), 0);
   g_tick = {};
   g_capture_wait = false;
   g_trace_frames = 0;
   g_active.store(true);
   CallPanelListener(true);
   Trace("start: active");
-  Notice("Photo mode", 1.5);
   REXLOG_INFO("Photo mode: on (camera {:.1f} {:.1f} {:.1f}, fov {:.0f}, look from {})", g_pos.x, g_pos.y, g_pos.z,
               g_fov_game, g_base_from_mod ? "a mod" : "neutral");
 }
@@ -477,10 +492,10 @@ void Update(uint8_t* base) {
     Stop(base, "left by the player");
     return;
   }
-  // Panel: Y / H shows or hides it.
-  if (pressed(kY) || key_pressed('H')) {
+  // Panel: Y, a click of the right stick or H shows or hides it.
+  if (pressed(kY) || pressed(kRS) || key_pressed('H')) {
     g_show = !g_show;
-    Trace("panel %s (%s)", g_show ? "shown" : "hidden", pressed(kY) ? "Y" : "H");
+    Trace("panel %s (%s)", g_show ? "shown" : "hidden", pressed(kY) ? "Y" : pressed(kRS) ? "RS" : "H");
   }
   // Choose a row (up / down, with repeat), change it (left / right, with repeat).
   const double t = Now();
@@ -497,22 +512,27 @@ void Update(uint8_t* base) {
   const bool step_left = repeat(2, left_d, pressed(kLeft) || key_pressed(VK_LEFT));
   const bool step_right = repeat(3, right_d, pressed(kRight) || key_pressed(VK_RIGHT));
   if (g_show) {
-    if (step_up) g_sel = (g_sel + kRowCount - 1) % kRowCount;
-    if (step_down) g_sel = (g_sel + 1) % kRowCount;
-    if ((step_left || step_right) && g_sel != kRowReset) {
-      const RowDef& d = kRows[g_sel];
+    // The pages: LB / RB, Page Up / Page Down, Tab for the next.
+    if (pressed(kLB) || key_pressed(VK_PRIOR)) g_tab = (g_tab + kTabCount - 1) % kTabCount;
+    if (pressed(kRB) || key_pressed(VK_NEXT) || (key_pressed(VK_TAB) && !keys[VK_MENU])) g_tab = (g_tab + 1) % kTabCount;
+    const int rows = int(kTabs[g_tab].rows.size());
+    if (step_up) g_tab_sel[g_tab] = (g_tab_sel[g_tab] + rows - 1) % rows;
+    if (step_down) g_tab_sel[g_tab] = (g_tab_sel[g_tab] + 1) % rows;
+    const int sel = SelectedRow();
+    if ((step_left || step_right) && sel != kRowReset) {
+      const RowDef& d = kRows[sel];
       const float fine = (keys[VK_SHIFT] || (pad.buttons & kX)) ? 4.0f : 1.0f;
-      SetRowValue(g_sel, RowValue(g_sel) + (step_right ? d.step : -d.step) * fine);
+      SetRowValue(sel, RowValue(sel) + (step_right ? d.step : -d.step) * fine);
     }
-    if (g_sel != kRowReset && g_sel != kRowFilter) {
+    if (sel != kRowReset && sel != kRowFilter) {
       // mouse wheel changes the chosen value too
-      if (pad.wheel) SetRowValue(g_sel, RowValue(g_sel) + kRows[g_sel].step * float(pad.wheel));
+      if (pad.wheel) SetRowValue(sel, RowValue(sel) + kRows[sel].step * float(pad.wheel));
     }
   }
   if (key_pressed('R')) { ResetAll(); Notice("Reset", 1.0); }
   // A / Enter / Space: photo (on the Reset row A resets instead).
   const bool shoot = pressed(kA) || key_pressed(VK_RETURN) || key_pressed(VK_SPACE) || key_pressed(VK_F12);
-  if (shoot && g_show && g_sel == kRowReset && pressed(kA)) {
+  if (shoot && g_show && SelectedRow() == kRowReset && pressed(kA)) {
     ResetAll();
     Notice("Reset", 1.0);
   } else if (shoot && !g_capture_wait) {
@@ -600,6 +620,7 @@ void MenuGone() {
 
 void RequestStart() {
   Trace("pause menu: Photo Mode picked");
+  LoadPanelArt();
   g_menu_gone.store(false);
   g_pending.store(true);
   g_pending_since = std::chrono::steady_clock::now();
@@ -688,10 +709,12 @@ void BuildPanel() {
   const auto now = std::chrono::steady_clock::now();
   Panel out;
   out.show = g_show;
-  out.selected = g_sel;
+  for (const TabDef& t : kTabs) out.tabs.push_back(t.name);
+  out.tab = g_tab;
+  out.selected = g_tab_sel[g_tab];
   out.keyboard = g_keyboard_used;
   char buf[64];
-  for (int r = 0; r < kRowCount; ++r) {
+  for (const int r : kTabs[g_tab].rows) {
     PanelRow row;
     row.name = kRows[r].name;
     const RowDef& d = kRows[r];
@@ -704,7 +727,7 @@ void BuildPanel() {
       if (r == kRowFov) std::snprintf(buf, sizeof(buf), "%.0f\xC2\xB0", v);
       else if (r == kRowRoll) std::snprintf(buf, sizeof(buf), "%+.0f\xC2\xB0", v);
       else if (r == kRowRange) std::snprintf(buf, sizeof(buf), "%.1f m", v);
-      else std::snprintf(buf, sizeof(buf), "%+.2f", v);
+      else std::snprintf(buf, sizeof(buf), d.min < 0 ? "%+.2f" : "%.2f", v);
       row.value = buf;
       row.fill = d.max > d.min ? (v - d.min) / (d.max - d.min) : -1.0f;
     }
